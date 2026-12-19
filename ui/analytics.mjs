@@ -8,6 +8,7 @@ import { splineCurve, splineValueAt } from './curve.mjs';
 import { upgradeTitles } from './hover-tip.mjs';
 import { getFlowStack } from './flow-stack.mjs';
 import { formatBytes, summaryTraffic } from './traffic.mjs';
+import { createPointerHudPlacer } from './pointer-hud.mjs';
 
 const COLORS = ['#d1b477', '#7ea3cf', '#81b4a1', '#c68487', '#aa97c8', '#a7b779', '#bd987b', '#8897aa'];
 
@@ -618,7 +619,7 @@ function createFlowPanel() {
     for (const dot of dots) hover.append(dot);
     hoverLayer.append(hover);
 
-    let lastPx = null, hudSide = 'right'; // 记住指针上一次的位置，用来判断滑向哪边
+    const placeHud = createPointerHudPlacer();
     hoverMove = (event) => {
       const box = chart.getBoundingClientRect ? chart.getBoundingClientRect() : null;
       if (!box || !box.width) return;
@@ -650,25 +651,9 @@ function createFlowPanel() {
           h('em', {}, fmtValue(valueAt(layer, fx))))),
       );
       hud.className = 'tt-flow-hud on';
-      // 尺寸每次现测。display 刚从 none 切过来，缓存下来的值会差很多。
-      const hudW = hud.offsetWidth || 160;
-      const hudHt = hud.offsetHeight || 60;
-      // 浮层贴在虚线旁边，放哪一侧看指针的移动方向：
-      // 向右滑放左边，向左滑放右边，于是它不会挡在你正要去看的那一侧。
+      // 浮层水平贴着虚线、垂直跟着指针走；避让规则与流量柱图共用 pointer-hud.mjs。
       const pxPos = ((PAD_L + vx) / W) * box.width;
-      if (lastPx != null && Math.abs(pxPos - lastPx) > 2) hudSide = pxPos > lastPx ? 'left' : 'right';
-      lastPx = pxPos;
-      const hudGap = 14;
-      let hudLeft = hudSide === 'right' ? pxPos + hudGap : pxPos - hudGap - hudW;
-      if (hudLeft < 0) hudLeft = pxPos + hudGap;                          // 左边放不下就让到右边
-      if (hudLeft + hudW > box.width) hudLeft = pxPos - hudGap - hudW;    // 右边放不下就让到左边
-      hud.style.left = Math.max(0, Math.min(Math.max(0, box.width - hudW), hudLeft)) + 'px';
-      const rectH = box.height || H;
-      const py = event.clientY - box.top;
-      // 指针落在浮层「从下往上 2/3」处，也就是距顶边 1/3、距底边 2/3。
-      // 浮层顶边因此在指针上方 1/3 个浮层高度处。
-      const top = py - hudHt * (1 / 3);
-      hud.style.top = Math.max(4, Math.min(Math.max(4, rectH - hudHt - 4), top)) + 'px';
+      placeHud(hud, box, pxPos, event.clientY - box.top);
     };
     if (hoverMove) chart.removeEventListener('mousemove', hoverMove);
     if (hoverLeave) chart.removeEventListener('mouseleave', hoverLeave);

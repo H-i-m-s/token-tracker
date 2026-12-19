@@ -16,11 +16,12 @@ import { getUnitSystem, setUnitSystem, unitsFromSnapshot } from "./units.mjs";
 import { getCurrency, setCurrency, setFxRate, getFxRate, currencyFromSnapshot } from "./currency.mjs";
 import { getFlowStack, setFlowStack, stackFromSnapshot } from "./flow-stack.mjs";
 import { DETAIL_SORTS, DETAIL_THRESHOLDS, viewRows, sumTokens, pageSlice, hitRate, decodeRows } from "./details-view.mjs";
-import { formatBytes, trafficOf, trafficSeries, trafficTip, trafficSegments, TRAFFIC_SEGMENTS, dateTicks, trafficAxisMax, trafficLine } from "./traffic.mjs";
+import { formatBytes, trafficOf, trafficSeries, trafficSegments, TRAFFIC_SEGMENTS, dateTicks, trafficAxisMax, trafficLine } from "./traffic.mjs";
 import { createDateField, closeOpenDate } from "./custom-date.mjs";
 import { createViewGestures } from "./view-track.mjs";
 import { drawSparkline, drawRing, drawUsageChart, fmtTokensShort } from "./charts.mjs";
 import { upgradeTitles, closeHoverTip } from "./hover-tip.mjs";
+import { createPointerHudPlacer } from "./pointer-hud.mjs";
 // 展开收起与价格卡同一套曲线（300ms 开、240ms 收，尊重 reduced-motion），
 // 两处动效节奏一致，用户不会觉得这是两个东西。
 import { expandFromZero, collapseToZero } from "./collapse-anim.mjs";
@@ -136,8 +137,7 @@ function buildTrafficChart(series) {
       col.append(svgEl("rect", { x, y: y1, width: barW, height: Math.max(0.5, y0 - y1), fill: `var(${seg.color})` }));
       acc += seg.value;
     }
-    // 没有数据的天不挂 title：upgradeTitles 只给带 title 的节点挂浮层
-    if (day.total > 0) col.setAttribute("title", trafficTip(day));
+    if (day.total > 0) col.setAttribute("data-tt-day", String(day.date || ""));
     svg.append(col);
   });
 
@@ -145,7 +145,44 @@ function buildTrafficChart(series) {
     const cx = padL + slot * (i + 0.5);
     put(cx, H - 6, String(series[i].date || "").slice(5), i === 0 ? "start" : i === series.length - 1 ? "end" : "middle");
   }
-  return h("div", { className: "tt-traffic-chart", "data-tt-select": "" }, svg, axes);
+  const chart = h("div", { className: "tt-traffic-chart", "data-tt-select": "" }, svg, axes);
+  // 悬停读数：与色带图共用同一个浮层样式（.tt-flow-hud）与定位器（pointer-hud.mjs）。
+  // 之前靠每列 <g> 的 title，浮层贴在整列元素的边框上，柱子矮时会被甩到图表外面；
+  // 现在改成跟着指针走，避让规则与色带图一致。
+  const hud = h("div", { className: "tt-flow-hud tt-traffic-hud" });
+  chart.append(hud);
+  const placeHud = createPointerHudPlacer();
+  let hudIdx = -1;
+  const fillHud = (day) => {
+    const t = trafficOf(day);
+    hud.replaceChildren(
+      h("b", {}, String(day.date || "")),
+      ...trafficSegments(day).map((seg) => h("span", {},
+        h("i", { style: `background:var(${seg.color})` }),
+        seg.label,
+        h("em", {}, formatBytes(seg.value)))),
+      h("span", {}, "上传合计", h("em", {}, formatBytes(t.upload))),
+      h("span", {}, "下载合计", h("em", {}, formatBytes(t.download))),
+      h("span", {}, "总合计", h("em", {}, formatBytes(t.total))),
+    );
+  };
+  const hideHud = () => { hud.className = "tt-flow-hud tt-traffic-hud"; hudIdx = -1; };
+  chart.addEventListener("mousemove", (event) => {
+    const box = chart.getBoundingClientRect ? chart.getBoundingClientRect() : null;
+    if (!box || !box.width) return;
+    const px = event.clientX - box.left;
+    const py = event.clientY - box.top;
+    const sx = (px / box.width) * W;
+    if (sx < padL || sx > W - padR) { hideHud(); return; }
+    const idx = Math.min(series.length - 1, Math.max(0, Math.floor((sx - padL) / slot)));
+    const day = series[idx];
+    if (!day || !(day.total > 0)) { hideHud(); return; }
+    if (idx !== hudIdx) { fillHud(day); hudIdx = idx; }
+    hud.className = "tt-flow-hud tt-traffic-hud on";
+    placeHud(hud, box, px, py);
+  });
+  chart.addEventListener("mouseleave", hideHud);
+  return chart;
 }
 
 export class WorkspaceApp {

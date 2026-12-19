@@ -1462,11 +1462,11 @@ em 相对卡片继承的字号（来自全局，不来自宽度），不自引�
 .tt-flow-panel .tt-legend-totals .tt-legend-tip > small { color: var(--tt-t3); font: 11px var(--font-sans); }
 /* 悬停读数浮层：字号抬一档，跟这张图的其他文字同档。 */
 /* transform 必须清掉：公共规则用它把 left 当中心点，脚本传的是左边缘像素。 */
-.tt-flow-panel .tt-flow-hud { font: 12px var(--font-sans); padding: 8px 12px; gap: 3px; transform: none; }
-.tt-flow-panel .tt-flow-hud b { font: 600 13px var(--font-mono); }
-.tt-flow-panel .tt-flow-hud small { color: var(--tt-t3); font: 11px var(--font-sans); }
-.tt-flow-panel .tt-flow-hud i { width: 8px; height: 8px; border-radius: 2px; }
-.tt-flow-panel .tt-flow-hud em { padding-left: 16px; font: 500 13px var(--font-mono); }
+.tt-flow-panel .tt-flow-hud, .tt-traffic-chart .tt-flow-hud { font: 12px var(--font-sans); padding: 8px 12px; gap: 3px; transform: none; }
+.tt-flow-panel .tt-flow-hud b, .tt-traffic-chart .tt-flow-hud b { font: 600 13px var(--font-mono); }
+.tt-flow-panel .tt-flow-hud small, .tt-traffic-chart .tt-flow-hud small { color: var(--tt-t3); font: 11px var(--font-sans); }
+.tt-flow-panel .tt-flow-hud i, .tt-traffic-chart .tt-flow-hud i { width: 8px; height: 8px; border-radius: 2px; }
+.tt-flow-panel .tt-flow-hud em, .tt-traffic-chart .tt-flow-hud em { padding-left: 16px; font: 500 13px var(--font-mono); }
 .tt-flow-hover { pointer-events: none; }
 /* 悬停读数：水平贴着指针，垂直也跟指针走（位置由脚本给，默认压在指针上方的空白处）。 */
 .tt-flow-hud { position: absolute; z-index: 3; display: none; flex-direction: column; gap: 2px; padding: 6px 10px; border: 1px solid var(--tt-b2); border-radius: 9px; background: color-mix(in srgb, var(--tt-card) 94%, transparent); transform: translateX(-50%); pointer-events: none; font: 9px var(--font-sans); color: var(--tt-t2); white-space: nowrap; }

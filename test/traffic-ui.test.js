@@ -204,8 +204,10 @@ class FakeNode {
   removeAttribute(k) { delete this.attrs[k]; }
   append(...nodes) { for (const n of nodes) this.appendChild(n); }
   appendChild(n) { if (n && typeof n === "object") this.children.push(n); return n; }
-  addEventListener() {}
-  removeEventListener() {}
+  replaceChildren(...nodes) { this.children = nodes.filter((n) => n != null); }
+  addEventListener(type, fn) { (this._listeners || (this._listeners = {}))[type] = fn; }
+  removeEventListener(type) { if (this._listeners) delete this._listeners[type]; }
+  getBoundingClientRect() { return { left: 0, top: 0, width: 680, height: 220 }; }
   querySelectorAll() { return []; }
   querySelector() { return null; }
   contains() { return false; }
@@ -236,7 +238,7 @@ const renderTrafficInto = (dashboard) => {
   return root;
 };
 
-test("renderTraffic：有流量数据时画出三张卡与每日堆叠柱，无数据的天不挂悬停文案", () => {
+test("renderTraffic：有流量数据时画出三张卡与每日堆叠柱，悬停浮层跟着指针显示当天拆分", () => {
   const root = renderTrafficInto({
     summary: { traffic: { upText: 1024, upImage: 512, downText: 2048, downMedia: 1048576 } },
     daily: [
@@ -253,10 +255,28 @@ test("renderTraffic：有流量数据时画出三张卡与每日堆叠柱，无�
   assert.equal(byClass(root, "tt-traffic-chart").length, 1);
   const cols = byClass(root, "tt-traffic-col");
   assert.equal(cols.length, 3);
-  assert.ok(cols[0].attrs.title.includes("文本上传 1 KB"), "有数据的天挂悬停文案");
-  assert.equal(cols[1].attrs.title, undefined, "没有数据的天不弹");
-  assert.ok(cols[2].attrs.title.includes("生成媒体下载 1 MB"));
   assert.equal(byClass(root, "tt-traffic-leg").length, 4, "图例四项");
+  // 柱子不再挂原生 title；浮层改成跟着指针走（与色带图同一个 .tt-flow-hud）。
+  assert.equal(cols[0].attrs.title, undefined);
+  const chart = byClass(root, "tt-traffic-chart")[0];
+  const hud = byClass(root, "tt-flow-hud")[0];
+  assert.ok(hud, "图表内有悬停浮层节点");
+  const move = chart._listeners && chart._listeners.mousemove;
+  assert.equal(typeof move, "function");
+  const slot = (680 - 50 - 8) / 3;
+  move({ clientX: 50 + slot * 0.5, clientY: 100 });
+  assert.ok(hud.className.includes("on"), "有数据的天悬停时浮层显示");
+  const tipText = plainText(hud);
+  assert.ok(tipText.includes("2026-12-17") && tipText.includes("文本上传") && tipText.includes("1 KB") && tipText.includes("总合计"), `浮层内容缺失：${tipText}`);
+  assert.ok(hud.style.left && hud.style.top, "浮层位置跟着指针算");
+  move({ clientX: 50 + slot * 1.5, clientY: 100 });
+  assert.ok(!hud.className.includes("on"), "没有数据的天不弹");
+  move({ clientX: 50 + slot * 2.5, clientY: 100 });
+  assert.ok(hud.className.includes("on"));
+  assert.ok(plainText(hud).includes("生成媒体下载") && plainText(hud).includes("1 MB"));
+  const leave = chart._listeners && chart._listeners.mouseleave;
+  leave();
+  assert.ok(!hud.className.includes("on"), "移出图表收起浮层");
 });
 
 test("renderTraffic：total 为 0 时给占位文案，图表区不画空轴", () => {
