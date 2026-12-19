@@ -600,6 +600,13 @@ function createFlowPanel() {
     // 停在两列之间时读的是曲线上那一点，而不是卡到整列。
     valueAt = (layer, fx) => splineValueAt(layer.values, fx);
     fmtValue = (v) => (flowScale === 'pct' ? (v * 100).toFixed(1) + '%' : compact(v));
+    // 「总用量」只对当前显示项（shown）求和：默认全部层都是显示项，聚焦后只剩选中的那几层。
+    // 占比模式下各层 values 是比例，读数仍要写成用量，所以另备一份绝对量序列给求和用。
+    // 只剩一个显示项时总用量就是这一项，浮层里不再另列一行。
+    const shownAbs = flowScale === 'pct'
+      ? shown.map((layer) => layer.values.map((v, k) => v * colTotals[k]))
+      : shown.map((layer) => layer.values);
+    const totalShownAt = (fx) => shown.reduce((sum, _, li) => sum + splineValueAt(shownAbs[li], fx), 0);
     const hover = node('g', { class: 'tt-flow-hover' });
     vline = node('line', { y1: 0, y2: ch, stroke: 'var(--tt-t2)', 'stroke-width': 1, 'stroke-dasharray': '3 3', 'shape-rendering': 'crispEdges', opacity: 0 });
     hover.append(vline);
@@ -630,12 +637,12 @@ function createFlowPanel() {
       hud.replaceChildren(
         h('b', {}, cellLabel(cell)),
         h('small', {}, `${(cell.calls || 0).toLocaleString()} 次调用`),
-        // 当日总用量：永远列在各层读数之前，取这一列自己的总量（占比模式下也写绝对量，不是 100%）。
-        // 只看一条总量层时不加，免得和下面那唯一一行「总量」重复。
-        ...(splittable ? [h('span', {},
+        // 总用量：当前显示项之和，与下面各层读数同一套插值；永远列在各层读数之前。
+        // 占比模式下写绝对用量，不是百分比。只显示一层时不加（它与那一层相等）。
+        ...(shown.length > 1 ? [h('span', {},
           h('i', { style: 'background:var(--tt-t2)' }),
           '总用量',
-          h('em', {}, compact(cell.totalTokens || 0)))] : []),
+          h('em', {}, compact(totalShownAt(fx))))] : []),
         ...shown.map((layer, li) => h('span', {},
           h('i', { style: `background:${COLORS[layer.colorIndex % COLORS.length]}` }),
           nameOf(layer.id),
