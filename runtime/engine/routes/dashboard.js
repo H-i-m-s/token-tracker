@@ -2,6 +2,9 @@ import { resolveHanaHome, readTextFile } from "../services/platform.js";
 import { buildVisualAnalytics } from "../services/visual-analytics.js";
 import { queryTurns, queryTurnSizes, queryTraffic } from "../services/turns-store.js";
 import { readTurnCalls } from "../services/turn-calls.js";
+// 新存储层（usage.sqlite）的查询入口：cache.usageStore 存在时，看板各数据入口走这里；
+// 不存在时保留下面原有的 sessions 内存路径（旧测试与旧缓存仍走那条）。
+import { buildUsageReport, buildUsageDetails, readTurnCallsFromStore } from "../services/usage-report.js";
 import { loadLedger } from "../services/ledger-source.js";
 import fs from "node:fs";
 import path from "node:path";
@@ -110,9 +113,11 @@ export default function (app, ctx) {
   ctx._buildDashboardData = async (params = {}, opts = {}) => {
     try {
       const cache = ctx._tokenCache;
+      const hasStore = !!cache?.usageStore;
       // 只要求“有数据”，不要求“本轮扫描已完成”：启动时缓存已从 SQLite 播下，
       // 直接拿它先渲染，扫描完成后 SSE 会把最新状态推上去。
-      if (!cache?.data || !cache.data.sessions) return { notReady: true, error: "数据未就绪" };
+      // 新库在手时不要求 cache.data.sessions（新结构里它不存在）。
+      if (!hasStore && (!cache?.data || !cache.data.sessions)) return { notReady: true, error: "数据未就绪" };
       const range = params.range || "all";
       const agent = toList(params.agent);
       const model = toList(params.model);
@@ -134,7 +139,15 @@ export default function (app, ctx) {
       // build() 需要它算账，供应商合并需要它补供应商名，末尾的 _priceTable 要交给上层。
       // 三处都从这一个对象取，不会出现「同一请求里前后看到两份价」。
       const priceTable = loadPriceTable(cache.dataDir || "");
-      const result = build({ ...cache.data, dataDir: cache.dataDir }, range, { agent, model, type, provider, from, to, ...detailsParams }, fxRate, cache.turnsStore, priceTable);
+      const filters = { agent, model, type, provider, from, to, ...detailsParams };
+      const result = hasStore
+        ? buildUsageReport({
+          store: cache.usageStore,
+          dataDir: cache.dataDir || "",
+          agentNames: cache.agentNames || cache.data?.agentNames || {},
+          range, filters, fxRate, priceTable,
+        })
+        : build({ ...cache.data, dataDir: cache.dataDir }, range, filters, fxRate, cache.turnsStore, priceTable);
       // 用 agent:list 覆盖 agentNames，保证显示名正确；标记已删除的 agent
       const activeAgentIds = new Set();
       try {
@@ -551,7 +564,16 @@ export default function (app, ctx) {
   // 与 _buildDashboardData 走同一套 range 解析与明细口径，只是不切页。
   ctx._buildDetailsRows = async (params = {}) => {
     const cache = ctx._tokenCache;
-    if (!cache?.data || !cache.data.sessions) return { notReady: true, error: "数据未就绪" };
+    const hasStore = !!cache?.usageStore;
+    if (!hasStore && (!cache?.data || !cache.data.sessions)) return { notReady: true, error: "数据未就绪" };
+    if (hasStore) {
+      const r = await buildUsageDetails({
+        store: cache.usageStore,
+        agentNames: cache.agentNames || cache.data?.agentNames || {},
+        params, allRows: true,
+      });
+      return { rows: r.rows, fxRate: await fetchFxRate(cache.dataDir) };
+    }
     const view = { ...cache.data, dataDir: cache.dataDir, turnsStore: cache.turnsStore };
     const filters = {
       agent: toList(params.agent), model: toList(params.model), type: toList(params.type), provider: toList(params.provider),
@@ -575,7 +597,16 @@ export default function (app, ctx) {
   // 范围/筛选解析、明细口径都与 _buildDashboardData 共用同一套，差别只在载荷：只回 details。
   ctx._buildDetailsOnly = async (params = {}) => {
     const cache = ctx._tokenCache;
-    if (!cache?.data || !cache.data.sessions) return { notReady: true, error: "数据未就绪" };
+    const hasStore = !!cache?.usageStore;
+    if (!hasStore && (!cache?.data || !cache.data.sessions)) return { notReady: true, error: "数据未就绪" };
+    if (hasStore) {
+      const r = await buildUsageDetails({
+        store: cache.usageStore,
+        agentNames: cache.agentNames || cache.data?.agentNames || {},
+        params, allRows: false,
+      });
+      return { details: r.details };
+    }
     const view = { ...cache.data, dataDir: cache.dataDir, turnsStore: cache.turnsStore };
     const filters = {
       agent: toList(params.agent), model: toList(params.model), type: toList(params.type), provider: toList(params.provider),
@@ -608,38 +639,68 @@ export default function (app, ctx) {
       persist: cache?.persist?.stats || data?.persist || null,
       payload: null,
     };
+    const hasStore = !!cache?.usageStore;
+    if (hasStore) out.persist = null;
 
-    // 表行数走真 SQL：turns 那条连接已经在手（与缓存同一个库文件），顺手把 sessions 也数了。
-    // 数不出来（没有 SQLite 驱动 / 还没建表）就不给数字，不用内存里的键数冒充表行数。
-    let db = null;
-    try { db = cache?.turnsStore?.open?.() || null; } catch { db = null; }
-    const countOf = (sql) => {
-      try { const row = db.prepare(sql).get(); return row ? Number(Object.values(row)[0]) : null; } catch { return null; }
-    };
-    if (db) {
-      out.tables.sessions = countOf("SELECT COUNT(*) FROM sessions");
-      out.tables.turns = countOf("SELECT COUNT(*) FROM turns");
-    }
-    if (out.tables.turns == null && typeof cache?.turnsStore?.count === "function") {
-      try { out.tables.turns = cache.turnsStore.count(); } catch {}
-    }
+    if (hasStore) {
+      // 新库（usage.sqlite）：表行数、库文件、账本条目都从这一个库数。
+      let db = null;
+      try { db = cache.usageStore.open?.() || null; } catch { db = null; }
+      const countOf = (sql) => {
+        try { const row = db.prepare(sql).get(); return row ? Number(Object.values(row)[0]) : null; } catch { return null; }
+      };
+      if (db) {
+        out.tables.sessions = countOf("SELECT COUNT(*) FROM session_files");
+        out.tables.turns = countOf("SELECT COUNT(*) FROM turns");
+        // 旧「账本行」= 按 (agent, kind, day) 聚合的一天一类一行，新库用同一口径的分组数近似。
+        out.tables.ledger = countOf(
+          "SELECT COUNT(*) FROM (SELECT 1 FROM ledger_entries WHERE kind IN ('memory','utility') GROUP BY agent, kind, day)"
+        );
+        out.ledger.rows = out.tables.ledger;
+        out.ledger.entries = countOf("SELECT COUNT(*) FROM ledger_entries");
+      }
+      // 账本本身仍是宿主那份文件（新库里只有它的条目副本），能找到旧宿主账本就报路径，否则报文件名。
+      const hostLedger = path.join(HOME, "usage-ledger.sqlite");
+      out.ledger.file = fs.existsSync(hostLedger) ? hostLedger : "usage-ledger.sqlite";
+      const usageFile = cache.usageFile || null;
+      if (usageFile && fs.existsSync(usageFile)) {
+        out.db.file = usageFile;
+        try { out.db.bytes = fs.statSync(usageFile).size; } catch {}
+        try { out.db.walBytes = fs.existsSync(usageFile + "-wal") ? fs.statSync(usageFile + "-wal").size : 0; } catch {}
+      }
+    } else {
+      // 表行数走真 SQL：turns 那条连接已经在手（与缓存同一个库文件），顺手把 sessions 也数了。
+      // 数不出来（没有 SQLite 驱动 / 还没建表）就不给数字，不用内存里的键数冒充表行数。
+      let db = null;
+      try { db = cache?.turnsStore?.open?.() || null; } catch { db = null; }
+      const countOf = (sql) => {
+        try { const row = db.prepare(sql).get(); return row ? Number(Object.values(row)[0]) : null; } catch { return null; }
+      };
+      if (db) {
+        out.tables.sessions = countOf("SELECT COUNT(*) FROM sessions");
+        out.tables.turns = countOf("SELECT COUNT(*) FROM turns");
+      }
+      if (out.tables.turns == null && typeof cache?.turnsStore?.count === "function") {
+        try { out.tables.turns = cache.turnsStore.count(); } catch {}
+      }
 
-    // 库文件：优先认 SQLite（含 WAL），拿不到就报那道追加日志。不存在的就不报。
-    const sqliteFile = cache?.cachePath ? path.join(path.dirname(cache.cachePath), "cache.sqlite") : null;
-    const pick = [sqliteFile, cache?.cachePath].find((f) => f && fs.existsSync(f)) || null;
-    if (pick) {
-      out.db.file = pick;
-      try { out.db.bytes = fs.statSync(pick).size; } catch {}
-      try { out.db.walBytes = fs.existsSync(pick + "-wal") ? fs.statSync(pick + "-wal").size : 0; } catch {}
-    }
+      // 库文件：优先认 SQLite（含 WAL），拿不到就报那道追加日志。不存在的就不报。
+      const sqliteFile = cache?.cachePath ? path.join(path.dirname(cache.cachePath), "cache.sqlite") : null;
+      const pick = [sqliteFile, cache?.cachePath].find((f) => f && fs.existsSync(f)) || null;
+      if (pick) {
+        out.db.file = pick;
+        try { out.db.bytes = fs.statSync(pick).size; } catch {}
+        try { out.db.walBytes = fs.existsSync(pick + "-wal") ? fs.statSync(pick + "-wal").size : 0; } catch {}
+      }
 
-    // 账本行：没有文件，身份就是它的内容（指纹在 size 上），所以另外给出它从哪个文件读来的。
-    if (data?.sessions) {
-      const rows = Object.keys(data.sessions).filter((k) => k.startsWith("__ledger__"));
-      out.tables.ledger = rows.length;
-      out.ledger.rows = rows.length;
-      out.ledger.entries = rows.reduce((sum, k) => sum + (Number(data.sessions[k]?.msgCount) || 0), 0);
-      out.ledger.file = data.sessions[rows[0]]?.fileName || null;
+      // 账本行：没有文件，身份就是它的内容（指纹在 size 上），所以另外给出它从哪个文件读来的。
+      if (data?.sessions) {
+        const rows = Object.keys(data.sessions).filter((k) => k.startsWith("__ledger__"));
+        out.tables.ledger = rows.length;
+        out.ledger.rows = rows.length;
+        out.ledger.entries = rows.reduce((sum, k) => sum + (Number(data.sessions[k]?.msgCount) || 0), 0);
+        out.ledger.file = data.sessions[rows[0]]?.fileName || null;
+      }
     }
 
     if (params.bytes) {
@@ -671,7 +732,14 @@ export default function (app, ctx) {
     if (!key || !Number.isFinite(n) || n < 1) {
       return { ok: false, code: "BAD_REQUEST", message: "需要 sessionKey 与 seq（≥1）" };
     }
-    const sessions = ctx._tokenCache?.data?.sessions;
+    const cache = ctx._tokenCache;
+    if (cache?.usageStore) {
+      const turn = readTurnCallsFromStore({ store: cache.usageStore, sessionKey: key, seq: n, log: ctx.log });
+      // 缺会话的文案沿用旧路（查询层给的是「会话不存在」）："找不到该会话：<key>"，便于前端/调用方按旧文案判别。
+      const shaped = turn?.code === "NO_SESSION_FILE" ? { ...turn, message: "找不到该会话：" + key } : turn;
+      return { ...shaped, sessionKey: key, seq: n };
+    }
+    const sessions = cache?.data?.sessions;
     // 只认自有键：__proto__ / constructor 这类不能被当成会话命中。
     const session = sessions && Object.prototype.hasOwnProperty.call(sessions, key) ? sessions[key] : null;
     if (!session) return { ok: false, code: "NO_SESSION_FILE", message: "找不到该会话：" + key };
@@ -749,7 +817,11 @@ export default function (app, ctx) {
     const snap = cache.realtimeSnapshot ? cache.realtimeSnapshot(cache.realtime, cache.data?.agentNames || {}) : { ...cache.realtime, balances: cache.data?._balances || null, balanceUpdatedAt: cache.realtime.balanceUpdatedAt };
     if (cache.data?._balances) snap.balances = cache.data._balances;
     if (cache.data?._subscriptionQuotas) snap.quotas = cache.data._subscriptionQuotas;
-    if (cache.data) {
+    if (cache.usageStore) {
+      const { todayData, agentCount } = todayUsageFromStore(cache.usageStore, cnToday());
+      snap.today = todayData;
+      snap.todayAgentCount = agentCount;
+    } else if (cache.data) {
       const today = cnToday();
       const todayData = cache.data.sessions && Object.values(cache.data.sessions).reduce((acc, s) => {
         const db = s.dailyBreakdown?.[today];
@@ -2031,6 +2103,40 @@ async function fetchOpenCodeGoQuota(apiConfig) {
 
 function esc(v) { return String(v).replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;"); }
 function cnToday(){return CN_DAY.format(new Date())}
+
+// 「今日用量」的新库口径：calls 的有效调用（failed=0 AND has_usage=1）+ 账本（memory/utility），
+// 字段形状与旧 widget 从 sessions.dailyBreakdown 累出来的 todayData 一致；
+// todayAgentCount = 当日有效调用或账本里出现过的不同 agent 数。
+function todayUsageFromStore(store, today) {
+  const db = store.open();
+  const n = (v) => Number(v) || 0;
+  const callRow = db.prepare(
+    "SELECT COALESCE(SUM(input), 0) AS input, COALESCE(SUM(output), 0) AS output, " +
+    "COALESCE(SUM(cache_read), 0) AS cacheRead, COALESCE(SUM(total), 0) AS totalTokens, " +
+    "COUNT(*) AS assistantCount FROM calls WHERE day = ? AND failed = 0 AND has_usage = 1"
+  ).get(today) || {};
+  // 账本 input 是归档原值；与旧 scanLedger / buildUsageReport 同口径：cache_read>0 且 input>=cache_read 时减去 cache_read。
+  const ledgerRow = db.prepare(
+    "SELECT COALESCE(SUM(CASE WHEN cache_read > 0 AND input >= cache_read THEN input - cache_read ELSE input END), 0) AS input, " +
+    "COALESCE(SUM(output), 0) AS output, COALESCE(SUM(cache_read), 0) AS cacheRead, " +
+    "COALESCE(SUM(total), 0) AS totalTokens, COUNT(*) AS assistantCount " +
+    "FROM ledger_entries WHERE day = ? AND kind IN ('memory','utility')"
+  ).get(today) || {};
+  const agents = db.prepare(
+    "SELECT DISTINCT agent FROM calls WHERE day = ? AND failed = 0 AND has_usage = 1 " +
+    "UNION SELECT DISTINCT agent FROM ledger_entries WHERE day = ? AND kind IN ('memory','utility')"
+  ).all(today, today);
+  return {
+    todayData: {
+      input: n(callRow.input) + n(ledgerRow.input),
+      output: n(callRow.output) + n(ledgerRow.output),
+      cacheRead: n(callRow.cacheRead) + n(ledgerRow.cacheRead),
+      totalTokens: n(callRow.totalTokens) + n(ledgerRow.totalTokens),
+      assistantCount: n(callRow.assistantCount) + n(ledgerRow.assistantCount),
+    },
+    agentCount: agents.length,
+  };
+}
 
 // realtimeSnapshot 函数不再重复定义；使用 cache.realtimeSnapshot（由 index.js onload 时挂入到 shared）
 
