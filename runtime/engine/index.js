@@ -452,13 +452,13 @@ export default class TokenTrackerPlugin {
         balanceUpdatedAt: shared.balanceSnapshot?.updatedAt || null,
         agentNames: shared.agentNames || cacheData?.agentNames || {},
         lastScan: cacheData?.lastScan || null,
-        // 显示口径跟着快照走：看板与卡片每几秒取一次快照，在设置页（或另一张卡）改完单位或货币，
+        // 显示口径跟着快照走：看板与卡片每几秒取一次快照，在设置页（或另一张卡）改完单位、货币或堆叠，
         // 它们能在下一拍就地重画，不用等用户重开页面。就两三个小 JSON 的读。
         // 汇率先从看板 summary 拿（它是算钱时那一次真用的值）；引擎自己的汇率缓存作为兜底，
         // 这样还没打开过看板的时候，左侧摘要、设置页样例也能按正确汇率显示。
         display: (() => {
           const d = settings.read().display;
-          return { units: d.units, currency: d.currency, fxRate: cachedFxRate(dataDir) };
+          return { units: d.units, currency: d.currency, stack: d.stack, fxRate: cachedFxRate(dataDir) };
         })(),
         // 落盘统计（第 0 步的可观测性）：写入次数、累计字节、上次原因与耗时、今日累计
         persist: shared.persist?.stats || cacheData?.persist || null,

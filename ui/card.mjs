@@ -116,6 +116,8 @@ export class CardApp extends WorkspaceApp {
       // 与看板同一行同一个口子（写法、落盘、重画都在基类里）。
       createUnitRow(key => this.applyUnits(key)),
       createCurrencyRow(key => this.applyCurrency(key)),
+      // 堆叠开关与看板同一行（元素与方法都在基类里），也读同一份当前值。
+      this.flowStackRow(),
       h('div', { className: 'tt-display-sep' }),
       ...CARD_VIEWS.map(view => {
         const checked = tabs.includes(view.id), blocked = checked && tabs.length === 1;

@@ -14,6 +14,7 @@ import { h, RANGES, fmt, formatDateTime, createPills, createUnitRow, createCurre
 import { enhanceSelects, closeOpenSelect } from "./custom-select.mjs";
 import { getUnitSystem, setUnitSystem, unitsFromSnapshot } from "./units.mjs";
 import { getCurrency, setCurrency, setFxRate, getFxRate, currencyFromSnapshot } from "./currency.mjs";
+import { getFlowStack, setFlowStack, stackFromSnapshot } from "./flow-stack.mjs";
 import { DETAIL_SORTS, DETAIL_THRESHOLDS, viewRows, sumTokens, pageSlice, hitRate, decodeRows } from "./details-view.mjs";
 import { createDateField, closeOpenDate } from "./custom-date.mjs";
 import { createViewGestures } from "./view-track.mjs";
@@ -464,9 +465,15 @@ export class WorkspaceApp {
       const units = unitsFromSnapshot(this.snapshot);
       const unitsChanged = !!units && units !== getUnitSystem();
       if (unitsChanged) setUnitSystem(units);
+      // 堆叠同理：快照带了这一项（布尔）才对齐，没带（旧引擎 / mock）不覆盖当前值。
+      const stack = stackFromSnapshot(this.snapshot);
+      const stackChanged = stack !== null && stack !== getFlowStack();
+      if (stackChanged) setFlowStack(stack);
       // 货币同理：口径或汇率任一变了都要重画（人民币换汇率就是换数值）。
-      const currencyChanged = this.syncCurrencyFromSnapshot({ repaint: !unitsChanged });
-      if (unitsChanged && !currencyChanged) this.repaintForDisplay();
+      // 单位 / 堆叠在本地已经对齐过了，所以告诉货币那边不必自己再画一次 —— 几处变动合成一次重画。
+      const localChanged = unitsChanged || stackChanged;
+      const currencyChanged = this.syncCurrencyFromSnapshot({ repaint: !localChanged });
+      if (localChanged && !currencyChanged) this.repaintForDisplay();
       if (this.snapshot?.realtime) {
         this.sparkHistory.push(Number(this.snapshot.realtime.tps) || 0);
         if (this.sparkHistory.length > MAX_SPARK_POINTS) this.sparkHistory.shift();
@@ -786,6 +793,31 @@ export class WorkspaceApp {
     this.repaintForDisplay();
   }
 
+  // 堆叠开关（用量总览色带图）：先落盘，无论成没成都要把当前值换过来再重画 ——
+  // 存失败时至少本次画面里开关是管用的，错误文案会说明它没存住。
+  async applyFlowStack(on) {
+    try {
+      await this.api.saveSettings({ display: { stack: !!on } });
+    } catch (err) {
+      this.setError?.(`堆叠设置没能存下来（本次只在当前画面生效）：${err?.message || err}`);
+    }
+    setFlowStack(on);
+    this.repaintForDisplay();
+  }
+
+  // 显示设置菜单里的一行「堆叠」：左标签 + 胶囊开关（与旁边几行同一个结构）。
+  // dataset 不写 pref：syncInputStatusSwitches 只认 [data-pref]，那不是这一行的开关。
+  // 状态读 ui/flow-stack.mjs 的当前值（菜单重建后不会写死）。
+  flowStackRow() {
+    return h("div", { className: "tt-inputstatus-row" },
+      h("span", { className: "tt-inputstatus-label" }, "堆叠"),
+      h("button", {
+        type: "button", className: "tt-switch", dataset: { stack: "1" },
+        "aria-pressed": String(getFlowStack()), "aria-label": "堆叠",
+        onClick: () => this.applyFlowStack(!getFlowStack()),
+      }));
+  }
+
   // 口径换了就把读到它们的那几块重画一遍。
   // 两个入口：这个菜单里刚换完、快照里发现别的页面换过。
   repaintForDisplay() {
@@ -843,6 +875,7 @@ export class WorkspaceApp {
         // 货币紧跟其后：两行同一个结构（左标签、下拉整行）。
         createUnitRow((key) => this.applyUnits(key)),
         createCurrencyRow((key) => this.applyCurrency(key)),
+        this.flowStackRow(),
         h("div", { className: "tt-display-sep" }),
         prefRow("card", "对话框卡片"),
         prefRow("cache", "缓存"),

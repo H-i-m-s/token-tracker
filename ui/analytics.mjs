@@ -6,6 +6,7 @@ import { scaleText } from './units.mjs';
 import { asList, pickValues, modsOf } from './selection.mjs';
 import { splineCurve, splineValueAt } from './curve.mjs';
 import { upgradeTitles } from './hover-tip.mjs';
+import { getFlowStack } from './flow-stack.mjs';
 
 const COLORS = ['#d1b477', '#7ea3cf', '#81b4a1', '#c68487', '#aa97c8', '#a7b779', '#bd987b', '#8897aa'];
 
@@ -39,6 +40,41 @@ export function dailyAverage(total, days) {
   if (!Number.isFinite(n) || !Number.isFinite(d) || d <= 0) return null;
   return n / d;
 }
+
+// 色带图的堆叠边界：图例自左向右 = 堆叠自上而下，所以第 0 层在最上面。
+// 第 k 层的上边界是第 k..末尾各层逐列相加（它的贴顶高度），下边界是第 k+1..末尾各层逐列相加
+//（最后一层贴底，下边界恒 0；第 0 层的下边界就是第 1 层的上边界）。
+// 某层缺这一列（数组比列数短、或格子里是空）按 0 算，不能变成 NaN 把整条边抹掉。
+// 这组边界只用来画几何：hud 读数与图例数值仍取各层自己的量，不是累计坐标。
+// 抽成导出函数是为了让测试直接核边界口径——画图那里用的就是它。
+const columnValue = (values, k) => {
+  const v = values ? values[k] : 0;
+  return Number.isFinite(v) ? v : 0;
+};
+
+export function stackBands(layerValues, count) {
+  const n = Math.max(0, Number(count) || 0);
+  const layers = [...layerValues].reverse();
+  const bands = new Array(layers.length);
+  let below = new Array(n).fill(0);      // 这一层下面各层之和，也就是它的下边界
+  for (let i = 0; i < layers.length; i++) {
+    const values = layers[i];
+    const top = below.map((v, k) => v + columnValue(values, k));
+    bands[layers.length - 1 - i] = { top, bottom: below };
+    below = top;
+  }
+  return bands;
+}
+
+// 不堆叠（独立成线）：每层各自从基线起，上边界就是它自己的 values，下边界恒 0。
+export function flatBands(layerValues, count) {
+  const n = Math.max(0, Number(count) || 0);
+  return layerValues.map((values) => ({
+    top: new Array(n).fill(0).map((_, k) => columnValue(values, k)),
+    bottom: new Array(n).fill(0),
+  }));
+}
+
 function node(tag, attrs = {}, children = []) {
   const el = document.createElementNS('http://www.w3.org/2000/svg', tag);
   for (const [k,v] of Object.entries(attrs)) el.setAttribute(k, String(v));
@@ -120,32 +156,34 @@ const anchors = { model: null, agent: null, focus: null };
 // 中点插值的平滑曲线段（不含起笔的 M）。上下边界用同一套算法，层与层之间才不露缝。
 const axisX = (i, count, width) => (count <= 1 ? width / 2 : (i * width) / (count - 1));
 
-// 叠加：每条曲线各自从基线画起，互相重叠。
-// 这是「0–24 时分布」那张图的形状：填充很淡，重叠层数越多颜色越深，描边始终清楚。
-//
+// 色带的几何：上边界正向样条 → 右下角竖线 → 下边界反序样条（从右往左，splineCurve 收 dx 为负）→ Z 闭合。
 // 每层返回两个 d，不是两个几何：
-//   area —— 曲线 + 落到基线 + 沿基线拉回 + 闭合。只用来填色。
-//   line —— 光秃曲的那段曲线，不闭合。只用来描边。
+//   area —— 闭合的整条色带。只用来填色。
+//   line —— 光秃的上边界曲线，不闭合。只用来描边。
 //
-// 为什么非要拆：面积图的填充路径必须闭合，闭合就会在末点竖直落到底，
+// 命令骨架在「独立成线」与「堆叠」下完全一致：独立模式的下边界也走零值样条，不是一条直线 L。
+// 段数与命令类型一一对应，同一条 path 的 d 才能逐点插值——开关堆叠时形状是流过去的，不是硬跳。
+//
+// 为什么填充与描边要拆两条 path：面积图的填充路径必须闭合，闭合会在末点竖直落到底，
 // 那条竖边是画法上的收尾边，不是数据。以前 fill 与 stroke 挂同一条 path，
 // 描边自然会把它一起描亮，而填充只有 .15 不透明度；最右那一列又正好压在右边框上，
 // 于是远处看就成了「用量掉到 0」。拆开后竖边还在（不填色就没这层了），
 // 但它不再被描一道亮线，眼睛读的是「图到这里为止」。
-function overlayPaths(layers, count, width, height, max) {
+// 抽成导出函数是为了让测试直接核命令骨架——堆叠与独立成线必须段段对得上。
+export function bandPaths(bands, count, width, height, max) {
   const Y = (v) => height - (v / max) * (height - 6);
-  return layers.map((layer) => {
+  return bands.map((band) => {
     if (!count) return { area: '', line: '' };
-    const pts = layer.values.map((v, i) => [axisX(i, count, width), Y(v)]);
-    const curve = `M${pts[0][0]},${pts[0][1]}` + splineCurve(pts);
+    const ptsOf = (values) => values.map((v, i) => [axisX(i, count, width), Y(v)]);
+    const top = ptsOf(band.top);
+    const bottom = ptsOf(band.bottom).reverse();
+    const curve = `M${top[0][0]},${top[0][1]}` + splineCurve(top);
     const area = curve
-      + ` L${axisX(count - 1, count, width)},${height} L${axisX(0, count, width)},${height} Z`;
+      + ` L${bottom[0][0]},${bottom[0][1]}` + splineCurve(bottom)
+      + ' Z';
     return { area, line: curve };
   });
 }
-
-// 堆叠图的其他用处（日模型占比柱）走各自的构造，这里不再需要 stackedAreaPaths：
-// 河流图的占比改成了“各层独立成线”，与绝对量共用同一套几何，两个模式之间才能逐点插值。
 
 // ── 时间刻度 ──
 // 顶部时间选项是唯一的尺子：跨度 ≤7 天按小时，其余按天。看板上所有时间序列图都走这里，
@@ -186,7 +224,7 @@ function createFlowPanel() {
   let agentNames = {};
   let shown = [], dots = [], vline = null, span = 1, stepX = 0, max = 1;
   let valueAt = () => 0, fmtValue = () => '';
-  const pathEls = new Map();        // 层 id -> { el, columns, values, max }
+  const pathEls = new Map();        // 层 id -> { el, columns, top, bottom, max }
   const FLOW_MS = 260;              // 与 CSS 那条 S 形过渡同长，用来安排“降完再淡”
   const W = 1000, H = 300, PAD_L = 90, PAD_B = 40, PAD_T = 8;
   const cw = W - PAD_L - 10, ch = H - PAD_B - PAD_T;
@@ -313,15 +351,20 @@ function createFlowPanel() {
     void el.getBoundingClientRect();
     el.style.transition = '';
   };
-  const resample = (rec, count) => {
-    const from = Math.max(1, rec.values.length - 1);
-    return new Array(count).fill(0).map((_, k) => splineValueAt(rec.values, (k / Math.max(1, count - 1)) * from));
+  const resampleValues = (values, count) => {
+    const from = Math.max(1, values.length - 1);
+    return new Array(count).fill(0).map((_, k) => splineValueAt(values, (k / Math.max(1, count - 1)) * from));
   };
-  // 一条零形状（涨起来 / 降下去用的两端），同样返回两半。
+  // 旧形状按新列数钉住：上、下两条边界都要重采样，只钉一条那条边会当面跳过去。
+  const pinResampled = (rec, count) => {
+    if (!rec.top.length) return;
+    pinShape(rec, buildOne(resampleValues(rec.top, count), resampleValues(rec.bottom, count), count, rec.max));
+  };
+  // 一条零形状（涨起来 / 降下去用的两端），同样返回两半：上下两条边界都取 0。
   // 上限用调用处当前的 max：零值在哪个上限下都落基线，形状一样，
   // 但传同一个 max 可以保证段数与别的形状一致（与原来那句补零的语义对齐）。
-  const zeroShape = (count, m) => overlayPaths([{ values: new Array(count).fill(0) }], count, cw, ch, m)[0];
-  const buildOne = (values, count, m) => overlayPaths([{ values }], count, cw, ch, m)[0] || { area: '', line: '' };
+  const buildOne = (top, bottom, count, m) => bandPaths([{ top, bottom }], count, cw, ch, m)[0] || { area: '', line: '' };
+  const zeroShape = (count, m) => buildOne(new Array(count).fill(0), new Array(count).fill(0), count, m);
   // 一层 = 一组（填充 + 描边）。两条子 path 共用同一个 d 来源，
   // 但给不同的 paint 属性：一条只管填、一条只管描。
   const makePath = (layer, d) => {
@@ -378,7 +421,7 @@ function createFlowPanel() {
         btn.title = btn.disabled ? '只有总量一层时，占比恒为 100%' : '';
       }
     }
-    // 这四颗按钮的 title 是上面逐帧重算的（可点时是空串）。赋值在扫描之后，
+    // 这三颗按钮的 title 是上面逐帧重算的（可点时是空串）。赋值在扫描之后，
     // 而列表那一层不会再扫它，所以在这里补一次：赋值与升级必须相邻，
     // 顺序反了就只能挂上上一帧的空文案，原生提示会重新冒出来。
     // 空串那条 upgradeTitles 自己会跳过（不给空提示，也不留 aria-label）。
@@ -423,13 +466,22 @@ function createFlowPanel() {
     // 全体叠起来的高度上（本机数据 23.52 亿，由 08-13 一天撑着），小层就被压成一条线。
     // 占比模式仍旧固定 1（每列归一才有意义），单选仍是它自己的尺度。
     const shownMax = Math.max(0.01, ...shown.flatMap((l) => l.values));
+    // 堆叠开关：读的是显示设置里的持久值（ui/flow-stack.mjs，快照对齐、菜单拨动）。
+    // 绝对量与占比两个模式都受它影响：占比下堆叠就是堆到 100%。
+    const stackOn = getFlowStack();
+    // 图例自左向右 = 堆叠自上而下，shown 的顺序就是图例顺序（经聚焦过滤，顺序不变）。
+    // 不堆叠时每层 top = 自己、bottom = 全 0；两种形态的边界都交给同一套色带几何。
+    const layerValues = shown.map((l) => l.values);
+    const bands = stackOn ? stackBands(layerValues, cells.length) : flatBands(layerValues, cells.length);
+    // 堆叠时绝对量上限取最顶层上边界（各层之和，聚焦时是所选几层之和）的峰值。
+    // 占比模式仍旧固定 1（每列归一才有意义），单选仍是它自己的尺度。
     max = flowScale === 'pct'
       ? (solo ? Math.max(...solo.values, 0.01) : 1)
-      : Math.max(1, shownMax);
+      : (stackOn ? Math.max(1, ...bands[0].top) : Math.max(1, shownMax));
     // 两个模式共用同一套几何：占比只是把每层的值换成了“占当列的比例”（见上面 values 那段），
     // 纵轴从 Token 绝对量变成 0–100%。同一批节点、同一套命令结构，切换时就能逐点插值，
     // 是真正的形状变换，而不是两套图叠着淡入淡出。
-    const paths = overlayPaths(shown, cells.length, cw, ch, max);
+    const paths = bandPaths(bands, cells.length, cw, ch, max);
     // 轴标签不画进 SVG。SVG 随容器等比缩放，字会一起变大变小；
     // 改成叠一层 HTML，位置用百分比跟着图走，字号是普通 CSS px，永远不变。
     const yTicks = [], xTicks = [];
@@ -453,7 +505,7 @@ function createFlowPanel() {
       // ① 真的不再画的层：先缓降到 0（保持自己的颜色），降完再淡掉、移除
       for (const { rec, adopted } of idle) {
         if (adopted) continue;                                  // 这具元素已被认领，别送走
-        if (rec.columns !== cells.length) pinShape(rec, rec.values.length ? buildOne(resample(rec, cells.length), cells.length, rec.max) : null);
+        if (rec.columns !== cells.length) pinResampled(rec, cells.length);
         const flat = zeroShape(cells.length, max);
         rec.areaEl.setAttribute('d', flat.area);
         rec.lineEl.setAttribute('d', flat.line);
@@ -474,7 +526,7 @@ function createFlowPanel() {
         if (fresh) {
           // makePath 返回的是那个组本身（已带子节点），这里把手柄一起记在 rec 上。
           const made = makePath(layer, null);
-          rec = { ...made, columns: cells.length, values: [], max: 1 };
+          rec = { ...made, columns: cells.length, top: [], bottom: [], max: 1 };
         } else {
           // 刚从占比切回来：这具节点是被寄存的。先接回文档，再把旧形状钉住，
           // 顺序不能反——元素不在文档里时逼布局是没用的。
@@ -482,7 +534,7 @@ function createFlowPanel() {
             pathsLayer.append(rec.el);
             pinShape(rec, rec.held || zeroShape(cells.length, max));
           }
-          if (rec.columns !== cells.length) pinShape(rec, rec.values.length ? buildOne(resample(rec, cells.length), cells.length, rec.max) : null);
+          if (rec.columns !== cells.length) pinResampled(rec, cells.length);
         }
         // 次序：不动。同一帧里把节点摘下来重插（不管 append 还是 insertBefore），
         // 浏览器就把它当成新插入的元素，d 的过渡不会建立。而且叠放先后本来就不该每帧变。
@@ -512,7 +564,8 @@ function createFlowPanel() {
         const tip = rec.el.querySelector('title');
         if (tip) tip.textContent = `${nameOf(layer.id)} · ${compact(layer.total)} Token`;   // 换了身份的要改名
         rec.columns = cells.length;
-        rec.values = layer.values;
+        rec.top = bands[i].top;
+        rec.bottom = bands[i].bottom;
         rec.max = max;
         pathEls.set(layer.id, rec);
       });
@@ -566,9 +619,10 @@ function createFlowPanel() {
       const vx = fx * stepX;
       vline.setAttribute('x1', vx); vline.setAttribute('x2', vx); vline.setAttribute('opacity', '1');
       shown.forEach((layer, li) => {
-        const v = valueAt(layer, fx);
+        // 圆点落在这一层的上边界上：堆叠时是这一层的上沿（top），不堆叠时就是它自己。
+        const y = splineValueAt(bands[li].top, fx);
         dots[li].setAttribute('cx', vx);
-        dots[li].setAttribute('cy', ch - (v / max) * (ch - 6));
+        dots[li].setAttribute('cy', ch - (y / max) * (ch - 6));
         dots[li].setAttribute('opacity', '1');
       });
       // 日期取最近的一列（半天那种中间值写出来没意义），数值才是插值结果。
@@ -576,6 +630,12 @@ function createFlowPanel() {
       hud.replaceChildren(
         h('b', {}, cellLabel(cell)),
         h('small', {}, `${(cell.calls || 0).toLocaleString()} 次调用`),
+        // 当日总用量：永远列在各层读数之前，取这一列自己的总量（占比模式下也写绝对量，不是 100%）。
+        // 只看一条总量层时不加，免得和下面那唯一一行「总量」重复。
+        ...(splittable ? [h('span', {},
+          h('i', { style: 'background:var(--tt-t2)' }),
+          '总用量',
+          h('em', {}, compact(cell.totalTokens || 0)))] : []),
         ...shown.map((layer, li) => h('span', {},
           h('i', { style: `background:${COLORS[layer.colorIndex % COLORS.length]}` }),
           nameOf(layer.id),
@@ -647,7 +707,7 @@ function createFlowPanel() {
               : h('small', {}, '只有总量')),
           splittable ? h('small', {}, '点一下只看这一层 · Shift / Ctrl 点可多看几层 · 再点取消') : null))));
     legendLayout = snapshotLegend();
-    // 叠加模式下各层独立成线，叠满不等于总量，页脚不能再那么写。
+    // 叠加模式下各层独立成线，叠满不等于总量，页脚不能再那么写；堆叠时叠满就是顶边。
     const scaleNote = !splittable
       ? '按模型或供应商筛选时只显示总量'
       : solo
@@ -655,10 +715,16 @@ function createFlowPanel() {
         : flowDimension === 'model' && ids.length === 1
           ? '只看所选模型自己的用量'
           : (flowScale === 'pct'
-            ? '每条线是这一层占当列的比例，纵轴 0–100%'
-            : (flowFocus.length > 1
-              ? `各层独立成线，纵轴按所选的 ${flowFocus.length} 层里最高的一条缩放`
-              : '各层独立成线，重叠处自然加深'));
+            ? (stackOn
+              ? '各层按占比堆叠，纵轴 0–100%'
+              : '每条线是这一层占当列的比例，纵轴 0–100%')
+            : (stackOn
+              ? (flowFocus.length > 1
+                ? `按图例顺序堆叠所选的 ${flowFocus.length} 层，纵轴按这几层之和缩放`
+                : '按图例顺序自上而下堆叠，顶边是各层之和，纵轴按合计峰值缩放')
+              : (flowFocus.length > 1
+                ? `各层独立成线，纵轴按所选的 ${flowFocus.length} 层里最高的一条缩放`
+                : '各层独立成线，重叠处自然加深')));
     const lastCell = cells[cells.length - 1];
     foot.textContent = useHour
       ? `按小时 · ${cells[0].date}${lastCell.date === cells[0].date ? '' : ' → ' + lastCell.date} · 共 ${cells.length} 小时 · ${scaleNote}`
