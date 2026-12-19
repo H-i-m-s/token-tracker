@@ -89,20 +89,16 @@ test("会话分叉复制的历史只统计一次，重复扫描也不再加", as
   const shared = engine.ctx._tokenCache;
   await shared.scan(true);
 
-  const sum = () => {
-    let n = 0;
-    for (const row of Object.values(shared.data.sessions)) n += row.totalTokens || 0;
-    return n;
-  };
+  const db = shared.usageStore.open();
+  const sum = () => Number(db.prepare("SELECT COALESCE(SUM(total), 0) AS n FROM turns").get().n) || 0;
+  const totalOf = (key) => Number(db.prepare("SELECT COALESCE(SUM(total), 0) AS n FROM turns WHERE session_key = ?").get(key).n) || 0;
 
   // 100 + 200 + 300：父的历史被复制进子文件，但只算一遍
   assert.equal(sum(), 600, "重复的 entry 只应统计一次");
 
   // 子会话自己那一轮照常算在它名下
-  const child = shared.data.sessions["hanako::desktop::::2026-11-25T03-00-00-000Z_sess-b.jsonl"];
-  assert.equal(child.totalTokens, 300, "子会话只留它自己的新增");
-  const parent = shared.data.sessions["hanako::desktop::::2026-11-25T01-00-00-000Z_sess-a.jsonl"];
-  assert.equal(parent.totalTokens, 300, "父会话保留自己的全部");
+  assert.equal(totalOf("hanako::desktop::::2026-11-25T03-00-00-000Z_sess-b.jsonl"), 300, "子会话只留它自己的新增");
+  assert.equal(totalOf("hanako::desktop::::2026-11-25T01-00-00-000Z_sess-a.jsonl"), 300, "父会话保留自己的全部");
 
   // 再扫一次：mtime 没变，结果不变
   await shared.scan(true);
@@ -122,11 +118,8 @@ test("会话文件继续增长时，只加新增那一轮", async () => {
   );
   await shared.scan(false);
 
-  const sum = () => {
-    let n = 0;
-    for (const row of Object.values(shared.data.sessions)) n += row.totalTokens || 0;
-    return n;
-  };
+  const db = shared.usageStore.open();
+  const sum = () => Number(db.prepare("SELECT COALESCE(SUM(total), 0) AS n FROM turns").get().n) || 0;
   assert.equal(sum(), 1000, "600 + 新增的 400");
 });
 

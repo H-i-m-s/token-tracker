@@ -1,3 +1,5 @@
+// 旧 token-cache.json 快照（及其边车）已不在引擎的消费路径上：
+// 新库 usage.sqlite 接管后，启动不再读它、也不会误删它。
 import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -5,7 +7,7 @@ import os from "node:os";
 import path from "node:path";
 import { loadSqliteDriver } from "../runtime/engine/services/cache-store.js";
 
-// 必须在 import 引擎前指定 HOME（引擎顶层据此解析 agents / usage-ledger.json 路径）。
+// 必须在 import 引擎前指定 HOME（引擎顶层据此解析 agents / usage-ledger 路径）。
 const home = fs.mkdtempSync(path.join(os.tmpdir(), "tt-home-"));
 fs.mkdirSync(path.join(home, "agents"), { recursive: true });
 process.env.HANA_HOME = home;
@@ -28,41 +30,48 @@ function makeEngine(log, disposers, dataDir) {
 
 const log = { info() {}, warn() {}, error() {} };
 
-test("sqlite 导入旧快照后清理 .journal / .meta 边车，留下自洽的 .imported", { skip: !hasSqlite }, async () => {
+test("旧 token-cache.json 不再被引擎消费：新库正常建起，旧快照与边车原样保留", { skip: !hasSqlite }, async () => {
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "tt-data-"));
   const cachePath = path.join(dataDir, "token-cache.json");
-  fs.writeFileSync(cachePath, JSON.stringify({ version: 21, lastScan: "legacy", sessions: { a: { mtime: 1, size: 1 } } }));
+  const snapshot = JSON.stringify({ version: 21, lastScan: "legacy", sessions: { a: { mtime: 1, size: 1 } } });
+  fs.writeFileSync(cachePath, snapshot);
   fs.writeFileSync(cachePath + ".journal", JSON.stringify({ k: "b", m: 2, s: 2, v: { mtime: 2, size: 2 } }) + "\n");
   fs.writeFileSync(cachePath + ".meta", JSON.stringify({ lastScan: "stale-meta", persist: { writes: 99 } }));
 
   const disposers = [];
   const engine = makeEngine(log, disposers, dataDir);
   await engine.onload();
-
-  assert.ok(!fs.existsSync(cachePath), "旧 JSON 应被改名");
-  assert.ok(!fs.existsSync(cachePath + ".meta"), "遗留 meta 应被清理，避免日后降级复活 stale");
-  assert.ok(!fs.existsSync(cachePath + ".journal"), "遗留 journal 应被清理");
-  const imported = JSON.parse(fs.readFileSync(cachePath + ".imported", "utf8"));
-  assert.ok(imported.sessions.a, "留底应含基线会话");
-  assert.ok(imported.sessions.b, "留底应含日志里的会话（自洽）");
-
-  for (const fn of disposers.reverse()) { try { fn(); } catch {} }
+  const shared = engine.ctx._tokenCache;
+  try {
+    await shared.scanPromise;
+    assert.ok(fs.existsSync(path.join(dataDir, "usage.sqlite")), "新库已建起");
+    assert.equal(fs.readFileSync(cachePath, "utf8"), snapshot, "旧 JSON 快照原样保留，不被消费也不被删除");
+    assert.ok(fs.existsSync(cachePath + ".journal"), "旧 journal 边车原样保留");
+    assert.ok(fs.existsSync(cachePath + ".meta"), "旧 meta 边车原样保留");
+  } finally {
+    for (const fn of disposers.reverse()) { try { fn(); } catch {} }
+  }
 });
 
-test("sqlite 导入时已存在的 .imported 备份不被删除，改用带时间戳的新备份", { skip: !hasSqlite }, async () => {
+test("重启：已有 usage.sqlite 时直接复用，不重新迁移", { skip: !hasSqlite }, async () => {
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "tt-data-"));
-  const cachePath = path.join(dataDir, "token-cache.json");
-  fs.writeFileSync(cachePath, JSON.stringify({ version: 21, lastScan: "legacy", sessions: { a: { mtime: 1, size: 1 } } }));
-  fs.writeFileSync(cachePath + ".imported", "OLD-CACHE-BACKUP");
+  const d1 = [];
+  const e1 = makeEngine(log, d1, dataDir);
+  await e1.onload();
+  const s1 = e1.ctx._tokenCache;
+  await s1.scanPromise;
+  const versionBefore = s1.usageStore.getMeta("scan_version", null);
+  for (const fn of d1.reverse()) { try { fn(); } catch {} }
 
-  const disposers = [];
-  const engine = makeEngine(log, disposers, dataDir);
-  await engine.onload();
-
-  assert.equal(fs.readFileSync(cachePath + ".imported", "utf8"), "OLD-CACHE-BACKUP", "既有备份必须原样保留");
-  const ts = fs.readdirSync(dataDir).filter((n) => n.startsWith("token-cache.json.imported-"));
-  assert.equal(ts.length, 1, "本次快照应落到带时间戳的新备份");
-  assert.ok(JSON.parse(fs.readFileSync(path.join(dataDir, ts[0]), "utf8")).sessions.a);
-
-  for (const fn of disposers.reverse()) { try { fn(); } catch {} }
+  const d2 = [];
+  const e2 = makeEngine(log, d2, dataDir);
+  await e2.onload();
+  const s2 = e2.ctx._tokenCache;
+  try {
+    await s2.scanPromise;
+    assert.equal(s2.usageStore.getMeta("scan_version", null), versionBefore, "重启后元信息沿用原库");
+    assert.equal(fs.readdirSync(dataDir).filter((n) => n.startsWith("legacy-storage-")).length, 0, "没有旧文件可迁，不产生留底目录");
+  } finally {
+    for (const fn of d2.reverse()) { try { fn(); } catch {} }
+  }
 });

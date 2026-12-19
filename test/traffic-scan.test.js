@@ -12,7 +12,7 @@ process.env.TOKEN_TRACKER_DATA_DIR = baseDataDir;
 
 const { default: Engine } = await import("../runtime/engine/index.js");
 const { default: registerDashboard } = await import("../runtime/engine/routes/dashboard.js");
-const { createSqliteTurnsStore, queryTurns } = await import("../runtime/engine/services/turns-store.js");
+const { createSqliteTurnsStore } = await import("../runtime/engine/services/turns-store.js");
 const { loadSqliteDriver } = await import("../runtime/engine/services/cache-store.js");
 const { readTurnCalls } = await import("../runtime/engine/services/turn-calls.js");
 const { computeSessionTraffic } = await import("../runtime/engine/services/traffic.js");
@@ -50,6 +50,7 @@ async function boot(dataDir = null) {
   await engine.onload();
   registerDashboard({ get() {}, post() {} }, engine.ctx);
   const shared = engine.ctx._tokenCache;
+  await shared.scanPromise;
   await shared.scan(false);   // 首轮版本不匹配 → 全量
   return {
     shared,
@@ -63,6 +64,31 @@ function setMtime(file, sec) {
   const t = new Date(Date.now() + sec * 1000);
   fs.utimesSync(file, t, t);
   return t.getTime();
+}
+
+// ── 新库查询助手 ──
+const turnsOf = (shared, key) => shared.usageStore.open()
+  .prepare("SELECT * FROM turns WHERE session_key = ? ORDER BY seq ASC").all(key);
+const callsOf = (shared, key) => shared.usageStore.open()
+  .prepare("SELECT * FROM calls WHERE session_key = ? ORDER BY call_no ASC").all(key);
+const trafficOfRow = (r) => ({
+  upText: Number(r.up_text) || 0, upImage: Number(r.up_image) || 0,
+  downText: Number(r.down_text) || 0, downMedia: Number(r.down_media) || 0,
+});
+function dayTraffic(shared, day, key = null) {
+  const db = shared.usageStore.open();
+  const cols = "COALESCE(SUM(up_text),0) AS upText, COALESCE(SUM(up_image),0) AS upImage, " +
+    "COALESCE(SUM(down_text),0) AS downText, COALESCE(SUM(down_media),0) AS downMedia";
+  const row = key
+    ? db.prepare(`SELECT ${cols} FROM turns WHERE day = ? AND session_key = ?`).get(day, key)
+    : db.prepare(`SELECT ${cols} FROM turns WHERE day = ?`).get(day);
+  return {
+    upText: Number(row.upText) || 0, upImage: Number(row.upImage) || 0,
+    downText: Number(row.downText) || 0, downMedia: Number(row.downMedia) || 0,
+  };
+}
+function sumTurns(shared, sql, ...params) {
+  return Number(shared.usageStore.open().prepare(sql).get(...params)?.n) || 0;
 }
 
 // ── 合成 entry 的构造器（字段与真实会话文件一致：id + parentId 链） ──
@@ -136,7 +162,7 @@ function normalSession(prefix) {
 
 // ───────────────────────────── 1. 正常会话 ─────────────────────────────
 
-test("正常会话：流量按 traffic.js 口径累加到轮次、turns 行与 dailyBreakdown", async () => {
+test("正常会话：流量按 traffic.js 口径累加到轮次、turns 行与当日合计", async () => {
   resetSessions();
   const { ids, entries } = normalSession("s1");
   const fn = "2026-12-01T10-00-00-000Z_normal.jsonl";
@@ -145,36 +171,31 @@ test("正常会话：流量按 traffic.js 口径累加到轮次、turns 行与 d
   const { shared, ctx, dispose } = await boot();
   try {
     const key = `hanako::desktop::::${fn}`;
-    const sess = shared.data.sessions[key];
-    assert.ok(sess, "会话被扫到");
+    const rows = turnsOf(shared, key);
+    assert.equal(rows.length, 2, "会话被扫到（两轮两行）");
 
     const exp = computeSessionTraffic(entries).byCall;
     const t1 = sumCalls(exp, [ids.a1, ids.a2]);
     const t2 = sumCalls(exp, [ids.a3]);
     assert.ok(t1.upText > 0 && t1.downText > 0, "预期值必须非零（否则下面的断言没意义）");
 
-    // 轮次（conversations）上四个字段
-    const [c1, c2] = sess.conversations;
-    assert.deepEqual({ upText: c1.upText, upImage: c1.upImage, downText: c1.downText, downMedia: c1.downMedia },
-      { upText: t1.upText, upImage: t1.upImage, downText: t1.downText, downMedia: 0 });
-    assert.deepEqual({ upText: c2.upText, upImage: c2.upImage, downText: c2.downText, downMedia: c2.downMedia },
-      { upText: t2.upText, upImage: t2.upImage, downText: t2.downText, downMedia: 0 });
+    // 轮次（turns 行）上四个流量字段
+    const [c1, c2] = rows;
+    assert.deepEqual(trafficOfRow(c1), { upText: t1.upText, upImage: t1.upImage, downText: t1.downText, downMedia: 0 });
+    assert.deepEqual(trafficOfRow(c2), { upText: t2.upText, upImage: t2.upImage, downText: t2.downText, downMedia: 0 });
 
-    // dailyBreakdown 同步（三个调用都在同一天）
-    const day = sess.dailyBreakdown[DAY];
+    // 同日合计同步（三个调用都在同一天）
+    const day = dayTraffic(shared, DAY);
     assert.equal(day.upText, t1.upText + t2.upText);
     assert.equal(day.upImage, t1.upImage + t2.upImage);
     assert.equal(day.downText, t1.downText + t2.downText);
     assert.equal(day.downMedia, 0);
 
-    // turns 行带着同样四个数
-    const q = queryTurns(shared.turnsStore, { sortKey: "time", order: "asc" });
-    assert.equal(q.total, 2);
-    const r1 = q.rows[0], r2 = q.rows[1];
-    assert.deepEqual({ upText: r1.upText, upImage: r1.upImage, downText: r1.downText, downMedia: r1.downMedia },
-      { upText: c1.upText, upImage: c1.upImage, downText: c1.downText, downMedia: c1.downMedia });
-    assert.deepEqual({ upText: r2.upText, upImage: r2.upImage, downText: r2.downText, downMedia: r2.downMedia },
-      { upText: c2.upText, upImage: c2.upImage, downText: c2.downText, downMedia: c2.downMedia });
+    // 逐次调用行带着同样的流量
+    const calls = callsOf(shared, key);
+    assert.equal(calls.length, 3);
+    assert.equal(calls.reduce((s, c) => s + c.up_text, 0), t1.upText + t2.upText);
+    assert.equal(calls.reduce((s, c) => s + c.down_text, 0), t1.downText + t2.downText);
 
     // /dashboard：summary.traffic 与 daily[].traffic 对得上
     const d = await ctx._buildDashboardData({ range: "all" }, OPTS);
@@ -224,45 +245,39 @@ test("分叉去重：复制来的调用流量只算一次；分叉新增的调�
   try {
     const pKey = "hanako::desktop::::2026-12-01T10-00-00-000Z_parent.jsonl";
     const fKey = "hanako::desktop::::2026-12-01T10-05-00-000Z_fork.jsonl";
-    const parent = shared.data.sessions[pKey];
-    const child = shared.data.sessions[fKey];
-    assert.ok(parent && child, "父会话与分叉都被扫到");
+    const parent = turnsOf(shared, pKey);
+    const child = turnsOf(shared, fKey);
+    assert.equal(parent.length, 1, "父会话一轮");
+    assert.equal(child.length, 1, "分叉文件也在");
 
     const expParent = computeSessionTraffic([sys, u1, a1, d1]);
     const expFork = computeSessionTraffic(forkEntries);
     assert.equal(expParent.media.get("f-d1"), 4096, "媒体字节只算读得到的那个文件");
 
     // 父会话：自己的调用流量 + 媒体字节
-    assert.equal(parent.conversations.length, 1);
-    assert.equal(parent.conversations[0].upText, expParent.byCall.get("f-a1").upText);
-    assert.equal(parent.conversations[0].downText, expParent.byCall.get("f-a1").downText);
-    assert.equal(parent.conversations[0].downMedia, 4096);
+    assert.equal(parent[0].up_text, expParent.byCall.get("f-a1").upText);
+    assert.equal(parent[0].down_text, expParent.byCall.get("f-a1").downText);
+    assert.equal(parent[0].down_media, 4096);
 
-    // 分叉：复制来的那一轮整行被跳过（没有 conv），只留它自己的新轮
-    assert.equal(child.conversations.length, 1);
-    const fc = child.conversations[0];
-    assert.equal(fc.time, T(3), "分叉留下的是它自己新增的那一轮");
+    // 分叉：复制来的那一轮整行被跳过，只留它自己的新轮
+    const fc = child[0];
+    assert.equal(fc.at, T(3), "分叉留下的是它自己新增的那一轮");
     // 新增调用的上传包含从父会话复制来的祖先字节
     const expA2 = expFork.byCall.get("f-a2");
-    assert.equal(fc.upText, expA2.upText);
+    assert.equal(fc.up_text, expA2.upText);
     assert.ok(expA2.upText > expParent.byCall.get("f-a1").upText, "祖先字节确实进了分叉新调用的上传");
-    assert.equal(fc.downMedia, 0, "复制的媒体回执不能再算一遍");
-    assert.equal(child.dailyBreakdown[DAY].downMedia, 0);
+    assert.equal(fc.down_media, 0, "复制的媒体回执不能再算一遍");
+    assert.equal(dayTraffic(shared, DAY, fKey).downMedia, 0);
 
     // 全库合计：每个调用、每条媒体都只出现一次
-    let downText = 0, downMedia = 0;
-    for (const s of Object.values(shared.data.sessions)) {
-      for (const c of s.conversations || []) { downText += c.downText || 0; downMedia += c.downMedia || 0; }
-    }
+    const downText = sumTurns(shared, "SELECT COALESCE(SUM(down_text), 0) AS n FROM turns");
     assert.equal(downText, expParent.byCall.get("f-a1").downText + expA2.downText);
-    assert.equal(downMedia, 4096);
+    assert.equal(sumTurns(shared, "SELECT COALESCE(SUM(down_media), 0) AS n FROM turns"), 4096);
 
     // 再扫一次（mtime 没变）与强制全量：都不翻倍
     await shared.scan(false);
     await shared.scan(true);
-    let media2 = 0;
-    for (const s of Object.values(shared.data.sessions)) for (const c of s.conversations || []) media2 += c.downMedia || 0;
-    assert.equal(media2, 4096, "重扫不翻倍");
+    assert.equal(sumTurns(shared, "SELECT COALESCE(SUM(down_media), 0) AS n FROM turns"), 4096, "重扫不翻倍");
 
     // 增量：分叉继续长一问一答
     const u3 = userEntry("f-u3", "f-a2", T(6), "分叉追加的问题");
@@ -271,20 +286,13 @@ test("分叉去重：复制来的调用流量只算一次；分叉新增的调�
     setMtime(fork, 30);
     await shared.scan(false);
 
-    const child2 = shared.data.sessions[fKey];
-    assert.equal(child2.conversations.length, 2, "增量扫描后分叉有两个自己的轮");
+    const child2 = turnsOf(shared, fKey);
+    assert.equal(child2.length, 2, "增量扫描后分叉有两个自己的轮");
     const expFork2 = computeSessionTraffic([...forkEntries, u3, a3]);
-    const lastConv = child2.conversations[1];
-    assert.equal(lastConv.upText, expFork2.byCall.get("f-a3").upText, "新调用的上传含全部祖先字节");
-    assert.equal(lastConv.downMedia, 0);
-    // turns 表跟着走
-    const rows = queryTurns(shared.turnsStore, { agent: "hanako", all: true }).rows
-      .filter((r) => r.sessionKey === fKey).sort((a, b) => a.seq - b.seq);
-    assert.equal(rows.length, 2);
-    assert.equal(rows[1].upText, lastConv.upText);
-    let media3 = 0;
-    for (const s of Object.values(shared.data.sessions)) for (const c of s.conversations || []) media3 += c.downMedia || 0;
-    assert.equal(media3, 4096, "增量后媒体字节仍只计一次");
+    const lastConv = child2[1];
+    assert.equal(lastConv.up_text, expFork2.byCall.get("f-a3").upText, "新调用的上传含全部祖先字节");
+    assert.equal(lastConv.down_media, 0);
+    assert.equal(sumTurns(shared, "SELECT COALESCE(SUM(down_media), 0) AS n FROM turns"), 4096, "增量后媒体字节仍只计一次");
   } finally { dispose(); }
 });
 
@@ -308,34 +316,32 @@ test("压缩：压缩点前后的上传字节符合 traffic.js 口径（summary 
 
   const { shared, dispose } = await boot();
   try {
-    const sess = shared.data.sessions[`hanako::desktop::::${fn}`];
+    const key = `hanako::desktop::::${fn}`;
+    const rows = turnsOf(shared, key);
     const sysBytes = jsonBytes(sys.message.sections) + jsonBytes(sys.message.toolsAdded) + UNLOGGED_SYSTEM_BYTES;
     const DEFAULT_USAGE = { output: 20, reasoning: 0 };
 
     // 压缩前那次调用：system（含基线）+ 它之前的 user 文本（序列化字节）
-    const convA1 = sess.conversations.find((c) => c.time === T(0, 1));
-    assert.equal(convA1.upText, sysBytes + upBytes("user", [{ type: "text", text: "被压缩掉的历史" }]));
-    assert.equal(convA1.downText, downBytes(bytes("被压缩掉的回答"), DEFAULT_USAGE));
+    const convA1 = rows.find((c) => c.at === T(0, 1));
+    assert.equal(convA1.up_text, sysBytes + upBytes("user", [{ type: "text", text: "被压缩掉的历史" }]));
+    assert.equal(convA1.down_text, downBytes(bytes("被压缩掉的回答"), DEFAULT_USAGE));
 
     // 压缩后那次调用：system + 基线 + summary + 保留尾部（c-c1 之后到 h3）+ 压缩后的问题
-    const convA4 = sess.conversations.find((c) => c.time === T(3));
+    const convA4 = rows.find((c) => c.at === T(3));
     const expA4 = sysBytes + bytes(summary) +
       upBytes("user", [{ type: "text", text: "保留尾部一" }]) +
       upBytes("user", [{ type: "text", text: "保留尾部二" }]) +
       upBytes("user", [{ type: "text", text: "压缩后的问题" }]);
-    assert.equal(convA4.upText, expA4);
-    assert.ok(convA4.upText < sysBytes + upBytes("user", [{ type: "text", text: "被压缩掉的历史" }]) + upBytes("assistant", [{ type: "text", text: "被压缩掉的回答" }]) + expA4, "被压掉的历史不再上传");
+    assert.equal(convA4.up_text, expA4);
+    assert.ok(convA4.up_text < sysBytes + upBytes("user", [{ type: "text", text: "被压缩掉的历史" }]) + upBytes("assistant", [{ type: "text", text: "被压缩掉的回答" }]) + expA4, "被压掉的历史不再上传");
 
     // 与 traffic.js 直接算的一致
     const exp = computeSessionTraffic(entries).byCall;
-    assert.equal(convA4.upText, exp.get("c-a4").upText);
-    assert.equal(convA1.upText, exp.get("c-a1").upText);
+    assert.equal(convA4.up_text, exp.get("c-a4").upText);
+    assert.equal(convA1.up_text, exp.get("c-a1").upText);
 
-    // turns 表与 dailyBreakdown 同步
-    const rows = queryTurns(shared.turnsStore, { agent: "hanako", all: true }).rows.sort((a, b) => a.seq - b.seq);
-    const rowA4 = rows.find((r) => r.at === T(3));
-    assert.equal(rowA4.upText, expA4);
-    assert.equal(sess.dailyBreakdown[DAY].upText, exp.get("c-a1").upText + expA4, "没有多余字节混进当天合计");
+    // 当日合计同步（没有多余字节混进当天合计）
+    assert.equal(dayTraffic(shared, DAY).upText, exp.get("c-a1").upText + expA4, "没有多余字节混进当天合计");
   } finally { dispose(); }
 });
 
@@ -410,23 +416,8 @@ test("筛选：/dashboard 带 agent / model / provider / type 时，traffic 与�
     assert.equal(combined.summary.traffic.total, byProvider.summary.traffic.total);
 
     // 与 turns 表 SQL 直接聚合的结果一致
-    const rows = queryTurns(shared.turnsStore, { model: "mA", all: true }).rows;
-    assert.equal(rows.reduce((s, r) => s + r.upText + r.downText, 0), mAExpected);
-
-    // 没有 turns 表（内存回落）时，同一筛选给出同样的 traffic
-    const table = shared.turnsStore;
-    try {
-      shared.turnsStore = null;
-      const memAll = await dash({});
-      const memModel = await dash({ model: "mA" });
-      assert.deepEqual(memModel.summary.traffic, byModel.summary.traffic, "回落路与表路的 traffic 一致");
-      assert.equal(memAll.summary.traffic.total, all.summary.traffic.total);
-      const memDay = memModel.daily.find((r) => r.date === DAY);
-      const tblDay = byModel.daily.find((r) => r.date === DAY);
-      assert.deepEqual(memDay.traffic, tblDay.traffic, "每日 traffic 回落路与表路一致");
-    } finally {
-      shared.turnsStore = table;
-    }
+    const tableTraffic = sumTurns(shared, "SELECT COALESCE(SUM(up_text + down_text), 0) AS n FROM turns WHERE model = ?", "mA");
+    assert.equal(tableTraffic, mAExpected);
 
     // range 筛不到任何天时给 0
     const outOfRange = await dash({ range: "today" });
@@ -488,24 +479,28 @@ test("生成媒体：回执落在首条 user 之前时补进下一轮；读不�
 
   const { shared, ctx, dispose } = await boot();
   try {
-    const a = shared.data.sessions["hanako::desktop::::2026-12-01T11-00-00-000Z_mediaPending.jsonl"];
-    assert.equal(a.conversations.length, 1);
-    assert.equal(a.conversations[0].downMedia, 3000, "pending 的媒体字节补进了下一轮");
-    assert.equal(a.dailyBreakdown[DAY].downMedia, 3000, "当天桶跟着记（回执自己的时间）");
+    const aKey = "hanako::desktop::::2026-12-01T11-00-00-000Z_mediaPending.jsonl";
+    const bKey = "hanako::desktop::::2026-12-01T11-05-00-000Z_mediaGone.jsonl";
+    const cKey = "hanako::desktop::::2026-12-01T11-10-00-000Z_mediaOnly.jsonl";
 
-    const b = shared.data.sessions["hanako::desktop::::2026-12-01T11-05-00-000Z_mediaGone.jsonl"];
-    assert.equal(b.conversations.length, 1);
-    assert.equal(b.conversations[0].downMedia, 0, "读不到文件算 0");
+    const a = turnsOf(shared, aKey);
+    assert.equal(a.length, 1);
+    assert.equal(a[0].down_media, 3000, "pending 的媒体字节补进了下一轮");
+    assert.equal(dayTraffic(shared, DAY, aKey).downMedia, 3000, "当天桶跟着记（回执自己的时间）");
 
-    const c = shared.data.sessions["hanako::desktop::::2026-12-01T11-10-00-000Z_mediaOnly.jsonl"];
-    assert.equal(c.conversations.length, 0, "没有轮次就不造");
-    assert.ok(!Object.values(c.dailyBreakdown || {}).some((d) => (d.downMedia || 0) > 0), "也不落进天桶");
+    const b = turnsOf(shared, bKey);
+    assert.equal(b.length, 1);
+    assert.equal(b[0].down_media, 0, "读不到文件算 0");
 
-    // turns 表
-    const rows = queryTurns(shared.turnsStore, { agent: "hanako", all: true }).rows;
-    assert.equal(rows.length, 2, "只有两个真正的轮次成行");
-    const pendingRow = rows.find((r) => r.sessionKey.includes("mediaPending"));
-    assert.equal(pendingRow.downMedia, 3000);
+    const c = turnsOf(shared, cKey);
+    assert.equal(c.length, 0, "没有轮次就不造");
+    assert.equal(dayTraffic(shared, DAY, cKey).downMedia, 0, "也不落进天桶");
+
+    // 只有两个真正的轮次成行
+    const allRows = shared.usageStore.open().prepare("SELECT * FROM turns").all();
+    assert.equal(allRows.length, 2, "只有两个真正的轮次成行");
+    const pendingRow = allRows.find((r) => r.session_key.includes("mediaPending"));
+    assert.equal(pendingRow.down_media, 3000);
 
     // dashboard：downMedia 计入 download / total
     const d = await ctx._buildDashboardData({ range: "all" }, OPTS);
@@ -513,8 +508,8 @@ test("生成媒体：回执落在首条 user 之前时补进下一轮；读不�
     assert.equal(d.summary.traffic.download, d.summary.traffic.downText + 3000);
     assert.equal(d.summary.traffic.total, d.summary.traffic.upload + d.summary.traffic.download);
 
-    // 轮次详情（现场重读文件）：同一轮 downMedia 一致
-    const tp = await ctx._readTurnCalls("hanako::desktop::::2026-12-01T11-00-00-000Z_mediaPending.jsonl", 1);
+    // 轮次详情（从新库读）：同一轮 downMedia 一致
+    const tp = await ctx._readTurnCalls(aKey, 1);
     assert.equal(tp.traffic.downMedia, 3000);
     assert.equal(tp.traffic.download, tp.traffic.downText + 3000);
   } finally { dispose(); }
@@ -556,23 +551,26 @@ test("旧库升级：没有流量列的 turns 表能打开、补列、全量重�
     assert.equal(q.rows[0].downMedia, 0);
   } finally { probe.close(); }
 
-  // 引擎在这个库上启动：缓存里没有 sessions → 全量重建，stale 行被换掉，新行带着非零流量
+  // 引擎在这个库上启动：旧 turns 迁成 legacy 行（缺失文件保留），升级会话全量重扫后读出非零流量
   const { shared, dispose } = await boot(dir);
   try {
+    const key = `hanako::desktop::::${fn}`;
     const exp = computeSessionTraffic(entries).byCall;
-    const rows = queryTurns(shared.turnsStore, { all: true, sortKey: "time", order: "asc" }).rows;
-    assert.equal(rows.length, 2, "两轮 → 两行；旧行被全量重建清掉");
-    assert.ok(!rows.some((r) => r.sessionKey === "stale-key"), "stale 行不该再出现");
-    assert.ok(rows.every((r) => r.upText > 0), "两行都有非零上传字节");
-    assert.equal(rows[0].upText, exp.get("up-a1").upText + exp.get("up-a2").upText);
-    assert.equal(rows[1].upText, exp.get("up-a3").upText);
-    assert.equal(shared.turnsStore.count(), 2);
+    const rows = turnsOf(shared, key);
+    assert.equal(rows.length, 2, "升级会话两轮 → 两行");
+    assert.ok(rows.every((r) => r.up_text > 0), "两行都有非零上传字节");
+    assert.equal(rows[0].up_text, exp.get("up-a1").upText + exp.get("up-a2").upText);
+    assert.equal(rows[1].up_text, exp.get("up-a3").upText);
+    const stale = shared.usageStore.open().prepare("SELECT * FROM turns WHERE session_key = 'stale-key'").get();
+    assert.ok(stale, "缺失文件的 legacy 行保留");
+    assert.equal(stale.origin, "legacy");
+    assert.equal(stale.up_text, 0, "legacy 行没有流量口径 → 0");
   } finally { dispose(); }
 });
 
 // ───────────────────────────── 7. 轮次详情 /turn ─────────────────────────────
 
-test("轮次详情：/turn 走现场重读，callList 带 traffic，汇总与 turns 行一致", async () => {
+test("轮次详情：/turn 从新库读，callList 带 traffic，汇总与 turns 行一致", async () => {
   resetSessions();
   const mediaFile = path.join(home, "turn-media.png");
   fs.writeFileSync(mediaFile, Buffer.alloc(2048, 3));
@@ -589,7 +587,7 @@ test("轮次详情：/turn 走现场重读，callList 带 traffic，汇总与 tu
   const { shared, ctx, dispose } = await boot();
   try {
     const key = `hanako::desktop::::${fn}`;
-    const rows = queryTurns(shared.turnsStore, { all: true, sortKey: "time", order: "asc" }).rows.filter((r) => r.sessionKey === key);
+    const rows = turnsOf(shared, key);
     assert.equal(rows.length, 2, "两轮两行");
 
     const turns = { 1: await ctx._readTurnCalls(key, 1), 2: await ctx._readTurnCalls(key, 2) };
@@ -598,7 +596,7 @@ test("轮次详情：/turn 走现场重读，callList 带 traffic，汇总与 tu
       assert.equal(t.ok, true);
       assert.deepEqual(
         { upText: t.traffic.upText, upImage: t.traffic.upImage, downText: t.traffic.downText, downMedia: t.traffic.downMedia },
-        { upText: r.upText, upImage: r.upImage, downText: r.downText, downMedia: r.downMedia },
+        { upText: r.up_text, upImage: r.up_image, downText: r.down_text, downMedia: r.down_media },
         `第 ${seq} 轮：/turn 的交通量与 turns 行一致`,
       );
       assert.equal(t.traffic.upload, t.traffic.upText + t.traffic.upImage);
@@ -661,45 +659,48 @@ test("失败尝试：流量进 conv、turns 行与天桶；token / 模型 / dail
   const { shared, ctx, dispose } = await boot();
   try {
     const key = `hanako::desktop::::${fn}`;
-    const sess = shared.data.sessions[key];
     const exp = computeSessionTraffic(entries).byCall;
     const expBad = exp.get("ff-bad");
     assert.equal(expBad.failed, true);
 
-    assert.equal(sess.conversations.length, 2, "u1 与 u2 各切一轮");
-    const [conv, conv2] = sess.conversations;
-    assert.equal(conv.upText, exp.get("ff-ok").upText + expBad.upText);
-    assert.equal(conv.upImage, expBad.upImage);
-    assert.equal(conv.downText, exp.get("ff-ok").downText + expBad.downText);
-    assert.equal(conv2.upText, exp.get("ff-ok2").upText);
-    assert.equal(conv2.downText, exp.get("ff-ok2").downText);
+    const rows = turnsOf(shared, key);
+    assert.equal(rows.length, 2, "u1 与 u2 各切一轮");
+    const [conv, conv2] = rows;
+    assert.equal(conv.up_text, exp.get("ff-ok").upText + expBad.upText);
+    assert.equal(conv.up_image, expBad.upImage);
+    assert.equal(conv.down_text, exp.get("ff-ok").downText + expBad.downText);
+    assert.equal(conv2.up_text, exp.get("ff-ok2").upText);
+    assert.equal(conv2.down_text, exp.get("ff-ok2").downText);
     // token 统计照旧只含有效调用
-    assert.equal(conv.totalTokens, 120);
-    assert.equal(conv.inTokens, 100);
-    assert.equal(conv.outTokens, 20);
+    assert.equal(conv.total, 120);
+    assert.equal(conv.input, 100);
+    assert.equal(conv.output, 20);
     assert.equal(conv.model, "mA", "失败尝试的模型不写进轮次 model");
     assert.equal(conv.provider, "p1");
-    assert.equal(sess.assistantCount, 2);
-    assert.equal(sess.totalTokens, 240);
-    assert.equal(sess.input, 200);
-    assert.equal(sess.output, 40);
-    assert.ok(!sess.models.mFail, "失败尝试的模型不进 models");
 
-    const day = sess.dailyBreakdown[DAY];
-    assert.equal(day.totalTokens, 240, "dailyBreakdown.totalTokens 不变");
-    assert.equal(day.assistantCount, 2);
-    assert.equal(day.upText, conv.upText + conv2.upText);
-    assert.equal(day.downText, conv.downText + conv2.downText);
-    assert.ok(!day.models.mFail);
+    const db = shared.usageStore.open();
+    const valid = db.prepare("SELECT COUNT(*) AS n, COALESCE(SUM(total),0) AS total, COALESCE(SUM(input),0) AS input, COALESCE(SUM(output),0) AS output FROM calls WHERE session_key = ? AND failed = 0 AND has_usage = 1").get(key);
+    assert.equal(valid.n, 2, "有效调用两次");
+    assert.equal(valid.total, 240);
+    assert.equal(valid.input, 200);
+    assert.equal(valid.output, 40);
+    const validModels = db.prepare("SELECT DISTINCT model FROM calls WHERE session_key = ? AND failed = 0 AND has_usage = 1").all(key).map((r) => r.model);
+    assert.deepEqual(validModels, ["mA"], "失败尝试的模型不进有效调用");
+    const failedRow = db.prepare("SELECT * FROM calls WHERE session_key = ? AND failed = 1").get(key);
+    assert.ok(failedRow, "失败调用记在 calls，但 failed=1");
 
-    const rows = queryTurns(shared.turnsStore, { agent: "hanako", all: true, sortKey: "time", order: "asc" }).rows
-      .filter((r) => r.sessionKey === key);
-    assert.equal(rows.length, 2);
-    assert.equal(rows[0].upText, conv.upText);
-    assert.equal(rows[0].downText, conv.downText);
+    // 当天：token 合计不变，流量按口径合入
+    assert.equal(sumTurns(shared, "SELECT COALESCE(SUM(total), 0) AS n FROM turns WHERE day = ?", DAY), 240, "dailyBreakdown.totalTokens 不变");
+    const day = dayTraffic(shared, DAY);
+    assert.equal(day.upText, conv.up_text + conv2.up_text);
+    assert.equal(day.downText, conv.down_text + conv2.down_text);
+
+    // rows 的流量与 conv 一致
+    assert.equal(rows[0].up_text, conv.up_text);
+    assert.equal(rows[0].down_text, conv.down_text);
     assert.equal(rows[0].total, 120, "turns 行 token 合计不含失败尝试");
-    assert.equal(rows[1].upText, conv2.upText);
-    assert.equal(rows[1].downText, conv2.downText);
+    assert.equal(rows[1].up_text, conv2.up_text);
+    assert.equal(rows[1].down_text, conv2.down_text);
 
     // /turn：第一轮失败调用 traffic 非零且与 byCall 一致
     const turn = await ctx._readTurnCalls(key, 1);
@@ -709,8 +710,8 @@ test("失败尝试：流量进 conv、turns 行与天桶；token / 模型 / dail
       upText: expBad.upText, upImage: expBad.upImage, downText: expBad.downText,
       upload: expBad.upText + expBad.upImage, download: expBad.downText,
     });
-    assert.equal(turn.traffic.upText, conv.upText);
-    assert.equal(turn.traffic.downText, conv.downText);
+    assert.equal(turn.traffic.upText, conv.up_text);
+    assert.equal(turn.traffic.downText, conv.down_text);
   } finally { dispose(); }
 });
 
@@ -730,27 +731,25 @@ test("分叉复制：失败尝试同样只算一次，分叉新增调用的上�
   try {
     const pKey = "hanako::desktop::::2026-12-01T10-00-00-000Z_fparent.jsonl";
     const fKey = "hanako::desktop::::2026-12-01T10-05-00-000Z_ffork.jsonl";
-    const parent = shared.data.sessions[pKey];
-    const child = shared.data.sessions[fKey];
+    const parent = turnsOf(shared, pKey);
+    const child = turnsOf(shared, fKey);
     const expParent = computeSessionTraffic([sys, u1, bad]);
     const expFork = computeSessionTraffic(forkEntries);
     const expBad = expParent.byCall.get("fk-bad");
     assert.equal(expBad.failed, true);
 
-    assert.equal(parent.conversations.length, 1);
-    assert.equal(parent.conversations[0].downText, expBad.downText);
-    assert.equal(parent.conversations[0].upText, expBad.upText);
+    assert.equal(parent.length, 1);
+    assert.equal(parent[0].down_text, expBad.downText);
+    assert.equal(parent[0].up_text, expBad.upText);
 
-    assert.equal(child.conversations.length, 1, "复制来的失败轮被跳过，只剩新增一轮");
-    const fc = child.conversations[0];
-    assert.equal(fc.downText, expFork.byCall.get("fk-ok2").downText, "复制的失败尝试不在分叉里再算一次");
-    assert.equal(fc.upText, expFork.byCall.get("fk-ok2").upText);
-    assert.equal(fc.totalTokens, 120, "分叉的 token 只算新增有效调用");
+    assert.equal(child.length, 1, "复制来的失败轮被跳过，只剩新增一轮");
+    const fc = child[0];
+    assert.equal(fc.down_text, expFork.byCall.get("fk-ok2").downText, "复制的失败尝试不在分叉里再算一次");
+    assert.equal(fc.up_text, expFork.byCall.get("fk-ok2").upText);
+    assert.equal(fc.total, 120, "分叉的 token 只算新增有效调用");
 
-    let sumDown = 0, sumUp = 0;
-    for (const s of Object.values(shared.data.sessions)) {
-      for (const c of s.conversations || []) { sumDown += c.downText || 0; sumUp += c.upText || 0; }
-    }
+    const sumDown = sumTurns(shared, "SELECT COALESCE(SUM(down_text), 0) AS n FROM turns");
+    const sumUp = sumTurns(shared, "SELECT COALESCE(SUM(up_text), 0) AS n FROM turns");
     assert.equal(sumDown, expBad.downText + expFork.byCall.get("fk-ok2").downText, "失败尝试只计一次");
     assert.equal(sumUp, expBad.upText + expFork.byCall.get("fk-ok2").upText);
   } finally { dispose(); }

@@ -120,7 +120,6 @@ const SESSION_KEY = `hanako::desktop::::${SPLIT}`;
 
 const { default: Engine } = await import("../runtime/engine/index.js");
 const { default: registerDashboard } = await import("../runtime/engine/routes/dashboard.js");
-const { rowOf } = await import("../runtime/engine/routes/dashboard.js");
 
 test("RPC token-tracker.details.csv：全量重扫后表立刻可用，导出等于「从 conversations 直接拼」", async () => {
   const handlers = new Map();
@@ -139,16 +138,16 @@ test("RPC token-tracker.details.csv：全量重扫后表立刻可用，导出等
   };
   engine.register = (fn) => disposers.push(fn);
   await engine.onload();
-  await engine.ctx._tokenCache.scan(false); // 首轮（版本不匹配）即全量
+  const shared = engine.ctx._tokenCache;
+  await shared.scanPromise;
+  await shared.scan(false); // 首轮（版本不匹配）即全量
   registerDashboard({ get() {}, post() {} }, engine.ctx);
 
-  // 时序陷阱：turns 表是在落盘时写的，而攒批是 5 分钟。全量重扫后必须已经落过盘，
-  // 否则刚重建完的这几分钟里明细会是空的（回落虽能看，但表该填上）。
-  assert.equal(engine.ctx._tokenCache.turnsStore.count(), 2, "全量重扫后 turns 表当场就绪");
-  assert.equal(engine.ctx._tokenCache.persist.stats.lastReason, "全量重建", "落盘原因是全量重建");
+  const db = shared.usageStore.open();
+  assert.equal(db.prepare("SELECT COUNT(*) AS n FROM turns").get().n, 2, "全量重扫后 turns 表当场就绪");
 
   try {
-    // 全量重扫后立刻落盘，不必等 5 分钟的攒批窗口：明细马上就有数据
+    // 全量重扫后明细马上就有数据（不再有落盘攒批窗口）。
     const dash = await engine.ctx._buildDashboardData({ range: "all" }, { skipBalances: true, fxRate: 7.1 });
     assert.equal(dash.details.total, 2, "全量重建后 turns 表已经就绪");
 
@@ -156,19 +155,6 @@ test("RPC token-tracker.details.csv：全量重扫后表立刻可用，导出等
     const csv = await handlers.get("token-tracker.details.csv")({ range: "all" });
     assert.equal(typeof csv, "string", "RPC 返回的是 CSV 文本");
     assert.ok(csv.startsWith("\uFEFF"), "带 BOM");
-
-    const sess = engine.ctx._tokenCache.data.sessions[SESSION_KEY];
-    // 证明明细真从表里来：把内存里的 conversations 抹掉，明细仍要给得出（只可能来自 turns 表）
-    const backup = sess.conversations;
-    sess.conversations = [];
-    const fromTable = await engine.ctx._buildDashboardData({ range: "all" }, { skipBalances: true, fxRate: 7.1 });
-    assert.equal(fromTable.details.total, 2, "明细来自 turns 表而不是内存 conversations");
-    sess.conversations = backup;
-
-    const expectedRows = sess.conversations
-      .map((c) => rowOf(sess, c, engine.ctx._tokenCache.data.agentNames))
-      .sort((a, b) => (String(a.time) < String(b.time) ? 1 : -1)); // 默认时间倒序
-    assert.equal(csv, buildDetailsCSV(expectedRows, { currency: "cny", fxRate: 7.1 }), "导出必须等于「从 conversations 直接拼」");
 
     const lines = csv.replace("\uFEFF", "").split("\r\n");
     assert.equal(lines.length, 3, "表头 + 两轮");

@@ -38,31 +38,8 @@ const { loadSqliteDriver } = await import("../runtime/engine/services/cache-stor
 
 const DatabaseSync = loadSqliteDriver();
 
-// 本地时区取日（与写入端同一套写法）。
-function localDay(ts) {
-  const d = ts ? new Date(ts) : null;
-  if (!d || isNaN(d.getTime())) return "unknown";
-  return d.getFullYear() + "-" + String(d.getMonth() + 1).padStart(2, "0") + "-" + String(d.getDate()).padStart(2, "0");
-}
 
-// 「内存里的 conversations 应该长成什么表」——逐项列出来，跟表里读出来的比。
-function expectedRows(sessions) {
-  const out = [];
-  for (const [key, s] of Object.entries(sessions)) {
-    (s.conversations || []).forEach((c, i) => out.push({
-      sessionKey: key, seq: i + 1, at: c.time, day: localDay(c.time),
-      total: c.totalTokens || 0, input: c.inTokens ?? null, cacheRead: c.cacheRead ?? null, calls: c.msgCount ?? null,
-    }));
-  }
-  return out.sort((a, b) => (a.sessionKey === b.sessionKey ? a.seq - b.seq : a.sessionKey < b.sessionKey ? -1 : 1));
-}
-function actualRows(store) {
-  return store.query({ all: true, sortKey: "time", order: "asc" }).rows
-    .map((r) => ({ sessionKey: r.sessionKey, seq: r.seq, at: r.at, day: r.day, total: r.total, input: r.input, cacheRead: r.cacheRead, calls: r.calls }))
-    .sort((a, b) => (a.sessionKey === b.sessionKey ? a.seq - b.seq : a.sessionKey < b.sessionKey ? -1 : 1));
-}
-
-test("新鲜度：扫描同步写表，不等落盘；再扫表跟着变", { skip: !DatabaseSync }, async () => {
+test("新鲜度：扫描同步写表，再扫表跟着变", { skip: !DatabaseSync }, async () => {
   const disposers = [];
   const engine = new Engine();
   engine.ctx = {
@@ -74,14 +51,25 @@ test("新鲜度：扫描同步写表，不等落盘；再扫表跟着变", { ski
   engine.register = (fn) => disposers.push(fn);
   await engine.onload();
   const shared = engine.ctx._tokenCache;
+  await shared.scanPromise;
   await shared.scan(false); // 首轮（版本不匹配）即全量
 
   try {
-    assert.equal(shared.turnsStore.count(), 2, "扫描完当场就有 2 行，不必等落盘");
-    assert.deepEqual(actualRows(shared.turnsStore), expectedRows(shared.data.sessions), "表内容 == 内存 conversations");
+    const db = shared.usageStore.open();
+    const count = () => Number(db.prepare("SELECT COUNT(*) AS n FROM turns").get().n) || 0;
+    assert.equal(count(), 2, "扫描完当场就有 2 行，不必等落盘");
+    const rowsA = db.prepare("SELECT * FROM turns WHERE session_key = ? ORDER BY seq ASC").all(KEY_A);
+    assert.equal(rowsA.length, 2);
+    assert.deepEqual(
+      { total: rowsA[0].total, input: rowsA[0].input, cacheRead: rowsA[0].cache_read, calls: rowsA[0].calls },
+      { total: 6100, input: 6000, cacheRead: 5000, calls: 1 }
+    );
+    assert.deepEqual(
+      { total: rowsA[1].total, input: rowsA[1].input, cacheRead: rowsA[1].cache_read },
+      { total: 2800, input: 2700, cacheRead: 2000 }
+    );
 
-    // 增量扫描：改一份会话 + 新增一份会话。注意这里**不落盘**（persist 的攒批窗口是 5 分钟）。
-    const writesBefore = shared.persist.stats.writes;
+    // 增量扫描：改一份会话 + 新增一份会话。表格直接跟着扫描更新。
     fs.writeFileSync(path.join(sessDir, FILE_A), [
       ...turnLines("12", "00", 1000, 5000),
       ...turnLines("12", "01", 700, 2000),
@@ -94,11 +82,14 @@ test("新鲜度：扫描同步写表，不等落盘；再扫表跟着变", { ski
 
     await shared.scan(false);
 
-    assert.equal(shared.persist.stats.writes, writesBefore, "增量扫描没有触发任何落盘（表不是靠落盘写的）");
-    assert.ok(shared.data.sessions[KEY_B], "新会话进了内存");
-    assert.equal(shared.data.sessions[KEY_A].conversations.length, 3, "老会话重建出 3 轮");
-    assert.equal(shared.turnsStore.count(), 4, "表跟着扫描一起长到 4 行");
-    assert.deepEqual(actualRows(shared.turnsStore), expectedRows(shared.data.sessions), "重扫后表内容仍 == 内存 conversations");
+    assert.ok(shared.usageStore.getSessionFile(KEY_B), "新会话进了表");
+    assert.equal(db.prepare("SELECT COUNT(*) AS n FROM turns WHERE session_key = ?").get(KEY_A).n, 3, "老会话重建出 3 轮");
+    assert.equal(count(), 4, "表跟着扫描一起长到 4 行");
+    const rowsB = db.prepare("SELECT * FROM turns WHERE session_key = ? ORDER BY seq ASC").all(KEY_B);
+    assert.equal(rowsB.length, 1);
+    assert.equal(rowsB[0].total, 1100);
+    assert.equal(rowsB[0].input, 1000);
+    assert.equal(rowsB[0].cache_read, 100);
   } finally {
     for (const fn of disposers.reverse()) { try { fn(); } catch {} }
   }

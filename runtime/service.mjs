@@ -44,7 +44,8 @@ async function request(method, payload = {}) {
   const cache = engine.ctx._tokenCache;
   const cached = cache?.data;
   // 上一轮扫描的结果（启动时已从 SQLite 播下）是完整的，先用它顶住首屏。
-  const hasCached = !!(cached && cached.sessions && Object.keys(cached.sessions).length);
+  // 新库在手（usageStore）就不要求旧结构的 data.sessions；旧分支保留兼容。
+  const hasCached = !!(cache?.usageStore || (cached && cached.sessions && Object.keys(cached.sessions).length));
   const handlersReady = handlers.has('token-tracker.snapshot');
   // 与扫描无关的方法（余额打外网、官网用量读自己的库、价格清单读两份静态数据与 turns 表）
   // 不该被“扫描中”拦住 —— 价格表要在任何时候都打得开。

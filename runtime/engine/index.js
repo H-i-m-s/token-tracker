@@ -3,47 +3,31 @@ import fs from "node:fs";
 import path from "node:path";
 import { collectBalances } from "./services/balance.js";
 import { createSettingsService } from "./services/settings.js";
-import { loadSqliteDriver, createSqliteCacheStore } from "./services/cache-store.js";
-import { createSqliteTurnsStore } from "./services/turns-store.js";
-// 调用流量（上传 / 下载字节）按会话原文的字节推断，口径见 services/traffic.js 顶部。
-import { computeSessionTraffic } from "./services/traffic.js";
-// 会话分叉会把父会话历史整行复制进新文件，同一个 entry 只能统计一次（见该文件顶部说明）。
-import { createEntryOwnerStore } from "./services/entry-owner.js";
+import { loadSqliteDriver } from "./services/cache-store.js";
+// 新单库 usage.sqlite：会话登记 / 轮次 / 逐次调用 / 账本条目 / 去重归属全在这一个库里。
+import { openUsageStore, migrateLegacyStore } from "./services/usage-store.js";
+// 同步逐行流式扫描单个会话文件（不把整份文件读进内存），产出登记、轮次与逐次调用。
+import { scanSessionStream } from "./services/session-scan.js";
 // 「Hana 里配了哪些模型」只能由引擎读（App 进程被限制在自己的 dataDir 内）。
 import { readShownModels } from "./services/shown-models.js";
 import { buildDetailsCSV } from "./services/details-csv.js";
 import { openDsUsageStore } from "./services/ds-usage-store.js";
 import { createDsUsageService } from "./services/ds-usage-service.js";
 import { diagnosePartitions } from "./services/ds-token-source.js";
-import { createJsonJournalStore } from "./services/json-journal-store.js";
 import { loadLedger } from "./services/ledger-source.js";
-import { openArchiveStore } from "./services/archive-store.js";
 import { openScanLogStore, summarizeTouched, SLOW_SCAN_MS, SCAN_LOG_RETAIN_DAYS } from "./services/scan-log-store.js";
-import { writeFileAtomic, renameToBackup } from "./services/jsonl-log.js";
 import { hitRatePercentText } from "./services/hit-rate.js";
 import { cachedFxRate } from "./services/fx-rate.js";
-import { presentFiles, sweepVanished } from "./services/scan-sweep.js";
 
 const HOME = resolveHanaHome();
 const AGENTS = path.join(HOME, "agents");
-const CACHE = "token-cache.json";
-const CACHE_VERSION = 28; // 28：流量口径修正（上下文按请求体 JSON 序列化数字节、每调用加不落盘的系统提示基线、下载加 SSE 流式外壳、失败尝试也计入流量）；27：扫描时按 traffic.js 算每次调用的上传 / 下载字节与生成媒体字节，写进轮次（conversations[].upText/upImage/downText/downMedia）与 dailyBreakdown，turns 表补四列 up_text/up_image/down_text/down_media；26：扫描时按 entry id 跨文件去重（会话分叉会把历史复制进新文件，以前同一批消息被算十几遍）。本次全量重建顺带填满 entry_owner 表；25：轮次明细另立 turns 表（SQLite 行存储）；24：轮次记录补缓存拆分（cacheRead/cacheWrite/reasoning）；23：轮次明细不再裁剪（22 那次全量重建赶在裁剪移除之前，旧行还带着 5 天窗口）
-const ARCHIVE = "usage-archive.json";
-const ARCHIVE_VERSION = 1;
-
-function tokVal(v) {
-  if (v == null) return 0;
-  if (typeof v === 'number') return v;
-  if (typeof v === 'object') return v.totalTokens || 0;
-  return 0;
-}
+const SCAN_VERSION = 1; // 新库自己的扫描版本：不匹配就首次全量重建，与旧 CACHE_VERSION 无关
+// 旧存储文件：全量重扫成功后整体移进 legacy-storage-* 留底（存在才移，绝不删除）。
+const LEGACY_FILES = ["cache.sqlite", "cache.sqlite-wal", "cache.sqlite-shm", "usage-archive.jsonl"];
 
 export default class TokenTrackerPlugin {
   async onload() {
     const { dataDir, config, log, bus } = this.ctx;
-    const cachePath = path.join(dataDir, CACHE);
-    const archivePath = path.join(dataDir, ARCHIVE);
-    const archive = loadArchive(archivePath, log) || { version: ARCHIVE_VERSION, updatedAt: null, entries: {} };
     const settings = createSettingsService({ dataDir, config, log });
     // ── DeepSeek 官网用量（platform.deepseek.com 官方账单）──
     // token 由 ds-token-source 去内置浏览器的磁盘存储里找，只留在内存、不落盘；
@@ -52,7 +36,42 @@ export default class TokenTrackerPlugin {
     const dsUsage = createDsUsageService({ store: dsStore, log });
     this.register(() => { try { dsStore?.close?.(); } catch {} });
     let interval = settings.read().scanInterval * 1000;
-    const shared = { data: null, ready: false, cachePath, dataDir, archivePath, archive, realtimeSnapshot };
+
+    // ── 新单库 usage.sqlite ──
+    // 旧存储（cache.sqlite + usage-archive.jsonl）首次启动时一次性迁入新库；
+    // 旧文件在首次全量重扫成功后再移进 legacy-storage-* 留底，绝不删除。
+    const usageFile = path.join(dataDir, "usage.sqlite");
+    const legacyCacheFile = path.join(dataDir, "cache.sqlite");
+    const legacyArchiveFile = path.join(dataDir, "usage-archive.jsonl");
+    if (!fs.existsSync(usageFile)) {
+      const migrated = await migrateLegacyStore({ legacyCacheFile, legacyArchiveFile, targetFile: usageFile, log });
+      log.info(
+        "[token-tracker] 旧数据迁移：migrated=" + migrated.migrated +
+        (migrated.reason ? " reason=" + migrated.reason : "") +
+        " sessions=" + (migrated.sessions || 0) + " turns=" + (migrated.turns || 0) +
+        " ledger=" + (migrated.ledger || 0) + " skipped=" + (migrated.skipped || 0)
+      );
+    }
+    const DatabaseSync = loadSqliteDriver();
+    if (!DatabaseSync) {
+      const err = new Error("node:sqlite 驱动不可用，token-tracker 无法打开 usage.sqlite");
+      log.error("[token-tracker] " + err.message);
+      throw err;
+    }
+    const store = openUsageStore({ DatabaseSync, file: usageFile, log });
+    this.register(() => { try { store.close(); } catch {} });
+    const shared = {
+      // data 只是个小对象：会话数据全在新库里，不再把历史铺成 sessions 加载进内存。
+      data: { agentNames: {}, lastScan: store.getMeta("last_scan", null), _speedStats: null },
+      ready: false,
+      usageStore: store,
+      usageFile,
+      cachePath: usageFile,
+      dataDir,
+      archivePath: legacyArchiveFile,
+      agentNames: {},
+      realtimeSnapshot,
+    };
     this.ctx._tokenCache = shared;
 
     // 通过 agent:list 获取 agentId → name 映射
@@ -68,6 +87,19 @@ export default class TokenTrackerPlugin {
     } catch (e) {
       log.warn("[token-tracker] agent:list failed:", e.message);
     }
+
+    // 扫描诊断账本：往同一个 usage.sqlite 里加一张 scan_log 表（独立连接，不动已有表）。
+    // 打开失败就彻底关掉——记不上只是少了可观测性，不能因此挡扫描。
+    // 卸载时必须先 flush：缓冲区里可能还攒着几十条慢扫描，一个攒批窗口就这么丢掉不划算。
+    const scanLogStore = openScanLogStore({ file: usageFile, log, DatabaseSync });
+    shared.scanLogStore = scanLogStore;
+    // 扫描路径上只读一个内存布尔：settings.read() 每次要 stat + parse 两份 JSON，
+    // 放进每一轮扫描里只为取一个开关不合算。onload 播一次，settings.write 后刷新。
+    shared.scanLogAll = settings.read().scanLogAll === true;
+    this.register(() => { try { scanLogStore?.close(); } catch {} });
+    // 旧存储：启动时迁移是否未完 / 目录里是否还摆着旧文件（首次全量重扫成功后移入留底目录）。
+    const migrationPendingAtBoot = !!store.getMeta("migration_pending", false);
+    let legacyArchived = false;
     // scan(force=false): 增量（靠 mtime），供定时器用
     // fullScan():        全量，供首次加载和刷新按钮用
     // scanSession({agentId, sessionId}): 只扫事件涉及的那一个会话文件
@@ -94,6 +126,11 @@ export default class TokenTrackerPlugin {
           const t0 = Date.now();
           shared._lastScanTouched = null;
           await scanAll(shared, log, force);
+          // 旧数据全量重扫成功后，把旧存储文件移进 legacy-storage-* 留底（只做一次）。
+          if (force && !legacyArchived && (migrationPendingAtBoot || legacyFilesPresent(dataDir))) {
+            legacyArchived = true;
+            moveLegacyFiles(dataDir, log);
+          }
           recordScan(force ? "full" : "incr", t0, cpu0);
           shared.emitUpdated?.();
           continue;
@@ -134,7 +171,7 @@ export default class TokenTrackerPlugin {
       const touched = shared._lastScanTouched;
       shared._lastScanTouched = null;
       if (!store || !touched) return;
-      const { files, bytes, changed } = summarizeTouched(shared.data?.sessions, touched);
+      const { files, bytes, changed } = summarizeTouched(touched, Object.keys(touched));
       const d = process.cpuUsage(cpu0);
       try {
         store.record({
@@ -176,121 +213,18 @@ export default class TokenTrackerPlugin {
     };
     shared.fullScan = () => shared.scan(true);
     shared.scanSession = (query) => {
-      // 没有 sessionId 就没法定位，直接走增量全扫
-      if (!query?.sessionId) return shared.scan(false);
-      pending.sessions.set(`${query.agentId || ""}::${query.sessionId}`, query);
+      // 没有 sessionId 也没有 filePath 就没法定位，直接走增量全扫
+      if (!query?.sessionId && !query?.filePath) return shared.scan(false);
+      pending.sessions.set(`${query.agentId || ""}::${query.sessionId || query.filePath}`, query);
       return enqueueScans();
     };
 
-    // 缓存有效时走增量扫描，仅首次/版本升级时全量（后台执行，不阻塞启动）
-    // 介质优先按行存进 SQLite（一次只写变化的行）；拿不到驱动就用追加式 JSON 日志，
-    // 主文件仍是 token-cache.json，同样只追加变化会话，不再每次整库重写。
-    const DatabaseSync = loadSqliteDriver();
-    const sqliteFile = path.join(path.dirname(cachePath), "cache.sqlite");
-    let store = null;
-    let turnsStore = null;
-    let usingSqlite = false;
-    if (DatabaseSync) {
-      try {
-        store = createSqliteCacheStore({ DatabaseSync, file: sqliteFile, log });
-        usingSqlite = true;
-      } catch (e) {
-        log.warn("[token-tracker] sqlite 缓存不可用，退回 JSON 追加日志：", e.message);
-        store = null;
-      }
-    }
-    if (!store) store = createJsonJournalStore({ file: cachePath, log });
-    // 轮次明细另立一张表（同一个库文件、独立连接），职责自成一个模块，不塞进 cache-store。
-    if (usingSqlite) {
-      try {
-        turnsStore = createSqliteTurnsStore({ DatabaseSync, file: sqliteFile, log });
-      } catch (e) {
-        log.warn("[token-tracker] turns 表不可用：", e.message);
-        turnsStore = null;
-      }
-    }
-    shared.turnsStore = turnsStore;
-    this.register(() => { try { turnsStore?.close?.(); } catch {} });
-
-    // 会话分叉去重：同一个 entry id 只让第一个遇到的文件认领（同一库文件、独立连接）。
-    let entryOwner = null;
-    if (usingSqlite) {
-      try {
-        entryOwner = createEntryOwnerStore({ DatabaseSync, file: sqliteFile, log });
-      } catch (e) {
-        // 去重层不可用时退回原来的按文件统计：数字会虚高，但其他功能不能一起倒。
-        log.warn("[token-tracker] entry_owner 不可用，本次按文件统计：", e.message);
-        entryOwner = null;
-      }
-    }
-    shared.entryOwner = entryOwner;
-    this.register(() => { try { entryOwner?.close?.(); } catch {} });
-
-    // 扫描诊断账本：往同一个 cache.sqlite 里加一张 scan_log 表（独立连接，不动已有表）。
-    // 打开失败就彻底关掉——记不上只是少了可观测性，不能因此挡扫描。
-    // 卸载时必须先 flush：缓冲区里可能还攼着几十条慢扫描，一个攒批窗口就这么丢掉不划算。
-    const scanLogStore = usingSqlite
-      ? openScanLogStore({ file: sqliteFile, log, DatabaseSync })
-      : null;
-    shared.scanLogStore = scanLogStore;
-    // 扫描路径上只读一个内存布尔：settings.read() 每次要 stat + parse 两份 JSON，
-    // 放进每一轮扫描里只为取一个开关不合算。onload 播一次，settings.write 后刷新。
-    shared.scanLogAll = settings.read().scanLogAll === true;
-    this.register(() => { try { scanLogStore?.close(); } catch {} });
-    let old = store.load();
-    if (!old && usingSqlite) {
-      old = loadCache(cachePath, log);
-      if (old) {
-        // 首次把旧 JSON 快照搬进 SQLite：先写一份自洽的整份快照（含从追加日志/meta 合并回来的
-        // 最新态）再改名留底，随后清理 .journal / .meta 边车，避免日后降级复活 stale 数据。
-        // 备份命名走 renameToBackup：已存在 token-cache.json.imported 时绝不删除，改用带时间戳的新名。
-        try {
-          writeFileAtomic(cachePath, JSON.stringify(old));
-          const dest = renameToBackup(cachePath, ".imported");
-          fs.rmSync(cachePath + ".journal", { force: true });
-          fs.rmSync(cachePath + ".meta", { force: true });
-          log.info("[token-tracker] 旧 JSON 快照已改名留底：" + path.basename(dest));
-        } catch (e) {
-          log.warn("[token-tracker] 旧 JSON 快照改名失败：", e.message);
-        }
-      }
-    }
-
-    // 把缓存放进 shared.data，作为下一轮扫描的增量基准。
-    // 少了这一步，第一轮扫描又是从空白开始（文件全量重解析 + 账本重建 + 裁剪重跑）。
-    if (old && old.sessions && Object.keys(old.sessions).length) shared.data = old;
-
-    // 迁移回填：turns 表还空着、而缓存里已经有 conversations，就一次性把历史铺进去。
-    // 版本从 24 提到 25 会触发全量重建直接把表填满；这里兜的是「表被删过 / 换过介质」那种情况。
-    // 分批提交 + 批间让出事件循环，别把启动按死。
-    if (turnsStore && old && old.sessions && Object.keys(old.sessions).length) {
-      try {
-        if (turnsStore.count() === 0) {
-          const filled = await turnsStore.backfill(old);
-          if (filled > 0) log.info("[token-tracker] turns 表回填 " + filled + " 行");
-        }
-      } catch (e) {
-        log.warn("[token-tracker] turns 表回填失败：", e.code || "", e.message);
-      }
-    }
-
-    // 落盘调度：变化只标脏（见 createPersistScheduler），退出时再刷一次。
-    // 计数从上一份缓存里续上，“今日累计”跟重启前的接得起。
-    // 即使会话为空（load 返回 null），meta 仍可通过 readMeta() 读回，不让计数被静默清零。
-    const initialPersist = (old && old.persist)
-      || (typeof store.readMeta === "function" ? store.readMeta()?.persist : null)
-      || null;
-    const persist = createPersistScheduler({ cachePath, log, getData: () => shared.data, store, initial: initialPersist });
-    shared.persist = persist;
-    this.register(() => { try { persist.stop(); } catch (e) { log.warn("[token-tracker] final flush failed:", e.message); } });
-
-    if (old && old.version === CACHE_VERSION) {
-      shared.scan(false);
-    } else {
+    // 新库自带扫描版本：首次启动 / 迁移未完成 / 版本升级 → 全量重建，否则增量。
+    if (Number(store.getMeta("scan_version", 0)) !== SCAN_VERSION || migrationPendingAtBoot) {
       shared.fullScan();
+    } else {
+      shared.scan(false);
     }
-    // 首次播种：归档为空时，下次扫描会把账本当前全量并入历史
-    if (!archive.updatedAt) log.info("[token-tracker] archive empty, will seed from usage-ledger on next scan");
     let timer = setInterval(() => shared.scan(false).catch(e => log.warn(e.message)), interval);
     timer.unref?.();
     this.register(() => clearInterval(timer));
@@ -462,8 +396,8 @@ export default class TokenTrackerPlugin {
           const d = settings.read().display;
           return { units: d.units, currency: d.currency, stack: d.stack, fxRate: cachedFxRate(dataDir) };
         })(),
-        // 落盘统计（第 0 步的可观测性）：写入次数、累计字节、上次原因与耗时、今日累计
-        persist: shared.persist?.stats || cacheData?.persist || null,
+        // 落盘统计：新存储按行写库，不再有整文件落盘调度，字段保留为 null。
+        persist: null,
         ready: !!shared.ready
       };
     });
@@ -481,15 +415,7 @@ export default class TokenTrackerPlugin {
     regHandler("token-tracker.speed", async (payload) => {
       const cacheData = shared.data;
       const wantFile = payload?.sessionPath ? path.basename(String(payload.sessionPath)) : "";
-      const samples = [];
-      if (wantFile && cacheData?.sessions) {
-        for (const session of Object.values(cacheData.sessions)) {
-          if (!session || session.type === "ledger") continue;
-          if (session.fileName !== wantFile) continue;
-          // 采样只存会话级一份（轮次级那份是同一批数据的副本，已随缓存瘦身去掉）。
-          for (const s of decodeSpeedSamples(session)) samples.push(s);
-        }
-      }
+      const samples = wantFile ? loadSpeedSamples(shared, wantFile, log) : [];
       if (!samples.length) {
         // 兜底：会话还没采到（例如应用重载后当前会话不会重发 session_created），给全机最近的一条采样，
         // 并把 scope 说清。兜底值不做校正，由调用方标的。
@@ -588,9 +514,9 @@ export default class TokenTrackerPlugin {
     regHandler("token-tracker.used-models", () => {
       const out = { pairs: [], shown: [], ready: false, shownReady: false };
       // 一）用过的：turns 表聚合。
-      if (turnsStore && typeof turnsStore.open === "function") {
+      if (shared.usageStore && typeof shared.usageStore.open === "function") {
         try {
-          const rows = turnsStore.open().prepare(
+          const rows = shared.usageStore.open().prepare(
             "SELECT provider, model, SUM(total) AS tokens, COUNT(*) AS turns, MIN(day) AS firstDay, MAX(day) AS lastDay " +
             "FROM turns WHERE provider <> '' AND model <> '' GROUP BY provider, model",
           ).all();
@@ -760,542 +686,270 @@ function realtimeSnapshot(rt, agentNames) {
   };
 }
 
+// ─── 旧存储留底（cache.sqlite / usage-archive.jsonl）───
 
-async function scanAll(shared, log, force) {
-  // 旧缓存：优先用上一轮的扫描结果（它来自 SQLite 缓存，启动时已由 store.load() 播下）。
-  // 以前这里只读 token-cache.json —— 那份文件在迁移到 SQLite 之后已经不存在，于是每一轮都
-  // 从空白开始：文件全量重解析、账本每轮重建，一次落盘要写上千行。
-  const old = (shared.data && shared.data.sessions && Object.keys(shared.data.sessions).length)
-    ? shared.data
-    : loadCache(shared.cachePath, log);
-  const cache = old || { version: CACHE_VERSION, lastScan: null, sessions: {}, agentNames: {} };
-  // 会话分叉去重层。拿不到 node:sqlite 时为 null，退回原来的按文件统计。
-  const entryOwner = shared.entryOwner || null;
-  // 四类情况要全量重扫：外部强制 / 缓存版本变了 / 上轮全量重建没跑完 / 有会话文件消失过。
-  // 最后一类是因为消失的文件认领过的 entry id 还留在表里，别的文件里的同一批行会被永久跳过。
-  const stale = !!entryOwner && (entryOwner.isRebuilding() || cache._dedupeStale === true);
-  // 版本不匹配 或 外部强制 → 全量重扫（忽略旧 mtime）
-  const full = force || cache.version !== CACHE_VERSION || stale;
-  cache.version = CACHE_VERSION;
-  if (full) cache._dedupeStale = false;
-  let changed = false;
-  // 全量重建换一张空集合，扫完一次性替换库里的表；增量则先把上轮的归属读回内存。
-  if (entryOwner) {
-    if (full) entryOwner.beginRebuild();
-    else entryOwner.ensureLoaded();
-  }
-
-  // 优先使用 agent:list API 返回的 agent 名称
-  if (shared.agentNames) {
-    cache.agentNames = { ...shared.agentNames, ...cache.agentNames };
-  }
-
-  let dirs = [];
-  try { dirs = fs.readdirSync(AGENTS).filter(n => fs.statSync(path.join(AGENTS, n)).isDirectory()); }
-  catch (error) { if (error.code !== "ENOENT") throw error; }
-
-  // Collect display names from identity.md (template-safe, fallback only)
-  for (const id of dirs) {
-    if (!cache.agentNames[id]) {
-      try {
-        const c = readTextFile(path.join(AGENTS, id, "identity.md"));
-        const m = c.match(/^#\s+(.+)/m);
-        if (m) {
-          const name = m[1].trim();
-          if (!name.includes("{{")) {
-            cache.agentNames[id] = name;
-          } else {
-            cache.agentNames[id] = id;
-          }
-        } else {
-          cache.agentNames[id] = id;
-        }
-      } catch { cache.agentNames[id] = id; }
-    }
-  }
-  // 扫描是同步 IO 密集的（readdirSync/statSync/readTextFile）。整段跑下来会占住事件循环，
-  // 界面打开时的第一批请求只能排队。每个 agent 之间让出一拍，请求就能插进来。
-  // 这次扫描真的重建过 / 移除掉的会话键（turns 表按它增量同步，与内存保持一致）。
-  const touched = new Set();
-  _scanDirs = [];
-  const yieldToLoop = () => new Promise((resolve) => setImmediate(resolve));
-  for (const agent of dirs) {
-    await yieldToLoop();
-    changed = scanDir(path.join(AGENTS, agent, "sessions"), agent, "desktop", null, cache, full ? null : old, touched, log, entryOwner) || changed;
-    const arch = path.join(AGENTS, agent, "sessions", "archived");
-    if (fs.existsSync(arch)) changed = scanDir(arch, agent, "desktop", null, cache, full ? null : old, touched, log, entryOwner) || changed;
-    const phone = path.join(AGENTS, agent, "phone", "sessions");
-    if (fs.existsSync(phone)) {
-      for (const sub of fs.readdirSync(phone)) {
-        const sp = path.join(phone, sub);
-        if (!fs.statSync(sp).isDirectory()) continue;
-        changed = scanDir(sp, agent, "channel", sub.replace(/-[^-]+$/, ""), cache, full ? null : old, touched, log, entryOwner) || changed;
-      }
-    }
-    // bridge 私聊会话
-    const bridge = path.join(AGENTS, agent, "sessions", "bridge");
-    if (fs.existsSync(bridge)) {
-      for (const sub of fs.readdirSync(bridge)) {
-        if (sub === "bridge-sessions.json") continue;
-        const sp = path.join(bridge, sub);
-        if (!fs.statSync(sp).isDirectory()) continue;
-        changed = scanDir(sp, agent, "bridge", sub, cache, full ? null : old, touched, log, entryOwner) || changed;
-      }
-    }
-    // 后台活动
-    const activity = path.join(AGENTS, agent, "activity");
-    if (fs.existsSync(activity)) {
-      changed = scanDir(activity, agent, "background", null, cache, full ? null : old, touched, log, entryOwner) || changed;
-    }
-    // 子代理会话
-    const subagent = path.join(AGENTS, agent, "subagent-sessions");
-    if (fs.existsSync(subagent)) {
-      changed = scanDir(subagent, agent, "sub", null, cache, full ? null : old, touched, log, entryOwner) || changed;
-      for (const sub of fs.readdirSync(subagent)) {
-        if (sub === "session-meta.json") continue;
-        const sp = path.join(subagent, sub);
-        if (!fs.statSync(sp).isDirectory()) continue;
-        changed = scanDir(sp, agent, "sub", sub, cache, full ? null : old, touched, log, entryOwner) || changed;
-      }
-    }
-    // workflow 任务会话（此前漏扫，导致 workflow 调用不计入统计）
-    const wf = path.join(AGENTS, agent, "workflow-sessions");
-    if (fs.existsSync(wf)) {
-      changed = scanDir(wf, agent, "background", null, cache, full ? null : old, touched, log, entryOwner) || changed;
-    }
-  }
-  // 文件已经不在了的会话：把缓存行一起摘掉（每个目录自己扫完时只记下“看到了什么”，
-  // 汇总在这里做一次，不然 8 个目录 × 几万条会话 = 每轮多扫 8 遍）。
-  changed = sweepVanishedSessions(cache, touched) || changed;
-  // usage-ledger 中无 sessionPath 的条目（memory + utility 子系统）
-  const _ledgerChanged = scanLedger(cache, log, full, shared, touched);
-  changed = _ledgerChanged || changed;
-
-  // 轮次明细不裁剪：早先只留 5 天，是因为一条轮次记录里约 83% 是嵌套的测速采样（合起来每轮约 1.7 KB）。
-  // 那份包袱已经搬到会话级，现在一轮只剩约 200 字节，全历史约 3 MB，值得留下来。
-  // 留着它，「单轮请求大小分布」与消费明细才看得见完整的过去；裁掉只会让历史凭空消失。
-
-  if (changed) {
-    cache.lastScan = new Date().toISOString();
-    const dailyGlobal = buildDailyGlobal(cache);
-    cache.prediction = computePrediction(cache, dailyGlobal);
-    cache._speedStats = buildSpeedStats(cache);
-    // 标脏而不是立刻写：攒批由调度器决定（没有调度器时才直接落盘）
-    // 全量重扫要整库重写：记录是重新解析出来的，但文件的 mtime/size 可能一个没变，
-    // 按行比较会认为「这一行没变」而跳过，新格式就永远写不进旧行（历史上格式改了
-    // 却滞留在旧行、以及刚去掉的 5 天裁剪，都是这么留下的）。markAllDirty 正是为这种场合备的。
-    if (shared.persist) {
-      // 账本没有文件属性可比，靠上面写进 size 的内容指纹，落盘层自己判断哪几天真的变了。
-      if (full) shared.persist.markAllDirty();
-      else shared.persist.markDirty();
-    }
-    else saveCache(shared.cachePath, cache, log);
-  }
-  shared.data = cache;
-  shared.ready = true;
-  // 本轮动过的键挂到 shared 上给 drainScans 记账用（读完就清）。
-  // 不改成返回值：那要动三处调用点，而 scanAll 的返回值在历史上一直没人看。
-  shared._lastScanTouched = touched;
-
-  // ── turns 表在扫描时同步，不等落盘攒批 ──
-  // turns 是明细的查询源，必须跟 shared.data 同一时刻。表如果只在落盘时写，就永远比内存旧一个
-  // 攒批窗口（5 分钟）——那段时间里「SQL 路 vs 回落路」会对不上（真数据上 sumTokens 差过 586 万）。
-  // full 整表重建，否则只动这次真的重建过 / 被移除的会话。失败只留痕，不能影响扫描结果。
-  if (shared.turnsStore) {
-    try {
-      shared.turnsStore.apply(cache, { all: full, keys: [...touched] });
-    } catch (e) {
-      log.warn("[token-tracker] turns 表同步失败：", e.code || "", e.message);
-    }
-  }
-  // 去重集合跟着扫描结果一起落地：全量时整表替换，增量时只追加这一轮新认领的 id。
-  if (entryOwner) {
-    try {
-      const n = full ? entryOwner.commitRebuild() : entryOwner.flushDelta();
-      if (full && n > 0) log.info("[token-tracker] entry_owner 重建 " + n + " 条");
-    } catch (e) {
-      log.warn("[token-tracker] entry_owner 落库失败：", e.code || "", e.message);
-    }
-  }
-  // 全量重扫之后立刻落一次盘：会话 blob 仍然攒批（5 分钟），但全量重建后这一份是全新的，
-  // 拖到下一次攒批窗口万一进程被硬杀就白扫了；成本仅一次。turns 表不靠它（见上）。
-  if (changed && full && shared.persist) shared.persist.flushNow("全量重建");
-
-  // 汇总扫描期跳过的 JSONL 行，如果有污染的会话文件告警
-  let _totalSkipped = 0;
-  for (const _k of Object.keys(cache.sessions)) {
-    _totalSkipped += (cache.sessions[_k].skippedLines || 0);
-  }
-  if (_totalSkipped > 0) {
-    log.warn("[token-tracker] scan: skipped " + _totalSkipped + " invalid JSONL line(s) — some sessions may have corrupted lines, check the .jsonl files");
-  }
+function legacyFilesPresent(dataDir) {
+  return fs.existsSync(path.join(dataDir, "cache.sqlite")) || fs.existsSync(path.join(dataDir, "usage-archive.jsonl"));
 }
 
-// 本轮扫描看到了哪些目录、哪些文件。只在 scanAll 期间有效，由 scanAll 重置与消费。
-let _scanDirs = [];
+function legacyArchiveDir(dataDir) {
+  const d = new Date();
+  const pad = (n) => String(n).padStart(2, "0");
+  const stamp = d.getFullYear() + pad(d.getMonth() + 1) + pad(d.getDate()) + "-" + pad(d.getHours()) + pad(d.getMinutes()) + pad(d.getSeconds());
+  const base = path.join(dataDir, "legacy-storage-" + stamp);
+  if (!fs.existsSync(base)) return base;
+  const withMs = base + "-" + Date.now();
+  if (!fs.existsSync(withMs)) return withMs;
+  let i = 1;
+  while (fs.existsSync(withMs + "-" + i)) i += 1;
+  return withMs + "-" + i;
+}
 
-// 本地时区取日（与 turns-store 的 localDay 同一个写法）；时间戳缺失或非法给空串，归桶方式由调用方决定。
-function localDayOf(ts) {
-  const d = ts ? new Date(ts) : null;
-  if (!d || isNaN(d.getTime())) return "";
-  return d.getFullYear() + "-" + String(d.getMonth() + 1).padStart(2, "0") + "-" + String(d.getDate()).padStart(2, "0");
+// 把旧存储文件整体移进 legacy-storage-* 留底。只移、不删；移动失败的文件留原位并记 warn。
+function moveLegacyFiles(dataDir, log) {
+  const present = LEGACY_FILES.filter((n) => fs.existsSync(path.join(dataDir, n)));
+  if (!present.length) return null;
+  const dir = legacyArchiveDir(dataDir);
+  try {
+    fs.mkdirSync(dir, { recursive: true });
+  } catch (e) {
+    log?.warn?.("[token-tracker] 旧存储留底目录创建失败，旧文件保持原位：", e?.message || e);
+    return null;
+  }
+  const moved = [];
+  for (const name of present) {
+    try {
+      fs.renameSync(path.join(dataDir, name), path.join(dir, name));
+      moved.push(name);
+    } catch (e) {
+      log?.warn?.("[token-tracker] 旧存储文件移动失败（原文件保留）：" + name, e?.message || e);
+    }
+  }
+  if (moved.length) log?.info?.("[token-tracker] 旧存储已移入留底目录 " + path.basename(dir) + "：" + moved.join(", "));
+  return moved.length ? dir : null;
+}
+
+// ─── 目录枚举：与 classifySessionPath 一一对应 ───
+
+function listJsonlFiles(dir) {
+  try {
+    return fs.readdirSync(dir).filter((n) => n.endsWith(".jsonl") && !n.includes(".repair.jsonl"));
+  } catch { return []; }
+}
+
+function listSubdirs(dir, skip = []) {
+  let names;
+  try { names = fs.readdirSync(dir); } catch { return []; }
+  const out = [];
+  for (const n of names) {
+    if (skip.includes(n)) continue;
+    try { if (fs.statSync(path.join(dir, n)).isDirectory()) out.push(n); } catch {}
+  }
+  return out;
+}
+
+function sessionDirsForAgent(agent) {
+  const base = path.join(AGENTS, agent);
+  const dirs = [];
+  const sessions = path.join(base, "sessions");
+  dirs.push({ dir: sessions, type: "desktop", channel: null });
+  const archived = path.join(sessions, "archived");
+  if (fs.existsSync(archived)) dirs.push({ dir: archived, type: "desktop", channel: null });
+  const phone = path.join(base, "phone", "sessions");
+  if (fs.existsSync(phone)) {
+    for (const sub of listSubdirs(phone)) {
+      dirs.push({ dir: path.join(phone, sub), type: "channel", channel: sub.replace(/-[^-]+$/, "") });
+    }
+  }
+  const bridge = path.join(sessions, "bridge");
+  if (fs.existsSync(bridge)) {
+    for (const sub of listSubdirs(bridge, ["bridge-sessions.json"])) {
+      dirs.push({ dir: path.join(bridge, sub), type: "bridge", channel: sub });
+    }
+  }
+  const activity = path.join(base, "activity");
+  if (fs.existsSync(activity)) dirs.push({ dir: activity, type: "background", channel: null });
+  const subagent = path.join(base, "subagent-sessions");
+  if (fs.existsSync(subagent)) {
+    dirs.push({ dir: subagent, type: "sub", channel: null });
+    for (const sub of listSubdirs(subagent, ["session-meta.json"])) {
+      dirs.push({ dir: path.join(subagent, sub), type: "sub", channel: sub });
+    }
+  }
+  const wf = path.join(base, "workflow-sessions");
+  if (fs.existsSync(wf)) dirs.push({ dir: wf, type: "background", channel: null });
+  return dirs;
+}
+
+// ─── 单文件扫描（整轮扫描与单会话扫描共用这一处）───
+
+function rebuildStore(store) {
+  store.transaction(() => {
+    const db = store.open();
+    db.exec("DELETE FROM calls");
+    db.exec("DELETE FROM turns WHERE origin <> 'legacy'");
+    db.exec("DELETE FROM session_files WHERE origin <> 'legacy'");
+    store.clearClaims();
+  });
 }
 
 /**
- * 处理单个会话文件：stat → 比 mtime → 整份解析 → 写进 cache.sessions。
- * 目录扫描（scanDir）与单会话扫描共用这一份，解析逻辑只有这里一处。
- *
- * @param {string} fp 会话文件绝对路径
- * @param {string} fn 文件名（缓存键的末段，也是标题来源）
- * @param {string} key 缓存键 agent::type::channel::fileName
- * @param {object|null} prev 缓存里这一行上次的结果（mtime 相同就跳过）
- * @param {Set<string>|null} touched 本轮动过的键（turns 表按它增量同步）
- * @param {Function|null} log
- * @param {{claim: Function}|null} dedupe 会话分叉去重：同一个 entry id 只让一个文件认领
- * @returns {boolean} 这一行有没有变化（含「读失败所以把旧行摘掉」）
+ * 单事务扫一个会话文件：先退回该 key 的认领，再流式解析并整会话替换。
+ * READ_FAILED：事务已回滚，摘掉这一行（下轮重试）；STAT_FAILED：当作没变化。
  */
-function scanSessionFile(fp, fn, key, agent, type, channel, cache, prev, touched = null, log = null, dedupe = null) {
-  let stat;
-  try { stat = fs.statSync(fp); } catch { return false; }
-
-  // 文件未变化则跳过
-  if (prev && prev.mtime === stat.mtimeMs) return false;
-
-  // 重新解析之前，先退回这个文件上次认领的 entry。
-  // 不退的话，它自己的历史行会被当成「已被别的文件算过」而整行跳过，
-  // 文件越长重扫后算得越少（父会话追加一轮，总量反而从 600 变 700）。
-  dedupe?.releaseOwner?.(key);
-
-  let conv = null;
-  // 生成媒体回执落在第一条 user 消息之前（还没有当前轮）：先攒着，等下一轮 conv 建出来再补进去；
-  // 文件结束还没有 conv 就丢弃 —— 不为一条回执造一个轮次，也不落天桶。
-  const pendingMedia = []; // [{ bytes, day }]：首条 user 之前收到的媒体回执（day 为回执自己的日期，没时间则为空）
-  const data = { agent, type, channelName: channel||null,  filePath: fp, mtime: stat.mtimeMs, size: stat.size, fileName: fn, firstTime: null, lastTime: null, msgCount: 0, assistantCount: 0, input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: 0, models: {}, providers: {}, conversations: [], mediaGen: {} };
-
-  // 当日桶：调用与生成媒体都往同一个桶里攒流量字节。
-  const dayBucket = (day) => {
-    if (!data.dailyBreakdown) data.dailyBreakdown = {};
-    if (!data.dailyBreakdown[day]) data.dailyBreakdown[day] = { totalTokens:0, desktop:0, channel:0, bridge:0, background:0, sub:0, ledger:0, input:0, output:0, cacheRead:0, cacheWrite:0, assistantCount:0, models:{}, upText:0, upImage:0, downText:0, downMedia:0 };
-    return data.dailyBreakdown[day];
-  };
-
+function scanOneFile(shared, log, { filePath, fileName, key, agent, type, channel }) {
+  const store = shared.usageStore;
   try {
-    var currentProvider = null;
-    var _lastModel = null;
-    var _skipped = 0;
-    var _prevEvTs = NaN; // 上一条消息事件时间，用于计算本次 LLM 调用耗时
-    // 先把本文件全部可解析的 entry 收成一个数组再逐条走原有逻辑：流量要沿 parentId 回溯上下文、
-    // 还要做文件级合计（system 一次、compaction 尾部），流式逐行看做不到。
-    // 只留这一个文件的数组，函数返回即释放，不跨文件常驻内存。
-    const entries = [];
-    for (const line of readTextFile(fp).split("\n")) {
-      if (!line) continue;
-      try { entries.push(JSON.parse(line)); } catch { _skipped++; }
-    }
-    if (_skipped > 0) data._skipReported = true; // 调用方拿不到 scanDir，这里最早结束在 scanAll（data 走 changed 路径拿到）
-    const traffic = computeSessionTraffic(entries);
-
-    for (const p of entries) {
-      if (p.type === "model_change" && p.provider) {
-        currentProvider = p.provider;
-        _lastModel = null;
-        continue;
-      }
-      if (p.type === "custom" && p.customType === "hana-deferred-result" && p.data) {
-        // 分叉文件会把回执行整行复制：与 message 行同一套 claim，同一份媒体只记一次。
-        if (dedupe && typeof p.id === "string" && p.id && !dedupe.claim(p.id, key)) continue;
-        var _hd = p.data;
-        if (_hd.taskId && _hd.status === "success") {
-          var _mk = _hd.type === "video-generation" ? "video" : "image";
-          for (var _tk in data.mediaGen) {
-            var _mg = data.mediaGen[_tk];
-            if (_mg._taskIds && _mg._taskIds[_hd.taskId]) {
-              _mg.successCount = (_mg.successCount || 0) + 1;
-              break;
-            }
-          }
-        }
-        // 生成媒体的下载字节（traffic.media 已按回执列出的文件大小合计过；读不到文件为 0、不出现）。
-        var _mediaBytes = traffic.media.get(p.id) || 0;
-        if (_mediaBytes > 0) {
-          // 按回执自己的时间落天；回执没时间就跟当前轮的时间。
-          var _mediaDay = localDayOf(p.timestamp || _hd.timestamp);
-          if (conv) {
-            conv.downMedia += _mediaBytes;
-            dayBucket(_mediaDay || localDayOf(conv.time) || "unknown").downMedia += _mediaBytes;
-          } else {
-            pendingMedia.push({ bytes: _mediaBytes, day: _mediaDay });
-          }
-        }
-        continue;
-      }
-      if (p.type !== "message" || !p.message) continue;
-      const m = p.message;
-      // ── 会话分叉去重 ──
-      // Hana 的 fork 会把父会话的历史整行复制进新的 .jsonl（实测相邻两个 fork 文件
-      // 4727 行里 4708 行完全相同）。按文件累加就会把同一批消息算十几遍。
-      // 每个 entry 行都带着全局唯一的 id，复制过去原样保留，所以用它做归属判定：
-      // 已经归过别的文件的行整行跳过，msgCount / firstTime 也不重复计。
-      if (dedupe && typeof p.id === "string" && p.id && !dedupe.claim(p.id, key)) continue;
-      const ts = p.timestamp || m.timestamp || "";
-      if (!data.firstTime) data.firstTime = ts;
-      data.lastTime = ts;
-      var _evTs = ts ? new Date(ts).getTime() : NaN;
-      data.msgCount++;
-      // 对话拆分
-      if (m.role === "user") {
-        if (conv) data.conversations.push(conv);
-        // 不存对话正文与工具参数：用量统计只需要下面这几个数字（正文本来就在会话文件里，
-        // 且界面上没有任何地方读它）。
-        conv = { time: ts, model: null, provider: null, totalTokens: 0, msgCount: 0, inTokens: 0, outTokens: 0, cacheRead: 0, cacheWrite: 0, reasoning: 0, upText: 0, upImage: 0, downText: 0, downMedia: 0 };
-        // 首条 user 之前攒下的媒体回执（如果有）算进新开这一轮，也落进它们自己的天桶。
-        if (pendingMedia.length) {
-          const convDay = localDayOf(conv.time) || "unknown";
-          for (const pm of pendingMedia) {
-            conv.downMedia += pm.bytes;
-            dayBucket(pm.day || convDay).downMedia += pm.bytes;
-          }
-          pendingMedia.length = 0;
-        }
-      }
-      if (m.role === "assistant" && conv) {
-        const _f = m.stopReason === "error" || m.isError === true || !!m.errorMessage;
-        if (!_f) {
-          conv.msgCount++;
-          if (!conv.model) { conv.model = m.model; conv.provider = m.provider; }
-          if (m.usage) {
-            var _tot = m.usage.totalTokens || ((m.usage.input||0)+(m.usage.output||0));
-            conv.totalTokens += _tot;
-            // 输入 = 未命中缓存的输入 + 命中缓存的输入；加上输出正好等于总数（逐条实测成立）
-            conv.inTokens += tokVal(m.usage.input) + tokVal(m.usage.cacheRead);
-            conv.outTokens += tokVal(m.usage.output);
-            // 缓存拆分另存一份：inTokens 把命中与未命中并成了一个数，考古看不出「这一笔为什么贵」。
-            // 命中缓存的输入单价低一个量级（本机价格表：$0.0028/M 对 $0.14/M），拆开才有意义。
-            conv.cacheRead += tokVal(m.usage.cacheRead);
-            conv.cacheWrite += tokVal(m.usage.cacheWrite);
-            // 推理 token 通常已含在 output 里，单独记一份用于看思考占比，不改动 output 口径。
-            conv.reasoning += tokVal(m.usage.reasoning);
-          }
-        }
-        if (Array.isArray(m.content)) {
-          for (var _i=0; _i<m.content.length; _i++) {
-            var _it = m.content[_i];
-            if (!_it) continue;
-            if (_it.type === "toolCall") {
-              if (_it.name === "image-gen_generate-image" || _it.name === "image-gen_generate-video") {
-                var _mKind = _it.name === "image-gen_generate-video" ? "video" : "image";
-                var _mModel = _it.arguments?.model || "";
-                var _mProv = _it.arguments?.provider || "";
-                if (!_mModel) _mModel = _mKind === "video" ? "default-video" : "default-image";
-                if (!_mProv) _mProv = "default";
-                var _mKey = _mProv + "/" + _mModel;
-                if (!data.mediaGen[_mKey]) data.mediaGen[_mKey] = { provider: _mProv, model: _mModel, kind: _mKind, callCount: 0, successCount: 0, _taskIds: {}, _callIds: {} };
-                data.mediaGen[_mKey].callCount++;
-                if (_it.id) data.mediaGen[_mKey]._callIds[_it.id] = true;
-              }
-            }
-          }
-        }
-      }
-      if (m.role === "toolResult" && m.toolName && m.toolName.startsWith("image-gen_") && m.details?.mediaGeneration) {
-        var _mg2 = m.details.mediaGeneration;
-        var _tcid = m.toolCallId;
-        if (_mg2.tasks && Array.isArray(_mg2.tasks)) {
-          for (var _ti = 0; _ti < _mg2.tasks.length; _ti++) {
-            var _tid = _mg2.tasks[_ti]?.taskId;
-            if (!_tid) continue;
-            for (var _mk2 in data.mediaGen) {
-              if (_tcid && data.mediaGen[_mk2]._callIds[_tcid]) {
-                data.mediaGen[_mk2]._taskIds[_tid] = true;
-              }
-            }
-          }
-        }
-      }
-      // 失败请求（stopReason=error / isError / errorMessage）不产生有效调用，不计入 token 统计，
-      // 但请求体已经发出、响应流已收回：流量字节照计（只进 conv / 天桶的流量字段，不进 turns 的 token 与模型）。
-      const _failedCall = m.role === "assistant" && (m.stopReason === "error" || m.isError === true || !!m.errorMessage);
-      const _failedMsg = _failedCall && !!m.usage;
-      if (m.role === "assistant" && m.usage && !_failedMsg) {
-        const msgProvider = m.provider || currentProvider;
-        const u = m.usage;
-        const inp = tokVal(u.input), out = tokVal(u.output), cr = u.cacheRead||0, cw = u.cacheWrite||0;
-        const rsn = tokVal(u.reasoning) || 0;
-        const tot = u.totalTokens ?? (inp + out);
-        const model = m.model || "unknown";
-        data.assistantCount++; data.input += inp; data.output += out; data.cacheRead += cr; data.cacheWrite += cw; data.totalTokens += tot; data.cost += u.cost?.total || 0;
-        // ── tok/s：本次调用耗时 = 本消息时间 − 上一条消息时间（含网络与排队，生成速度下限）──
-        if (conv && !isNaN(_evTs) && !isNaN(_prevEvTs) && _evTs > _prevEvTs) {
-          var _durMs = _evTs - _prevEvTs;
-          if (_durMs >= 100 && _durMs < 600000) {
-            var _tps = Math.round(out / (_durMs / 1000));
-            conv.speedOut = (conv.speedOut || 0) + out;
-            conv.speedDur = (conv.speedDur || 0) + _durMs;
-            if (_tps > (conv.speedMax || 0)) conv.speedMax = _tps;
-            // 采样只留会话级一份：轮次级那份是同一批数据的副本，读取端本来也只当成兑底用。
-            pushSpeedSample(data, _evTs, _durMs, out, rsn, msgProvider ? msgProvider + "/" + model : model);
-          }
-        }
-        // 模型变了但没有 model_change 事件 → 不知道供应商，不归属
-        if (_lastModel !== null && _lastModel !== model) currentProvider = null;
-        _lastModel = model;
-        // 按天统计 — 存在会话自身上，不往 cache 里累加
-        const day = localDayOf(ts) || "unknown";
-        if (day) {
-          const db = dayBucket(day);
-          db.totalTokens += tot;
-          db.input += inp;
-          db.output += out;
-          db.cacheRead += cr;
-          db.cacheWrite += cw;
-          db.assistantCount += 1;
-          if (type === "desktop") db.desktop += tot;
-          else if (type === "bridge") db.bridge += tot;
-          else if (type === "background") db.background += tot;
-          else if (type === "sub") db.sub += tot;
-          else if (type === "ledger") db.ledger += tot;
-          else db.channel += tot;
-          // 这次调用的上传 / 下载字节（traffic.js：上下文 + system 在 up，本次输出在 down）。
-          const ct = p.id != null ? traffic.byCall.get(p.id) : null;
-          if (ct) {
-            if (conv) { conv.upText += ct.upText; conv.upImage += ct.upImage; conv.downText += ct.downText; }
-            db.upText += ct.upText;
-            db.upImage += ct.upImage;
-            db.downText += ct.downText;
-          }
-          // 按 model 精确统计
-          if (!db.models[model]) db.models[model] = { input:0, output:0, cacheRead:0, cacheWrite:0, totalTokens:0, assistantCount:0 };
-          db.models[model].input += inp;
-          db.models[model].output += out;
-          db.models[model].cacheRead += cr;
-          db.models[model].cacheWrite += cw;
-          db.models[model].totalTokens += tot;
-          db.models[model].assistantCount += 1;
-          // 按供应商/模型统计
-          if (msgProvider) {
-            const pk = msgProvider + "/" + model;
-            if (!db.providerTotals) db.providerTotals = {};
-            if (!db.providerTotals[pk]) db.providerTotals[pk] = { totalTokens: 0, input: 0, output: 0, cacheRead: 0, cacheWrite: 0, assistantCount: 0 };
-            db.providerTotals[pk].totalTokens += tot;
-            db.providerTotals[pk].input += inp;
-            db.providerTotals[pk].output += out;
-            db.providerTotals[pk].cacheRead += cr;
-            db.providerTotals[pk].cacheWrite += cw;
-            db.providerTotals[pk].assistantCount += 1;
-          }
-          // 按小时统计 — 用于今日维度
-          const hour = String(new Date(ts).getHours()).padStart(2,"0");
-          if (!data.hourlyBreakdown) data.hourlyBreakdown = {};
-          if (!data.hourlyBreakdown[day]) data.hourlyBreakdown[day] = {};
-          if (!data.hourlyBreakdown[day][hour]) data.hourlyBreakdown[day][hour] = { totalTokens:0, desktop:0, channel:0, bridge:0, background:0, sub:0, ledger:0, cacheRead:0, cacheWrite:0 };
-          data.hourlyBreakdown[day][hour].totalTokens += tot;
-          data.hourlyBreakdown[day][hour].cacheRead += cr;
-          data.hourlyBreakdown[day][hour].cacheWrite += cw;
-          if (type === "desktop") data.hourlyBreakdown[day][hour].desktop += tot;
-          else if (type === "bridge") data.hourlyBreakdown[day][hour].bridge += tot;
-          else if (type === "background") data.hourlyBreakdown[day][hour].background += tot;
-          else if (type === "sub") data.hourlyBreakdown[day][hour].sub += tot;
-          else if (type === "ledger") data.hourlyBreakdown[day][hour].ledger += tot;
-          else data.hourlyBreakdown[day][hour].channel += tot;
-          if (!data.hourlyBreakdown[day][hour].models) data.hourlyBreakdown[day][hour].models = {};
-          if (!data.hourlyBreakdown[day][hour].models[model]) data.hourlyBreakdown[day][hour].models[model] = { input:0, output:0, cacheRead:0, cacheWrite:0, totalTokens:0, assistantCount:0, desktop:0, channel:0 };
-          data.hourlyBreakdown[day][hour].models[model].input += inp;
-          data.hourlyBreakdown[day][hour].models[model].output += out;
-          data.hourlyBreakdown[day][hour].models[model].cacheRead += cr;
-          data.hourlyBreakdown[day][hour].models[model].cacheWrite += cw;
-          data.hourlyBreakdown[day][hour].models[model].totalTokens += tot;
-          data.hourlyBreakdown[day][hour].models[model].assistantCount += 1;
-          if (type === "desktop") data.hourlyBreakdown[day][hour].models[model].desktop += tot;
-          else if (type === "bridge") data.hourlyBreakdown[day][hour].models[model].bridge += tot;
-          else if (type === "background") data.hourlyBreakdown[day][hour].models[model].background += tot;
-          else if (type === "sub") data.hourlyBreakdown[day][hour].models[model].sub += tot;
-          else if (type === "ledger") data.hourlyBreakdown[day][hour].models[model].ledger += tot;
-          else data.hourlyBreakdown[day][hour].models[model].channel += tot;
-          if (msgProvider) {
-            const pk = msgProvider + "/" + model;
-            if (!data.hourlyBreakdown[day][hour].providerTotals) data.hourlyBreakdown[day][hour].providerTotals = {};
-            // 初值必须把下面会累加的每一个字段都写上：漏一个就是 undefined += 数 = NaN，
-            // 而 NaN 过了 JSON 就是 null，看起来只是“没数据”，实际是坏值。
-            // bridge/background/sub/ledger 四个字段以前就是漏的。
-            if (!data.hourlyBreakdown[day][hour].providerTotals[pk]) data.hourlyBreakdown[day][hour].providerTotals[pk] = { totalTokens: 0, input: 0, output: 0, cacheRead: 0, cacheWrite: 0, desktop: 0, channel: 0, bridge: 0, background: 0, sub: 0, ledger: 0, assistantCount: 0 };
-            data.hourlyBreakdown[day][hour].providerTotals[pk].totalTokens += tot;
-            data.hourlyBreakdown[day][hour].providerTotals[pk].input += inp;
-            data.hourlyBreakdown[day][hour].providerTotals[pk].output += out;
-            data.hourlyBreakdown[day][hour].providerTotals[pk].cacheRead += cr;
-            data.hourlyBreakdown[day][hour].providerTotals[pk].cacheWrite += cw;
-            data.hourlyBreakdown[day][hour].providerTotals[pk].assistantCount += 1;
-            if (type === "desktop") data.hourlyBreakdown[day][hour].providerTotals[pk].desktop += tot;
-            else if (type === "bridge") data.hourlyBreakdown[day][hour].providerTotals[pk].bridge += tot;
-            else if (type === "background") data.hourlyBreakdown[day][hour].providerTotals[pk].background += tot;
-            else if (type === "sub") data.hourlyBreakdown[day][hour].providerTotals[pk].sub += tot;
-            else if (type === "ledger") data.hourlyBreakdown[day][hour].providerTotals[pk].ledger += tot;
-            else data.hourlyBreakdown[day][hour].providerTotals[pk].channel += tot;
-          }
-        }
-        if (!data.models[model]) data.models[model] = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, count: 0 };
-        data.models[model].input += inp; data.models[model].output += out; data.models[model].cacheRead += cr; data.models[model].cacheWrite += cw; data.models[model].count++;
-        if (msgProvider) {
-          const pk = msgProvider + "/" + model;
-          if (!data.providers[pk]) data.providers[pk] = { provider: msgProvider, model, totalTokens: 0, count: 0, input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
-          data.providers[pk].totalTokens += tot;
-          data.providers[pk].count++;
-          data.providers[pk].input += inp;
-          data.providers[pk].output += out;
-          data.providers[pk].cacheRead += cr;
-          data.providers[pk].cacheWrite += cw;
-        }
-      }
-      // 失败尝试的流量：byCall 里带 failed 标记，字节按同一口径（上下文序列化 + 图片 + system 基线）。
-      // token / input / output / cost / 模型归属一律不动，turns 行继续只写有效调用的 token 与 model。
-      if (_failedCall) {
-        const _ft = p.id != null ? traffic.byCall.get(p.id) : null;
-        if (_ft && _ft.failed) {
-          if (conv) { conv.upText += _ft.upText; conv.upImage += _ft.upImage; conv.downText += _ft.downText; }
-          const _fdb = dayBucket(localDayOf(ts) || "unknown");
-          _fdb.upText += _ft.upText;
-          _fdb.upImage += _ft.upImage;
-          _fdb.downText += _ft.downText;
-        }
-      }
-      _prevEvTs = _evTs;
-    }
+    const res = store.transaction(() => {
+      store.releaseClaims(key);
+      const out = scanSessionStream({
+        filePath, fileName, key, agent, type, channel,
+        claim: (id) => store.claimEntry(id, key),
+        log,
+      });
+      if (!out.ok) throw Object.assign(new Error(out.message), { code: out.code });
+      store.replaceSession({ key, file: out.file, turns: out.turns, calls: out.calls });
+      return out;
+    });
+    return { status: "scanned", size: res.file.size };
   } catch (e) {
-    // 读失败（Windows 上宿主正在写这个文件时 readTextFile 会报 EPERM/EBUSY）：
-    // 不能把半截结果连同当前 mtime 写进缓存。下一轮 mtime 没变就会被当成“没变化”跳过，
-    // 这个会话从此永久少算，而且全程没有任何信号。这里直接丢掉这个 key，下轮重试。
-    log?.warn?.(`scan: 读取失败，本轮跳过（下轮重试）：${fn} — ${e?.message || e}`);
-    if (cache.sessions[key]) { delete cache.sessions[key]; touched?.add(key); return true; }
-    return false;
+    if (e.code === "READ_FAILED") {
+      store.releaseClaims(key);
+      store.deleteSession(key);
+      return { status: "read_failed" };
+    }
+    if (e.code === "STAT_FAILED") return { status: "stat_failed" };
+    throw e;
   }
-  if (conv) { data.conversations.push(conv); conv = null; }
-  data.title = (fn.match(/^(\d{4}-\d{2}-\d{2})/)||[])[1] || "unknown";
-  if (_skipped > 0) data.skippedLines = _skipped;
-  cache.sessions[key] = data;
-  touched?.add(key);
-  return true;
 }
 
-function scanDir(dir, agent, type, channel, cache, old, touched = null, log = null, dedupe = null) {
-  let files = [];
-  try { files = fs.readdirSync(dir).filter(n => n.endsWith(".jsonl") && !n.includes(".repair.jsonl")); }
-  catch { return false; }
+// ─── 宿主账本 → ledger_entries ───
 
-  let changed = false;
-  for (const fn of files) {
-    const fp = path.join(dir, fn);
-    const key = `${agent}::${type}::${channel||""}::${fn}`;
-    if (scanSessionFile(fp, fn, key, agent, type, channel, cache, old?.sessions?.[key], touched, log, dedupe)) changed = true;
+function ledgerEntryRow(e) {
+  if (!e || typeof e !== "object") return null;
+  const u = e.usage || {};
+  const inp = typeof u.input === "object" ? (u.input?.totalTokens || 0) : (u.input || 0);
+  const out = typeof u.output === "object" ? (u.output?.totalTokens || 0) : (u.output || 0);
+  const cr = u.cache?.readTokens || u.cacheRead || 0;
+  const cw = u.cache?.writeTokens || u.cacheWrite || 0;
+  const tot = u.totalTokens || (inp + out + cr);
+  const cost = u.costTotal || u.cost?.total || 0;
+  return {
+    rid: e.requestId,
+    at: e.startedAt || e.endedAt || "",
+    endedAt: e.endedAt || null,
+    durationMs: e.durationMs || 0,
+    agent: e.attribution?.agentId || "unknown",
+    model: e.model?.modelId || "unknown",
+    provider: e.model?.provider || "",
+    kind: e.attribution?.kind || "",
+    subsystem: e.source?.subsystem || "",
+    surface: e.source?.surface || "",
+    conversationType: e.attribution?.conversationType || "",
+    input: inp, output: out, cacheRead: cr, cacheWrite: cw, total: tot, cost,
+  };
+}
+
+function syncLedger(shared, log, full) {
+  const store = shared.usageStore;
+  const ledger = loadLedger(HOME, log);
+  const prevKey = store.getMeta("ledger_key", null);
+  if (!full && prevKey === ledger.key) return false;
+  const rows = [];
+  for (const e of ledger.entries || []) {
+    const row = ledgerEntryRow(e);
+    if (row) rows.push(row);
+  }
+  const inserted = store.insertLedgerEntries(rows);
+  store.setMeta("ledger_key", ledger.key);
+  if (inserted > 0) log?.info?.("[token-tracker] ledger_entries 新增 " + inserted + " 条");
+  return inserted > 0;
+}
+
+// ─── 扫描：全量重建 / 增量 / 消失文件清理 ───
+
+async function scanAll(shared, log, force) {
+  const store = shared.usageStore;
+  const full = !!force;
+  const touched = new Map(); // key -> { size, type }（本轮重写过）| null（摘掉的）
+
+  // 全量重建：清掉扫描产出的行与认领，legacy 行保留（等每个文件重扫时被 replaceSession 逐 key 覆盖；
+  // 缺失文件的 legacy 统计继续留着）。
+  if (full) rebuildStore(store);
+
+  if (shared.agentNames) {
+    for (const [id, name] of Object.entries(shared.agentNames)) {
+      if (name && !shared.data.agentNames[id]) shared.data.agentNames[id] = name;
+    }
   }
 
-  // ── 消失的文件：这里只记账，汇总在 sweepVanishedSessions 里做一次 ──
-  _scanDirs.push({ dir, present: presentFiles(dir, files) });
-  return changed;
+  let agents = [];
+  try {
+    agents = fs.readdirSync(AGENTS).filter((n) => {
+      try { return fs.statSync(path.join(AGENTS, n)).isDirectory(); } catch { return false; }
+    });
+  } catch (e) { if (e.code !== "ENOENT") throw e; }
+
+  const yieldToLoop = () => new Promise((resolve) => setImmediate(resolve));
+  for (const agent of agents) {
+    await yieldToLoop();
+    if (!shared.data.agentNames[agent] && !shared.agentNames[agent]) {
+      let name = agent;
+      try {
+        const m = readTextFile(path.join(AGENTS, agent, "identity.md")).match(/^#\s+(.+)/m);
+        if (m) {
+          const t = m[1].trim();
+          if (t && !t.includes("{{")) name = t;
+        }
+      } catch {}
+      shared.data.agentNames[agent] = name;
+      if (!shared.agentNames[agent]) shared.agentNames[agent] = name;
+    }
+    for (const { dir, type, channel } of sessionDirsForAgent(agent)) {
+      for (const fn of listJsonlFiles(dir)) {
+        const fp = path.join(dir, fn);
+        const key = `${agent}::${type}::${channel || ""}::${fn}`;
+        if (!full) {
+          let stat;
+          try { stat = fs.statSync(fp); } catch { continue; }
+          const prev = store.getSessionFile(key);
+          if (prev && prev.mtime === stat.mtimeMs && prev.origin === "scan") continue;
+        }
+        const res = scanOneFile(shared, log, { filePath: fp, fileName: fn, key, agent, type, channel });
+        if (res.status === "scanned") touched.set(key, { size: res.size, type });
+        else if (res.status === "read_failed") touched.set(key, null);
+      }
+    }
+  }
+
+  // 消失的文件：只清扫描产出的行（legacy 行保留，缺失文件的旧统计不丢）。
+  for (const row of store.listSessionFiles()) {
+    if (row.origin !== "scan") continue;
+    if (!row.filePath || fs.existsSync(row.filePath)) continue;
+    store.releaseClaims(row.key);
+    store.deleteSession(row.key);
+    touched.set(row.key, null);
+  }
+
+  syncLedger(shared, log, full);
+
+  const iso = new Date().toISOString();
+  if (full) {
+    store.setMeta("scan_version", SCAN_VERSION);
+    store.setMeta("migration_pending", false);
+  }
+  store.setMeta("last_scan", iso);
+  shared.data.lastScan = iso;
+  shared.data._speedStats = computeSpeedStats(store);
+  shared.ready = true;
+  // 本轮动过的会话文件信息挂到 shared 上给 recordScan 用（读完就清）。
+  shared._lastScanTouched = Object.fromEntries(touched);
 }
 
 /**
  * 从会话文件路径反推它是哪一类会话（agent / type / channelName）。
  *
- * 规则必须与 scanAll 里那八处 scanDir 调用一一对应，否则「单会话扫描」写进去的键
+ * 规则必须与 scanAll 里 sessionDirsForAgent 的目录表一一对应，否则「单会话扫描」写进去的键
  * 会和 scanAll 按目录写进去的键长得不一样，同一个文件就凭空多出一行重复会话。
  *
  * 关键陷阱：不能按段数猜。
@@ -1332,7 +986,7 @@ export function classifySessionPath(fp, root = AGENTS) {
     return null;
   }
   if (dir === "phone") {
-    // phone/sessions/<sub>/<file>：channel 名要看子目录名，去掉末尾那段 id（与 scanDir 一致）
+    // phone/sessions/<sub>/<file>：channel 名要看子目录名，去掉末尾那段 id（与 sessionDirsForAgent 一致）
     if (rest.length === 4 && rest[1] === "sessions") {
       return { agentId, type: "channel", channelName: rest[2].replace(/-[^-]+$/, "") };
     }
@@ -1352,11 +1006,32 @@ export function classifySessionPath(fp, root = AGENTS) {
   return null;
 }
 
+// ─── 会话反查：同时支持旧 {sessions} 对象与新 usage store 句柄 ───
+
+function sessionRowChannel(row) {
+  return row?.channelName ?? row?.channel ?? null;
+}
+
+function lookupSessionRow(cacheOrStore, key) {
+  if (!cacheOrStore) return null;
+  if (cacheOrStore.sessions && typeof cacheOrStore.sessions === "object") return cacheOrStore.sessions[key] || null;
+  if (typeof cacheOrStore.getSessionFile === "function") return cacheOrStore.getSessionFile(key);
+  if (typeof cacheOrStore.listSessionFiles === "function") return cacheOrStore.listSessionFiles().find((r) => r.key === key) || null;
+  return null;
+}
+
+function sessionRowsOf(cacheOrStore) {
+  if (!cacheOrStore) return null;
+  if (cacheOrStore.sessions && typeof cacheOrStore.sessions === "object") return Object.values(cacheOrStore.sessions);
+  if (typeof cacheOrStore.listSessionFiles === "function") return cacheOrStore.listSessionFiles();
+  return null;
+}
+
 /**
  * 从 sessionId 反查到会话文件。
  *
  * 不能直接拼路径：会话文件叫 2026-10-23T15-29-18-705Z_01a16961-....jsonl，
- * 而 attribution.sessionId 可能只是其中一段 UUID。所以只能拿缓存里每条 record 自带的
+ * 而 attribution.sessionId 可能只是其中一段 UUID。所以只能拿会话登记行自带的
  * filePath 对文件名做匹配。
  *
  * 会话不一定落在 <agentId>/sessions/ 下（bridge、phone、subagent-sessions、activity、
@@ -1365,36 +1040,33 @@ export function classifySessionPath(fp, root = AGENTS) {
  * 不准（子代理会报父代理的 id 之类）就白退回全扫。
  *
  * ── filePath 分支（优先级最高）──
- * 宿主的 attribution.sessionId 长这样：sess_0mvo0foho_f4954a9d2c8325bf97d0，
- * 而会话文件名里装的是 01a16961-7b71-78fb-... 这种 UUID，两者毫无交集 ——
- * 这就是「单会话扫描从来不命中、75/75 全是 incr」的真正原因。
- * 而 context 事件里带着宿主的真实 .jsonl 绝对路径，那就直接用它：
- * 先按分类结果去缓存里 O(1) 查那一行（键的拼法与 scanDir 一致，见 classifySessionPath），
+ * 先按分类结果去会话登记里 O(1) 查那一行（键的拼法与 scanAll 一致，见 classifySessionPath），
  * 命中就用行里的元信息（最准，那本来就是 scanAll 按目录写的）；
  * 没命中（新会话第一次出现）就用分类结果。分类不出来就返回 null 退回全扫。
  *
+ * @param {{sessions?: object}|{listSessionFiles?: Function, getSessionFile?: Function}} cacheOrStore
+ *        旧缓存对象（{sessions}）或新 usage store 句柄（或含 listSessionFiles 的对象）
  * @returns {{filePath: string, agentId: string, type: string, channelName: string|null}|null}
  *          命中不唯一时返回 null（宁可全扫也不能猜错一个去写错键）
  */
-export function resolveSessionTarget(cache, query) {
-  const sessions = cache?.sessions;
-  if (!sessions) return null;
+export function resolveSessionTarget(cacheOrStore, query) {
+  const hasOldSessions = !!(cacheOrStore?.sessions && typeof cacheOrStore.sessions === "object");
+  const hasStore = typeof cacheOrStore?.listSessionFiles === "function" || typeof cacheOrStore?.getSessionFile === "function";
+  if (!hasOldSessions && !hasStore) return null;
 
   // 一）真实文件路径：最高优先级，也最便宜（不遍历全量会话）
   const rawFp = query?.filePath;
   if (typeof rawFp === "string" && rawFp) {
-    // 归一在最前面：宿主给的是正斜杠（C:/Users/...），scanDir 写进缓存的是反斜杠。
-    // 不做这一步，下面那行 row.filePath === fp 永远为假，「用缓存行元信息」这个最准的分支
-    // 会静默失效，默默退回路径分类（同一个文件在 sessions/ 与 archived/ 里都有时会选错行）。
+    // 归一在最前面：宿主给的是正斜杠（C:/Users/...），scanAll 写进登记的是反斜杠。
     const fp = path.normalize(rawFp);
     const cls = classifySessionPath(fp);
     if (!cls) return null; // 推不出来就认输，别猜
-    // 键的拼法与 scanDir / scanSessionFile 一致，所以这是一次直接命中
+    // 键的拼法与 sessionDirsForAgent / scanOneFile 一致，所以这是一次直接命中
     const key = `${cls.agentId}::${cls.type}::${cls.channelName || ""}::${path.basename(fp)}`;
-    const row = sessions[key];
-    // 两边都过 normalize：缓存里可能还留着上一版写过的正斜杠路径
+    const row = lookupSessionRow(cacheOrStore, key);
+    // 两边都过 normalize：登记里可能还留着上一版写过的正斜杠路径
     if (row && row.type !== "ledger" && row.filePath && path.normalize(row.filePath) === fp) {
-      return { filePath: fp, agentId: row.agent, type: row.type, channelName: row.channelName ?? null };
+      return { filePath: fp, agentId: row.agent, type: row.type, channelName: sessionRowChannel(row) };
     }
     return { filePath: fp, agentId: cls.agentId, type: cls.type, channelName: cls.channelName };
   }
@@ -1403,10 +1075,11 @@ export function resolveSessionTarget(cache, query) {
   const sessionId = query?.sessionId;
   if (!sessionId || typeof sessionId !== "string") return null;
   const wantAgent = query.agentId || null;
+  const rows = sessionRowsOf(cacheOrStore) || [];
 
   const pick = (onlyAgent) => {
     let hit = null;
-    for (const rec of Object.values(sessions)) {
+    for (const rec of rows) {
       const fp = rec?.filePath;
       if (!fp) continue;
       if (onlyAgent && rec.agent !== onlyAgent) continue;
@@ -1419,7 +1092,7 @@ export function resolveSessionTarget(cache, query) {
 
   const hit = (wantAgent ? pick(wantAgent) : null) || pick(null);
   if (!hit) return null;
-  return { filePath: hit.filePath, agentId: hit.agent, type: hit.type, channelName: hit.channelName ?? null };
+  return { filePath: hit.filePath, agentId: hit.agent, type: hit.type, channelName: sessionRowChannel(hit) };
 }
 
 /**
@@ -1427,312 +1100,46 @@ export function resolveSessionTarget(cache, query) {
  * 任何不确定的情况返回 false，让调用方退回增量全扫。
  */
 function scanOneSession(shared, log, query) {
-  const cache = shared.data;
-  if (!cache?.sessions) return false;
-  const target = resolveSessionTarget(cache, query);
+  const store = shared.usageStore;
+  if (!store) return false;
+  const target = resolveSessionTarget(store, query);
   if (!target) return false;
 
   const fn = path.basename(target.filePath);
   if (!fn.endsWith(".jsonl") || fn.includes(".repair.jsonl")) return false;
-  // 路径归一必须在最前面。
-  //
-  // 两边路径只差分隔符：缓存那一行的 filePath 是 scanDir 用 path.join 拼的（反斜杠），
-  // 而宿主 context 事件给的 payload.sessionPath 是正斜杠（C:/Users/...）。直接 !== 比，
-  // 在 Windows 上永远为真 —— 自检本意是防「同名文件出现在 sessions/ 和 archived/ 里」，
-  // 结果把正常的路径格式差异也拦了，单会话扫描命中率恒为 0。
-  //
-  // 不用大小写不敏感比较去糊：Windows 文件系统不区分大小写，但那是另一回事，
-  // 而小写化会让这份判断在 Linux 上失真，也没必要。
-  //
-  // 归一放在这里还有个副作用，是好事：下面 stat 用的、写进 cache.sessions[key].filePath 的，
-  // 都是这一份归一后的路径，缓存里的路径格式从此只有一种（与 scanDir 的 path.join 一致）。
   const filePath = path.normalize(target.filePath);
-  // 键的拼法与 scanDir 必须一致，否则会凭空多出一条重复会话
   const key = `${target.agentId}::${target.type}::${target.channelName || ""}::${fn}`;
-  const prev = cache.sessions[key];
-  // 缓存里那行的 filePath 与反查到的不是同一个文件：形状不对，不猜。
-  // 两边都过 normalize：缓存里可能还留着旧格式（上一版写过的正斜杠），同样要认。
+  const prev = store.getSessionFile(key);
+  // 登记里那行指向的不是同一个文件：形状不对，不猜（sessions/ 与 archived/ 会同名）。
   if (prev && prev.filePath && path.normalize(prev.filePath) !== filePath) return false;
 
-  const touched = new Set();
-  // 单会话扫描也要走去重：否则一个刚继续聊过的 fork 文件会把父会话的历史再算一遍。
-  const entryOwner = shared.entryOwner || null;
-  if (entryOwner) entryOwner.ensureLoaded();
-  let changed = false;
+  const touched = new Map();
+  let res;
   try {
-    changed = scanSessionFile(filePath, fn, key, target.agentId, target.type, target.channelName, cache, prev, touched, log, entryOwner);
+    res = scanOneFile(shared, log, {
+      filePath, fileName: fn, key,
+      agent: target.agentId, type: target.type, channel: target.channelName,
+    });
   } catch (e) {
-    log?.warn?.("[token-tracker] 单会话扫描失败，退回全量：", e?.code || "", e?.message || e);
+    log?.warn?.("[token-tracker] 单会话扫描失败，退回增量：", e?.code || "", e?.message || e);
     return false;
   }
+  if (res.status === "scanned") touched.set(key, { size: res.size, type: target.type });
+  else if (res.status === "read_failed") touched.set(key, null);
 
-  if (changed) {
-    cache.lastScan = new Date().toISOString();
-    // 日图、预测、速度榜都是从全量会话算出来的，单会话扫完必须重算一遍聚合。
-    const dailyGlobal = buildDailyGlobal(cache);
-    cache.prediction = computePrediction(cache, dailyGlobal);
-    cache._speedStats = buildSpeedStats(cache);
-    if (shared.persist) shared.persist.markDirty();
-    else saveCache(shared.cachePath, cache, log);
+  if (res.status !== "stat_failed") {
+    const iso = new Date().toISOString();
+    store.setMeta("last_scan", iso);
+    shared.data.lastScan = iso;
+    shared.data._speedStats = computeSpeedStats(store);
   }
   shared.ready = true;
-
-  // turns 表跟着内存走：touched 里就是这个会话的键，不同步的话明细视图会缺数据
-  if (shared.turnsStore && touched.size) {
-    try {
-      shared.turnsStore.apply(cache, { all: false, keys: [...touched] });
-    } catch (e) {
-      log?.warn?.("[token-tracker] turns 表同步失败：", e.code || "", e.message);
-    }
-  }
-  // 这一轮新认领的 entry id 跟着落地，否则进程重启后它们会被当成没算过
-  if (entryOwner) {
-    try { entryOwner.flushDelta(); } catch (e) { log?.warn?.("[token-tracker] entry_owner 落库失败：", e?.message || e); }
-  }
-  // 本轮动过的键挂到 shared 上给 drainScans 记账用（读完就清）。
-  // 与 scanAll 同一套约定：不为了拿 files/bytes 去改签名、也不去遍历全量会话。
-  // 确认「没变」时这一点是空集合：files=0 也是真实答案，如实记下。
-  shared._lastScanTouched = touched;
+  shared._lastScanTouched = Object.fromEntries(touched);
   return true;
 }
 
-// 本轮扫描看到了哪些目录、哪些文件。只在 scanAll 期间有效，由 scanAll 重置与消费。
+// ─── 生成速度：取样、全机汇总与单会话读取 ───
 
-/**
- * 把「文件已经不在了」的缓存行摘掉。判定逻辑在 services/scan-sweep.js（那边能单独测），
- * 这里只负责把本轮看到的东西交给它，用完清空。
- */
-function sweepVanishedSessions(cache, touched) {
-  const changed = sweepVanished(cache, touched, _scanDirs);
-  _scanDirs = [];
-  // 有会话文件消失时，它认领过的 entry id 还留在 entry_owner 里：那些 id 在别的文件里的副本
-  // 会被永久跳过，总量少算。标一次脏，下一轮全量重建把它们重新归位。
-  if (changed) cache._dedupeStale = true;
-  return changed;
-}
-
-// ─── 宿主账本扫描（memory + utility 子系统没有 JSONL 的 LLM 调用）───
-// 来源以活账本 SQLite 为准，见 services/ledger-source.js：json 那份从 2026-09-09 起就冻结了。
-function scanLedger(cache, log, force, shared, touched = null) {
-  const ledger = loadLedger(HOME, log);
-  if (!ledger.entries.length) return false;
-
-  // 增量：账本指纹（来源文件的时间/大小）没变就跳过，避免每次全量重算
-  if (!force && cache._ledgerKey === ledger.key) return false;
-
-  for (const k of Object.keys(cache.sessions)) {
-    if (k.startsWith("__ledger__")) { delete cache.sessions[k]; touched?.add(k); }
-  }
-
-  const data = { entries: ledger.entries };
-  const p = ledger.sourcePath;
-
-  // ── 独立历史归档：账本记录按 requestId 去重并入 usage-archive.json。
-  // 账本是 5000 条环形缓冲，满了会挤掉最旧记录；归档后统计从归档构建，
-  // 账本丢数据不再影响历史总量。
-  const archive = shared?.archive;
-  let merged = 0;
-  if (archive) {
-    for (const e of data.entries) {
-      const rid = e.requestId;
-      if (!rid || archive.entries[rid]) continue;
-      archive.entries[rid] = entryToArchive(e);
-      merged++;
-    }
-    if (merged > 0 || !archive.updatedAt) {
-      archive.updatedAt = new Date().toISOString();
-      saveArchive(shared.archivePath, archive, log);
-    }
-  }
-
-  let changed = false;
-  const seen = new Set();
-
-  // 从归档构建（而非当次账本快照）：被挤掉的最旧记录仍保留在历史里
-  const archivedEntries = archive ? Object.values(archive.entries) : data.entries;
-  for (const raw of archivedEntries) {
-    const e = archive ? archiveToEntry(raw) : raw;
-    const kind = e.attribution?.kind;
-    if (kind !== "memory" && kind !== "utility") continue;
-    // 失败的请求不算有效调用，不进入任何统计（含次数占比）
-    if (e.status === "error" || e.error != null) continue;
-    // 归档条目已按 requestId 去重；原始条目才需要这里去重
-    if (e.requestId) {
-      if (seen.has(e.requestId)) continue;
-      seen.add(e.requestId);
-    }
-
-    const agent = e.attribution?.agentId || "hanako";
-    const model = e.model?.modelId || "unknown";
-    const provider = e.model?.provider || "";
-    const ts = e.startedAt || e.endedAt || "";
-    // 统一本地时区取日（与 scanDir 一致，避免 UTC 日期错位）
-    let day = "unknown";
-    const tdate = ts ? new Date(ts) : null;
-    const tvalid = !!(tdate && !isNaN(tdate.getTime()));
-    if (tvalid) {
-      day = tdate.getFullYear() + "-" + String(tdate.getMonth() + 1).padStart(2, "0") + "-" + String(tdate.getDate()).padStart(2, "0");
-    }
-    const inpRaw = tokVal(e.usage?.input);
-    const out = tokVal(e.usage?.output);
-    const cr = e.usage?.cache?.readTokens || e.usage?.cacheRead || 0;
-    const cw = e.usage?.cache?.writeTokens || e.usage?.cacheWrite || 0;
-    const inp = (cr > 0 && inpRaw >= cr) ? inpRaw - cr : inpRaw;
-    const tot = e.usage?.totalTokens ?? (inp + out + cr);
-    const cost = e.usage?.costTotal || e.usage?.cost?.total || 0;
-
-    const key = `__ledger__${agent}::${kind}::${day}`;
-    if (!cache.sessions[key]) {
-      cache.sessions[key] = {
-        agent, type: "ledger", channelName: null, 
-        filePath: p, mtime: 0, size: 0,
-        fileName: path.basename(p),
-        firstTime: null, lastTime: null,
-        msgCount: 0, assistantCount: 0,
-        input: 0, output: 0, cacheRead: 0, cacheWrite: 0,
-        totalTokens: 0, cost: 0,
-        models: {}, providers: {}, conversations: [], mediaGen: {},
-        dailyBreakdown: {}, hourlyBreakdown: {},
-        title: day,
-      };
-      touched?.add(key);
-      changed = true;
-    }
-    const s = cache.sessions[key];
-    if (!s.firstTime) s.firstTime = ts;
-    s.lastTime = ts; s.msgCount++; s.assistantCount++;
-    s.input += inp; s.output += out; s.cacheRead += cr; s.cacheWrite += cw;
-    s.totalTokens += tot; s.cost += cost;
-
-    // ── tok/s：官方 ledger 自带 durationMs，精确耗时 ──
-    var _durMs = e.durationMs || 0;
-    if (!_durMs && e.startedAt && e.endedAt) {
-      var _d1 = new Date(e.startedAt).getTime(), _d2 = new Date(e.endedAt).getTime();
-      if (!isNaN(_d1) && !isNaN(_d2) && _d2 > _d1) _durMs = _d2 - _d1;
-    }
-    if (_durMs >= 100 && _durMs < 600000) {
-      pushSpeedSample(s, tsNum(ts), _durMs, out, e.usage?.output?.reasoningTokens || 0, provider ? provider + "/" + model : model);
-    }
-
-    if (!s.models[model]) s.models[model] = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, count: 0 };
-    s.models[model].input += inp; s.models[model].output += out;
-    s.models[model].cacheRead += cr; s.models[model].cacheWrite += cw; s.models[model].count++;
-
-    if (provider) {
-      const pk = provider + "/" + model;
-      if (!s.providers[pk]) s.providers[pk] = { provider, model, totalTokens: 0, count: 0, input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
-      s.providers[pk].totalTokens += tot; s.providers[pk].count++;
-      s.providers[pk].input += inp; s.providers[pk].output += out; s.providers[pk].cacheRead += cr; s.providers[pk].cacheWrite += cw;
-    }
-
-    if (!s.dailyBreakdown[day]) {
-      s.dailyBreakdown[day] = { totalTokens:0, desktop:0, channel:0, bridge:0, background:0, sub:0, ledger:0, input:0, output:0, cacheRead:0, cacheWrite:0, assistantCount:0, models:{} };
-    }
-    const bd = s.dailyBreakdown[day];
-    bd.totalTokens += tot; bd.ledger += tot;
-    bd.input += inp; bd.output += out;
-    bd.cacheRead += cr; bd.cacheWrite += cw; bd.assistantCount++;
-    if (!bd.models[model]) bd.models[model] = { input:0, output:0, cacheRead:0, cacheWrite:0, totalTokens:0, assistantCount:0 };
-    bd.models[model].input += inp; bd.models[model].output += out;
-    bd.models[model].cacheRead += cr; bd.models[model].cacheWrite += cw; bd.models[model].totalTokens += tot;
-    bd.models[model].assistantCount++;
-    if (provider) {
-      const pk = provider + "/" + model;
-      if (!bd.providerTotals) bd.providerTotals = {};
-      if (!bd.providerTotals[pk]) bd.providerTotals[pk] = { totalTokens: 0, input: 0, output: 0, cacheRead: 0, cacheWrite: 0, assistantCount: 0 };
-      bd.providerTotals[pk].totalTokens += tot;
-      bd.providerTotals[pk].input += inp;
-      bd.providerTotals[pk].output += out;
-      bd.providerTotals[pk].cacheRead += cr;
-      bd.providerTotals[pk].cacheWrite += cw;
-      bd.providerTotals[pk].assistantCount++;
-    }
-    // 小时也取本地时区：以前用 ts.slice(11,13) 拿的是 UTC 小时，账本桶会整体偏 8 小时
-    const hour = tvalid ? String(tdate.getHours()).padStart(2, "0") : "00";
-    if (!s.hourlyBreakdown[day]) s.hourlyBreakdown[day] = {};
-    if (!s.hourlyBreakdown[day][hour]) {
-      s.hourlyBreakdown[day][hour] = {
-        totalTokens: 0, desktop: 0, channel: 0, bridge: 0, background: 0, sub: 0, ledger: 0,
-        cacheRead: 0, cacheWrite: 0, assistantCount: 0, models: {}, providerTotals: {}
-      };
-    }
-    const hb = s.hourlyBreakdown[day][hour];
-    hb.totalTokens += tot;
-    hb.ledger += tot;
-    hb.cacheRead += cr;
-    hb.cacheWrite += cw;
-    hb.assistantCount++;
-    // 小时级模型明细（供今日/单日趋势响应模型筛选）
-    if (!hb.models[model]) {
-      hb.models[model] = {
-        totalTokens: 0, input: 0, output: 0, cacheRead: 0, cacheWrite: 0, assistantCount: 0,
-        desktop: 0, channel: 0, bridge: 0, background: 0, sub: 0, ledger: 0
-      };
-    }
-    hb.models[model].totalTokens += tot;
-    hb.models[model].input += inp;
-    hb.models[model].output += out;
-    hb.models[model].cacheRead += cr;
-    hb.models[model].cacheWrite += cw;
-    hb.models[model].assistantCount++;
-    hb.models[model].ledger += tot;
-    if (provider) {
-      const pk = provider + "/" + model;
-      if (!hb.providerTotals[pk]) {
-        hb.providerTotals[pk] = {
-          totalTokens: 0, input: 0, output: 0, cacheRead: 0, cacheWrite: 0, assistantCount: 0,
-          desktop: 0, channel: 0, bridge: 0, background: 0, sub: 0, ledger: 0
-        };
-      }
-      hb.providerTotals[pk].totalTokens += tot;
-      hb.providerTotals[pk].input += inp;
-      hb.providerTotals[pk].output += out;
-      hb.providerTotals[pk].cacheRead += cr;
-      hb.providerTotals[pk].cacheWrite += cw;
-      hb.providerTotals[pk].assistantCount++;
-      hb.providerTotals[pk].ledger += tot;
-    }
-  }
-  cache._ledgerKey = ledger.key;
-
-  // ── 内容指纹：账本行没有文件，mtime/size 撒不出来。
-  // 落盘层判断「这一行变没变」靠比较会话记录里的 mtime/size（对文件行来说就是文件属性），
-  // 所以账本行把 32 位内容哈希放在 size 上、mtime 恒 0：这一行的身份就是它的内容。
-  // 以前这里靠调用方整批补报（账本一动就重写全部账本行，六十多行约 385 KB），
-  // 可账本多一条记录只会改动它所属的那一天：指纹把落盘量收敛到与真实变化成正比。
-  for (const k of Object.keys(cache.sessions)) {
-    if (!k.startsWith("__ledger__")) continue;
-    cache.sessions[k].size = ledgerFingerprint(cache.sessions[k]);
-  }
-  return changed;
-}
-
-// FNV-1a 32 位：够快够散，只用来判断「内容变了没」。
-function ledgerFingerprint(s) {
-  const rest = { ...s };
-  delete rest.size; // size 就是指纹本身，不能参与计算
-  const text = JSON.stringify(rest);
-  let h = 0x811c9dc5;
-  for (let i = 0; i < text.length; i++) h = Math.imul(h ^ text.charCodeAt(i), 0x01000193) >>> 0;
-  return h;
-}
-
-// ─── 每日全局消耗汇总 ───
-function buildDailyGlobal(cache) {
-  const dailyGlobal = {};
-  for (const s of Object.values(cache.sessions)) {
-    for (const [day, d] of Object.entries(s.dailyBreakdown || {})) {
-      if (!dailyGlobal[day]) dailyGlobal[day] = 0;
-      dailyGlobal[day] += d.totalTokens || 0;
-    }
-  }
-  return dailyGlobal;
-}
-
-// ─── 生成速度汇总：所有会话 speeds 合并，加权平均（Σ输出 / Σ耗时）───
-// provider 字段：新采集记录自带；旧缓存记录无 provider，用会话级 providers 映射反查（多供应商取 token 量最大的归属）
-// 采样里的时间戳是 ISO 字符串，直接 Number() 会得到 NaN，比较全都为 false。
-// 必须统一走这里，否则「取最新一条」会变成「取第一条」。
 function tsNum(v) {
   if (typeof v === "number") return Number.isFinite(v) ? v : 0;
   const n = Date.parse(String(v || ""));
@@ -1750,57 +1157,7 @@ const SPEED_FIXED_OVERHEAD_MS = 1000; // 估不出起跑开销时的固定值
 const SPEED_MIN_TPS = 20;             // 合理区间：本机各模型实测约 20~550，明显失真的不端出来
 const SPEED_MAX_TPS = 1500;
 
-// ─── 采样存储：紧凑 + 每会话每模型只留最近若干条 ───
-// 采样是派生数据（源头是日志里两条相邻消息的时间差），存进库只是为了让下次启动不必重读全部日志。
-// 读取端最多只用「当前模型、最新的 8 条合格采样」，所以留 16 条就够（一倍余量）。
-// 一条采样存成 [落笔毫秒, 耗时, 输出, 推理, 模型序号]，模型名每个会话只写一遍（speedModels）。
-// 全机平均速度另用两个累计数（speedTotals：Σ输出、Σ耗时），不随环形上限丢样本。
-const SPEED_KEEP_PER_MODEL = 16;
-
-function pushSpeedSample(session, tsMs, durMs, out, reasoning, modelKey) {
-  if (!session || !Number.isFinite(tsMs) || !(durMs >= 100) || !(durMs < 600000)) return;
-  if (!session.speedModels) session.speedModels = [];
-  if (!session.speeds) session.speeds = [];
-  if (!session.speedTotals) session.speedTotals = [0, 0];
-  let idx = session.speedModels.indexOf(modelKey);
-  if (idx < 0) { session.speedModels.push(modelKey); idx = session.speedModels.length - 1; }
-  const ring = session.speeds;
-  let same = 0;
-  for (const r of ring) if (r[4] === idx) same++;
-  while (same >= SPEED_KEEP_PER_MODEL) {
-    let oldest = -1;
-    for (let i = 0; i < ring.length; i++) {
-      if (ring[i][4] !== idx) continue;
-      if (oldest < 0 || ring[i][0] < ring[oldest][0]) oldest = i;
-    }
-    if (oldest < 0) break;
-    ring.splice(oldest, 1);
-    same--;
-  }
-  ring.push([tsMs, durMs, out, reasoning, idx]);
-  session.speedTotals[0] += out;
-  session.speedTotals[1] += durMs;
-}
-
-// 紧凑采样 → 读取端用的对象形状。provider 与 model 从会话自己的 speedModels 表还原。
-function decodeSpeedSamples(session) {
-  const models = (session && session.speedModels) || [];
-  const out = [];
-  for (const r of ((session && session.speeds) || [])) {
-    if (!Array.isArray(r)) continue;
-    const key = String(models[r[4]] || "?");
-    const sep = key.indexOf("/");
-    const provider = sep > 0 ? key.slice(0, sep) : "";
-    const model = sep > 0 ? key.slice(sep + 1) : key;
-    const durMs = tsNum(r[1]), o = tsNum(r[2]), rsn = tsNum(r[3]);
-    out.push({ ts: tsNum(r[0]), durMs, out: o, reasoning: rsn, model, provider,
-      tps: durMs > 0 ? Math.round(o / (durMs / 1000)) : 0,
-      textTps: durMs > 0 ? Math.round((o - rsn) / (durMs / 1000)) : 0 });
-  }
-  return out;
-}
-
-// 采样属于哪个模型。新记录自带 provider；没有 provider 的旧记录只按 model 归。
+// 采样属于哪个模型。有 provider 用 provider/model；没有的只按 model 归。
 function speedModelKey(sample) {
   const model = String(sample?.model || "?");
   const provider = String(sample?.provider || "");
@@ -1849,183 +1206,68 @@ function estimateSpeed(picked) {
   return { tps, mode: "fit", t0: a * 1000, r2 };
 }
 
-function provOfSession(s, model) {
-  if (!s || !s.providers || !model) return "";
-  let best = "", bestTk = 0;
-  for (const pk of Object.keys(s.providers)) {
-    const sep = pk.indexOf("/");
-    if (sep <= 0 || pk.slice(sep + 1) !== model) continue;
-    const tk = s.providers[pk].totalTokens || 0;
-    if (tk > bestTk) { bestTk = tk; best = s.providers[pk].provider || pk.slice(0, sep); }
-  }
-  return best;
-}
-
-// 汇总只留两个被界面真正读到的值：
-//   last   —— 全机最新一条采样（实时页的 tok/s 用它，消息里没采样时也拿它兑底）
-//   avgTps —— 全机加权平均（Σ输出 / Σ耗时），取自每个会话自己累计的两个数，不受环形上限影响
-// 原来还顺手算过按模型/按供应商的速度统计、最近一小时、最近 50 条…… 全仓没有任何读取点，随本次瘦身删掉。
-function buildSpeedStats(cache) {
-  let last = null, sumOut = 0, sumDur = 0;
-  for (const s of Object.values(cache.sessions)) {
-    const t = s.speedTotals;
-    if (Array.isArray(t) && t.length === 2) { sumOut += tsNum(t[0]); sumDur += tsNum(t[1]); }
-    for (const sp of decodeSpeedSamples(s)) {
-      if (!last || sp.ts > last.ts) {
-        last = { ts: sp.ts, model: sp.model, provider: sp.provider || provOfSession(s, sp.model),
-          tps: sp.tps, textTps: sp.textTps, out: sp.out, durMs: sp.durMs };
-      }
-    }
-  }
-  if (!last) return null;
-  return { last, avgTps: sumDur > 0 ? Math.round(sumOut / (sumDur / 1000)) : 0 };
-}
-
-// ─── 预测：历史小时分布 + 实时占比 ───
-function computePrediction(cache, dailyGlobal) {
-  const days = Object.keys(dailyGlobal).sort();
-  if (days.length < 2) return null;
-
-  const values = days.map(d => dailyGlobal[d]);
-  const dailyAvg = Math.round(values.slice(-7).reduce((a, b) => a + b, 0) / Math.min(7, values.length));
-
-  // ── 历史小时分布（排除今天） ──
-  const cnToday = new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Shanghai" }).format(new Date());
-  const hourTotals = new Array(24).fill(0);
-  let histDays = 0;
-  for (const s of Object.values(cache.sessions)) {
-    const hb = s.hourlyBreakdown || {};
-    for (const [day, hours] of Object.entries(hb)) {
-      if (day === cnToday) continue;
-      let hasData = false;
-      for (const [h, v] of Object.entries(hours)) {
-        hourTotals[parseInt(h, 10)] += v.totalTokens || 0;
-        hasData = true;
-      }
-      if (hasData) histDays++;
-    }
-  }
-  const histTotal = hourTotals.reduce((a, b) => a + b, 0);
-  let cumulativePct = null;
-  if (histDays >= 3 && histTotal > 0) {
-    cumulativePct = new Array(24);
-    let running = 0;
-    for (let h = 0; h < 24; h++) {
-      running += hourTotals[h] / histTotal;
-      cumulativePct[h] = running;
-    }
-  }
-
-  // ── 本月已用 ──
-  const monthPrefix = cnToday.slice(0, 7);
-  let monthToDate = 0;
-  for (const [d, v] of Object.entries(dailyGlobal)) {
-    if (d.startsWith(monthPrefix)) monthToDate += v;
-  }
-
-  // ── 距月底 ──
-  const now = new Date();
-  const lastDayOfMonth = new Date(now.getFullYear(), now.getMonth() + 1, 0).getDate();
-  const daysLeftInMonth = lastDayOfMonth - now.getDate();
-
+// 全机速度汇总（给 snapshot / liveSnapshot / pushToSSE / dashboard 的 _speedStats 用）：
+// 只留界面真正读到的两个值 —— last（全机最新一条合格采样）与 avgTps（Σ输出 / Σ耗时 加权平均）。
+function computeSpeedStats(store) {
+  if (!store || typeof store.open !== "function") return null;
+  const db = store.open();
+  const where = "FROM calls WHERE failed = 0 AND has_usage = 1 AND duration_ms BETWEEN 100 AND 599999";
+  const lastRow = db.prepare("SELECT at, model, provider, output AS out, reasoning, duration_ms AS durMs " + where + " ORDER BY at DESC LIMIT 1").get();
+  if (!lastRow) return null;
+  const agg = db.prepare("SELECT SUM(output) AS out, SUM(duration_ms) AS dur " + where).get() || {};
+  const durMs = Number(lastRow.durMs) || 0;
+  const out = Number(lastRow.out) || 0;
+  const rsn = Number(lastRow.reasoning) || 0;
+  const sumOut = Number(agg.out) || 0;
+  const sumDur = Number(agg.dur) || 0;
   return {
-    dailyAvg,
-    cumulativePct,
-    monthToDate,
-    daysLeftInMonth,
-    projectedMonthEnd: Math.round(monthToDate + dailyAvg * daysLeftInMonth),
+    last: {
+      ts: Date.parse(lastRow.at) || 0,
+      model: lastRow.model,
+      provider: lastRow.provider,
+      tps: durMs > 0 ? Math.round(out / (durMs / 1000)) : 0,
+      textTps: durMs > 0 ? Math.round((out - rsn) / (durMs / 1000)) : 0,
+      out, durMs,
+    },
+    avgTps: sumDur > 0 ? Math.round(sumOut / (sumDur / 1000)) : 0,
   };
 }
 
-// ─── 独立历史归档（usage-archive.json）───
-// 核心 usage-ledger 是 5000 条环形缓冲，满了会挤掉最旧记录；
-// 插件把账本记录按 requestId 去重归档到这里，统计从归档构建，账本丢数据不影响历史。
-// 内部数据文件；条目紧凑存储（不带缩进）。历史只追加：新增条目写进 usage-archive.jsonl，
-// 只有一次性迁移用 tmp + rename 原子落地，之后不再整份重写历史。
-// 读：以追加日志（usage-archive.jsonl）为准，旧版单文件首次读取时一次性安全迁移。
-// 返回对象仍是 { version, updatedAt, entries } 形状；内部句柄挂在不可枚举的 _store 上，
-// 供 saveArchive 做增量追加。
-function loadArchive(p, log) {
-  const store = openArchiveStore(p, log);
-  const data = { version: ARCHIVE_VERSION, entries: store.entries };
-  Object.defineProperty(data, "_store", { value: store, enumerable: false, configurable: true });
-  Object.defineProperty(data, "updatedAt", {
-    get: () => store.updatedAt,
-    set: (v) => { store.updatedAt = v; },
-    enumerable: true, configurable: true,
-  });
-  return data;
-}
-
-// 写：只追加新增条目（按 requestId 去重），不再整份重写历史。
-function saveArchive(p, data, log) {
-  const store = data && data._store;
-  if (store) {
-    try {
-      store.appendPending();
-      return true;
-    } catch (e) {
-      if (log) log.warn("[token-tracker] saveArchive failed:", p, e.message);
-      return false;
-    }
-  }
-  // 兜底：没有日志句柄时按老办法整写一份（正常启动路径不会走到）。
+// 单会话速度采样：从 calls 表按文件名反查会话，再取这些会话的合格调用。
+function loadSpeedSamples(shared, wantFile, log) {
+  const store = shared?.usageStore;
+  if (!store || typeof store.open !== "function") return [];
+  const samples = [];
   try {
-    const dir = path.dirname(p);
-    if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
-    const tmp = p + ".tmp";
-    fs.writeFileSync(tmp, JSON.stringify(data));
-    fs.renameSync(tmp, p);
-    return true;
-  } catch (e) {
-    if (log) log.warn("[token-tracker] saveArchive failed:", p, e.message);
-    return false;
-  }
-}
-
-// 账本 entry → 归档条目（短键紧凑存储；type 聚合时再派生，不落盘）
-function entryToArchive(e) {
-  const u = e.usage || {};
-  const inp = typeof u.input === "object" ? (u.input.totalTokens || 0) : (u.input || 0);
-  const out = typeof u.output === "object" ? (u.output.totalTokens || 0) : (u.output || 0);
-  const cr = u.cache?.readTokens || u.cacheRead || 0;
-  const cw = u.cache?.writeTokens || u.cacheWrite || 0;
-  const tot = u.totalTokens || (inp + out + cr);
-  const cost = e.usage?.costTotal || e.usage?.cost?.total || 0;
-  return {
-    t: e.startedAt || "", e: e.endedAt || "", d: e.durationMs || 0,
-    a: e.attribution?.agentId || "unknown",
-    m: e.model?.modelId || "unknown", p: e.model?.provider || "",
-    i: inp, o: out, c: cr, cw, tot, cost,
-    sub: e.source?.subsystem || "", k: e.attribution?.kind || "",
-    sf: e.source?.surface || "", ct: e.attribution?.conversationType || ""
-  };
-}
-
-// 归档条目 → 账本 entry 形状（供 scanLedger 的聚合循环复用同一套派生逻辑）
-function archiveToEntry(r) {
-  return {
-    startedAt: r.t || null,
-    endedAt: r.e || null,
-    durationMs: r.d || 0,
-    model: { provider: r.p || "", modelId: r.m || "unknown" },
-    attribution: { agentId: r.a || "unknown", kind: r.k || "", conversationType: r.ct || "" },
-    source: { subsystem: r.sub || "", surface: r.sf || "" },
-    usage: {
-      input: { totalTokens: r.i || 0 },
-      output: { totalTokens: r.o || 0 },
-      cache: { readTokens: r.c || 0, writeTokens: r.cw || 0 },
-      totalTokens: r.tot || 0,
-      costTotal: r.cost || 0
+    const db = store.open();
+    const keys = db.prepare("SELECT key FROM session_files WHERE file_name = ?").all(wantFile).map((r) => r.key);
+    for (const key of keys) {
+      const rows = db.prepare(
+        "SELECT at, duration_ms, output, reasoning, model, provider FROM calls " +
+        "WHERE session_key = ? AND failed = 0 AND has_usage = 1 AND duration_ms IS NOT NULL ORDER BY at ASC"
+      ).all(key);
+      for (const r of rows) {
+        const durMs = Number(r.duration_ms) || 0;
+        const out = Number(r.output) || 0;
+        const reasoning = Number(r.reasoning) || 0;
+        samples.push({
+          ts: Date.parse(r.at),
+          durMs, out, reasoning,
+          model: r.model || "unknown",
+          provider: r.provider || "",
+          tps: durMs > 0 ? Math.round(out / (durMs / 1000)) : 0,
+          textTps: durMs > 0 ? Math.round((out - reasoning) / (durMs / 1000)) : 0,
+        });
+      }
     }
-  };
+  } catch (e) {
+    log?.warn?.("[token-tracker] 速度采样查询失败：", e?.message || e);
+  }
+  return samples;
 }
 
-// ─── 落盘调度：这份缓存是“派生数据” ───
-// 它唯一的用途是让下次启动少扫一遍（全量重扫实测约 8 秒），所以“新”没有任何价值；
-// 而每次模型调用都整块重写一遍六十多 MiB 是纯浪费（实测一次重写里真正的变化只有 6 KB）。
-// 于是：变化只标脏，攒到触发条件才原子写一次；崩溃最多丢掉一个攒批窗口的增量，
-// 代价只是那个窗口里动过的文件下次重新解析（增量扫描按 mtime，不是全量 8 秒）。
+// ─── 落盘调度：旧缓存的派生数据落盘层不再被引擎使用 ───
+// 模块本身（createPersistScheduler）仍保留导出，由 test/persist-scheduler.test.js 覆盖。
 const PERSIST_FLUSH_MS = 5 * 60 * 1000;
 
 export function createPersistScheduler({ cachePath, log, getData, store = null, flushMs = PERSIST_FLUSH_MS, initial = null }) {
@@ -2076,7 +1318,6 @@ export function createPersistScheduler({ cachePath, log, getData, store = null, 
       let saved;
       if (store) {
         // 按行存：只写这一轮真的变过的会话，外加调用方补报的键。
-        // （turns 表不在这里维护：它在扫描时同步，见 scanAll。“谁维护表”只有一个答案。）
         saved = store.save(data, [...forced], allDirty);
       } else {
         // JSON 退路：计数和正文在同一份文件里，只能先写后更新，计数会慢一拍
@@ -2135,24 +1376,4 @@ export function createPersistScheduler({ cachePath, log, getData, store = null, 
     flushNow(reason) { clearTimer(); return flush(reason); },
     stop() { stopped = true; clearTimer(); const ok = flush("退出"); return ok; },
   };
-}
-
-// 读整份缓存（基线快照 + 追加日志重放）。调用方语义不变：返回完整缓存对象或 null。
-function loadCache(p, log) {
-  try {
-    return createJsonJournalStore({ file: p, log }).load();
-  } catch (e) {
-    if (log) log.warn("[token-tracker] cache read failed:", e.code || "", e.message);
-    return null;
-  }
-}
-
-// 显式整份落盘：把当前态压成自洽基线并清空日志（原子写）。调用方语义不变。
-function saveCache(p, data, log) {
-  try {
-    return createJsonJournalStore({ file: p, log }).compact(data);
-  } catch (e) {
-    if (log) log.warn("[token-tracker] saveCache failed:", e.code || "", e.message);
-    return false;
-  }
 }

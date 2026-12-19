@@ -1,6 +1,4 @@
-// 账本行的内容指纹：账本没有文件属性可比，以前靠调用方整批补报，
-// 于是「账本一动」就等于「六十多行全部重写一遍」（真数据上约 236 KB，每天上百次）。
-// 这里验的是它收敛后的行为：内容没变就不写，只有真正变的那一天会被重写。
+// 账本条目写入 ledger_entries：内容没变不重复写，只有真正新增的那几条会被插入。
 import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -45,6 +43,12 @@ function touchLedgerFile() {
   fs.utimesSync(LEDGER, t, t);
 }
 
+function localDay(ts) {
+  const d = ts ? new Date(ts) : null;
+  if (!d || isNaN(d.getTime())) return "unknown";
+  return d.getFullYear() + "-" + String(d.getMonth() + 1).padStart(2, "0") + "-" + String(d.getDate()).padStart(2, "0");
+}
+
 append([entry("r1", "2026-09-09"), entry("r2", "2026-09-09")]);
 
 const { default: Engine } = await import("../runtime/engine/index.js");
@@ -60,48 +64,46 @@ async function boot() {
   return engine;
 }
 
-const flush = (engine) => {
-  engine.ctx._tokenCache.persist.flushNow("测试");
-  return engine.ctx._tokenCache.persist.stats;
-};
-
-test("账本行指纹：内容没变就不写，只有真正变的那一天被重写", { skip: !Driver }, async () => {
+test("账本写 ledger_entries：内容没变不新增，新记录只插新增的那几条", { skip: !Driver }, async () => {
   const engine = await boot();
-  await engine.ctx._tokenCache.scan(false);
-  const first = flush(engine);
-  assert.equal(first.lastRows, 1, "首扫写出账本那一行（同一天同 agent 聚成一行）");
+  const shared = engine.ctx._tokenCache;
+  await shared.scanPromise;
+  const db = shared.usageStore.open();
+  const rowsOf = () => db.prepare("SELECT * FROM ledger_entries ORDER BY rid").all();
 
-  // 账本文件动了但内容没变：以前这里要把全部账本行整批补报重写，现在应当 0 行。
+  await shared.scan(false);
+  assert.equal(rowsOf().length, 2, "首扫写入账本两条");
+
+  // 账本文件动了但内容没变：不新增、不重算（INSERT OR IGNORE 去重）
   touchLedgerFile();
-  await engine.ctx._tokenCache.scan(false);
-  const second = flush(engine);
-  assert.equal(second.lastRows, 0, "账本文件属性变了、内容没变，不该写任何行");
-  assert.equal(second.lastBytes, 0);
+  await shared.scan(false);
+  assert.equal(rowsOf().length, 2, "账本内容没变不该新增行");
+  const day = rowsOf()[0].day;
+  assert.equal(day, localDay("2026-09-09T06:00:00.000Z"), "day 由 at 按本地时区算");
+  assert.equal(Number(rowsOf().reduce((s, r) => s + r.total, 0)), 300, "两条 × 150");
 
-  // 真多了一条记录、落在另一天：只该重写那一天那一行。
+  // 真多了一条记录、落在另一天：只新增这一条
   append([entry("r3", "2026-09-10")]);
-  await engine.ctx._tokenCache.scan(false);
-  const third = flush(engine);
-  assert.equal(third.lastRows, 1, "只有新增记录所属的那一天需要重写");
-  assert.match(third.lastDetail, /^1 行内容变过/);
+  await shared.scan(false);
+  assert.equal(rowsOf().length, 3, "新增一条记录");
+  const r3 = db.prepare("SELECT * FROM ledger_entries WHERE rid = 'r3'").get();
+  assert.equal(r3.kind, "memory");
+  assert.equal(r3.agent, "hanako");
+  assert.equal(r3.model, "deepseek-flash");
+  assert.equal(r3.provider, "deepseek");
+  assert.equal(r3.total, 150);
+  assert.equal(r3.duration_ms, 3000);
 
-  // 同一天再来一条：还是只动那一行（这是最常见的形态，账本每分钟都在长）
+  // 同一天再来一条：只新增那一条
   append([entry("r4", "2026-09-10")]);
-  await engine.ctx._tokenCache.scan(false);
-  const fourth = flush(engine);
-  assert.equal(fourth.lastRows, 1, "同一天的新记录仍然只重写当天那一行");
+  await shared.scan(false);
+  assert.equal(rowsOf().length, 4, "同一天的新记录仍然只新增一条");
+  const sumOfDay = (d) => Number(db.prepare("SELECT COALESCE(SUM(total), 0) AS n FROM ledger_entries WHERE day = ?").get(d).n) || 0;
+  assert.equal(sumOfDay(localDay("2026-09-09T06:00:00.000Z")), 300, "09-09 仍是两笔");
+  assert.equal(sumOfDay(localDay("2026-09-10T06:00:00.000Z")), 300, "09-10 也是两笔");
 
-  const db = new Driver(path.join(dataDir, "cache.sqlite"), { readOnly: true });
-  const rows = db.prepare("SELECT key, record FROM sessions WHERE key LIKE '__ledger__%' ORDER BY key").all();
-  db.close();
-  assert.equal(rows.length, 2, "两天两行");
-  const byKey = new Map(rows.map((r) => [r.key, JSON.parse(r.record)]));
-  const nine = byKey.get("__ledger__hanako::memory::2026-09-09");
-  const ten = byKey.get("__ledger__hanako::memory::2026-09-10");
-  assert.equal(nine.totalTokens, 300, "09-09 两笔 × 150，没有因为别处改动被算重");
-  assert.equal(ten.totalTokens, 300, "09-10 也是两笔");
-  assert.ok(nine.size > 0 && ten.size > 0, "账本行的 size 是内容指纹，不是 0");
-  assert.notEqual(nine.size, ten.size, "内容不同的两天指纹不同");
-
-  engine.ctx._tokenCache.persist.stop();
+  // 全量重扫也不翻倍
+  await shared.scan(true);
+  assert.equal(rowsOf().length, 4, "全量重扫后账本条目数不变");
+  assert.equal(Number(rowsOf().reduce((s, r) => s + r.total, 0)), 600);
 });

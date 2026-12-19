@@ -559,9 +559,9 @@ test("端到端：默认不记快扫描，scanLogAll 打开后全量扫描落一
     assert.ok(r.changed >= 1);
 
     // 再跑一轮单会话扫描：kind 应该是 session（这条通路与全扫分开记）
-    const key = Object.keys(cache.data.sessions)[0];
-    const sessionId = path.basename(cache.data.sessions[key].filePath).replace(/^.*_/, "").replace(/\.jsonl$/, "");
-    fs.appendFileSync(cache.data.sessions[key].filePath, engLine("2026-10-24T10:01:00.000Z", { role: "user", content: "再问" }) + "\n");
+    const sf = cache.usageStore.listSessionFiles()[0];
+    const sessionId = path.basename(sf.filePath).replace(/^.*_/, "").replace(/\.jsonl$/, "");
+    fs.appendFileSync(sf.filePath, engLine("2026-10-24T10:01:00.000Z", { role: "user", content: "再问" }) + "\n");
     const before = store.count();
     await cache.scanSession({ agentId: "hanako", sessionId });
     store.flush();

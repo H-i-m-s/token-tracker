@@ -260,7 +260,7 @@ const contentOf = (total) => [
   JSON.stringify({ type: "message", timestamp: "2026-10-23T10:00:05.000Z", message: { role: "assistant", model: "m", provider: "p", usage: { input: total - 10, output: 10, totalTokens: total } } }),
 ].join("\n") + "\n";
 
-test("路径分隔符：缓存行是反斜杠、查询是正斜杠，scanOneSession 必须命中", async () => {
+test("路径分隔符：登记行是反斜杠、查询是正斜杠，scanOneSession 必须命中", async () => {
   fs.mkdirSync(SLASH_DIR, { recursive: true });
   const realPath = path.join(SLASH_DIR, SLASH_FN);
   fs.writeFileSync(realPath, contentOf(110));
@@ -268,12 +268,14 @@ test("路径分隔符：缓存行是反斜杠、查询是正斜杠，scanOneSess
   const { engine, disposers } = bootEngine(fs.mkdtempSync(path.join(os.tmpdir(), "tt-slash-data-")));
   await engine.onload();
   const shared = engine.ctx._tokenCache;
-  await shared.scan(false); // 全量铺缓存，filePath 是 path.join 的形状
+  await shared.scanPromise;
+  await shared.scan(false); // 全量铺会话登记，filePath 是 path.join 的形状
 
   try {
     const key = `hanako::desktop::::${SLASH_FN}`;
-    assert.ok(shared.data.sessions[key], "首轮应扫到");
-    const cachedPath = shared.data.sessions[key].filePath;
+    const row = shared.usageStore.getSessionFile(key);
+    assert.ok(row, "首轮应扫到");
+    const cachedPath = row.filePath;
 
     // 改文件，用宿主那种正斜杠形式的路径发单会话扫描
     fs.writeFileSync(realPath, contentOf(777));
@@ -282,15 +284,17 @@ test("路径分隔符：缓存行是反斜杠、查询是正斜杠，scanOneSess
 
     await shared.scanSession({ agentId: "hanako", sessionId: "sess_0mvo0foho_f4954a9d2c8325bf97d0", filePath: hostStylePath });
 
-    assert.equal(shared.data.sessions[key].totalTokens, 777, "正斜杠路径也必须命中并重新解析");
-    // 写回缓存的路径统一成反斜杠（与 scanDir 一致），不会一次正一次反来回抖
-    assert.equal(shared.data.sessions[key].filePath, path.normalize(hostStylePath), "缓存里的路径格式与 scanDir 一致");
+    const after = shared.usageStore.getSessionFile(key);
+    const total = shared.usageStore.open().prepare("SELECT COALESCE(SUM(total), 0) AS n FROM turns WHERE session_key = ?").get(key).n;
+    assert.equal(Number(total), 777, "正斜杠路径也必须命中并重新解析");
+    // 写回登记的路径统一成反斜杠（与 scanAll 一致），不会一次正一次反来回抖
+    assert.equal(after.filePath, path.normalize(hostStylePath), "登记里的路径格式与 scanAll 一致");
   } finally {
     for (const fn of disposers.reverse()) { try { fn(); } catch {} }
   }
 });
 
-test("路径分隔符：自检的本意不能丢 —— 缓存行指向别的目录时必须拒掉", async () => {
+test("路径分隔符：自检的本意不能丢 —— 登记行指向别的目录时必须拒掉", async () => {
   const archived = path.join(SLASH_DIR, "archived");
   fs.mkdirSync(archived, { recursive: true });
   const liveFile = path.join(SLASH_DIR, SLASH_FN);
@@ -301,30 +305,34 @@ test("路径分隔符：自检的本意不能丢 —— 缓存行指向别的目
   const { engine, disposers } = bootEngine(fs.mkdtempSync(path.join(os.tmpdir(), "tt-arch-data-")));
   await engine.onload();
   const shared = engine.ctx._tokenCache;
+  await shared.scanPromise;
   await shared.scan(false);
 
   try {
     const key = `hanako::desktop::::${SLASH_FN}`;
-    assert.ok(shared.data.sessions[key], "首轮应扫到");
+    assert.ok(shared.usageStore.getSessionFile(key), "首轮应扫到");
 
-    // 直接把缓存行改指向 archived 那份，然后用 live 的路径请求。
+    // 直接把登记行改指向 archived 那份，然后用 live 的路径请求。
     // 分隔符归一之后两边仍然不同目 —— 自检必须拦住，不能因为“都是 desktop + 同名”就放过去。
-    shared.data.sessions[key].filePath = path.normalize(archFile);
-    const liveTotal = shared.data.sessions[key].totalTokens;
+    const db = shared.usageStore.open();
+    db.prepare("UPDATE session_files SET file_path = ? WHERE key = ?").run(path.normalize(archFile), key);
+    const liveTotal = Number(db.prepare("SELECT COALESCE(SUM(total), 0) AS n FROM turns WHERE session_key = ?").get(key).n) || 0;
 
     // 先确认 resolveSessionTarget 拿到的是路径对应得上的目标（它本身不负责做这层比对）
     const { resolveSessionTarget: resolve } = await import("../runtime/engine/index.js");
-    const t = resolve(shared.data, { filePath: liveFile.split(path.sep).join("/") });
+    const t = resolve(shared.usageStore, { filePath: liveFile.split(path.sep).join("/") });
     assert.ok(t, "路径能分类，target 应当存在");
     assert.equal(path.normalize(t.filePath), path.normalize(liveFile), "target 指向 live 那份");
-    assert.notEqual(path.normalize(t.filePath), path.normalize(shared.data.sessions[key].filePath),
+    assert.notEqual(path.normalize(t.filePath), path.normalize(shared.usageStore.getSessionFile(key).filePath),
       "归一后仍然对不上（自检应当在此处报 false）");
 
-    // 走完整链路：这一轮会因自检为 false 退回全扫，但缓存不能被写坏
+    // 走完整链路：这一轮会因自检为 false 退回增量全扫，但登记不能被写坏
     fs.writeFileSync(liveFile, contentOf(999));
     await shared.scanSession({ agentId: "hanako", sessionId: "sess_x", filePath: liveFile.split(path.sep).join("/") });
-    assert.ok(Number.isFinite(shared.data.sessions[key].totalTokens), "缓存行仍然是完整可用的");
-    assert.notEqual(liveTotal, undefined);
+    const after = shared.usageStore.getSessionFile(key);
+    assert.ok(after, "登记行仍然是完整可用的");
+    assert.ok(Number.isFinite(Number(after.mtime)));
+    assert.ok(liveTotal > 0);
   } finally {
     for (const fn of disposers.reverse()) { try { fn(); } catch {} }
   }
@@ -361,11 +369,12 @@ test("端到端：带 filePath 的 scanSession 走单会话路径，不退回全
   engine.register = (fn) => disposers.push(fn);
   await engine.onload();
   const shared = engine.ctx._tokenCache;
-  await shared.scan(false); // 首轮版本不匹配 → 全量，把会话铺进缓存
+  await shared.scanPromise;
+  await shared.scan(false); // 全量铺会话登记
 
   try {
     const key = `hanako::desktop::::${FN}`;
-    assert.ok(shared.data.sessions[key], "首轮应扫到");
+    assert.ok(shared.usageStore.getSessionFile(key), "首轮应扫到");
 
     // 改文件，然后用真实路径发单会话扫描（这是宿主 context 事件给的那条路）
     fs.writeFileSync(path.join(sessDir, FN), [
@@ -374,7 +383,8 @@ test("端到端：带 filePath 的 scanSession 走单会话路径，不退回全
     ].join("\n") + "\n");
 
     await shared.scanSession({ agentId: "hanako", sessionId: "sess_0mvo0foho_f4954a9d2c8325bf97d0", filePath: path.join(sessDir, FN) });
-    assert.equal(shared.data.sessions[key].totalTokens, 550, "按路径定位到了，并重新解析出新的用量");
+    const total = shared.usageStore.open().prepare("SELECT COALESCE(SUM(total), 0) AS n FROM turns WHERE session_key = ?").get(key).n;
+    assert.equal(Number(total), 550, "按路径定位到了，并重新解析出新的用量");
   } finally {
     for (const fn of disposers.reverse()) { try { fn(); } catch {} }
   }

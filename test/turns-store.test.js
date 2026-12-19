@@ -334,57 +334,41 @@ async function bootEngine() {
   engine.register = (fn) => disposers.push(fn);
   await engine.onload();
   const shared = engine.ctx._tokenCache;
-  await shared.scan(false);      // 首次（version 不匹配）即全量
-  shared.persist.flushNow("test"); // 逼一次落盘，让 turns 表真的被写
+  await shared.scanPromise;
+  await shared.scan(false); // 首次（version 不匹配）即全量
   return { engine, shared, dispose: () => { for (const fn of disposers.reverse()) { try { fn(); } catch {} } } };
 }
 
-test("扫描落盘后：turns 表按会话拆出每轮，字段与 record.conversations 一致", { skip: !DatabaseSync }, async () => {
+test("扫描后：turns 表按会话拆出每轮，字段与旧口径一致", { skip: !DatabaseSync }, async () => {
   const { shared, dispose } = await bootEngine();
   try {
-    const read = createSqliteTurnsStore({ DatabaseSync, file: path.join(dataDir, "cache.sqlite"), log });
-    try {
-      assert.equal(read.count(), 2, "两轮 → 两行");
+    const db = shared.usageStore.open();
+    const count = () => Number(db.prepare("SELECT COUNT(*) AS n FROM turns").get().n) || 0;
+    assert.equal(count(), 2, "两轮 → 两行");
 
-      const got = queryTurns(read, { sortKey: "time", order: "asc" });
-      assert.equal(got.total, 2);
-      assert.deepEqual(got.sumTokens, 18800, "15800 + 3000");
-
-      const [t1, t2] = got.rows;
-      assert.deepEqual(
-        { key: t1.sessionKey, seq: t1.seq, at: t1.at, day: t1.day, agent: t1.agent, type: t1.type, provider: t1.provider, model: t1.model, total: t1.total, input: t1.input, output: t1.output, cacheRead: t1.cacheRead, calls: t1.calls },
-        { key: SESSION_KEY, seq: 1, at: "2026-09-30T12:00:00.000Z", day: "2026-09-30", agent: "hanako", type: "desktop", provider: "deepseek", model: "deepseek-flash", total: 15800, input: 15500, output: 300, cacheRead: 14000, calls: 2 }
-      );
-      assert.equal(t2.seq, 2);
-      assert.equal(t2.total, 3000);
-      assert.equal(t2.cacheRead, 2000);
-      assert.equal(t2.calls, 1);
-
-      // 对拍：拿内存里的 record.conversations 直接算，跟表里读出来的逐项比
-      const sess = shared.data.sessions[SESSION_KEY];
-      const want = brute({ [SESSION_KEY]: sess }, { sortKey: "time", order: "asc" });
-      assert.deepEqual(got.rows, want.rows, "turns 表必须等于从 conversations 直接算出来的");
-      assert.equal(got.total, want.total);
-      assert.equal(got.sumTokens, want.sumTokens);
-    } finally {
-      read.close();
-    }
+    const got = db.prepare("SELECT * FROM turns WHERE session_key = ? ORDER BY seq ASC").all(SESSION_KEY);
+    assert.equal(got.length, 2);
+    const [t1, t2] = got;
+    assert.deepEqual(
+      { key: t1.session_key, seq: t1.seq, at: t1.at, day: t1.day, agent: t1.agent, type: t1.type, provider: t1.provider, model: t1.model, total: t1.total, input: t1.input, output: t1.output, cacheRead: t1.cache_read, calls: t1.calls },
+      { key: SESSION_KEY, seq: 1, at: "2026-09-30T12:00:00.000Z", day: "2026-09-30", agent: "hanako", type: "desktop", provider: "deepseek", model: "deepseek-flash", total: 15800, input: 15500, output: 300, cacheRead: 14000, calls: 2 }
+    );
+    assert.equal(t2.seq, 2);
+    assert.equal(t2.total, 3000);
+    assert.equal(t2.cache_read, 2000);
+    assert.equal(t2.calls, 1);
+    assert.equal(Number(db.prepare("SELECT COALESCE(SUM(total), 0) AS n FROM turns").get().n), 18800, "15800 + 3000");
 
     // 同一会话重扫（force 全量）不产生重复行
     await shared.scan(true);
-    shared.persist.flushNow("test-rescan");
-    const again = createSqliteTurnsStore({ DatabaseSync, file: path.join(dataDir, "cache.sqlite"), log });
-    try { assert.equal(again.count(), 2, "重扫不翻倍"); } finally { again.close(); }
+    assert.equal(count(), 2, "重扫不翻倍");
 
-    // 会话被移除那条路径：表现在由扫描维护（谁维护表只有一个答案），
-    // 所以这里直接调 scanAll 用的那个入口 —— 把会话从内存里去掉，表就该跟着清。
-    delete shared.data.sessions[SESSION_KEY];
-    shared.turnsStore.apply(shared.data, { keys: [SESSION_KEY] });
-    const after = createSqliteTurnsStore({ DatabaseSync, file: path.join(dataDir, "cache.sqlite"), log });
-    try {
-      assert.equal(after.count(), 0, "会话没了，它的轮次行也要清掉");
-      assert.equal(after.query({ agent: "hanako" }).total, 0);
-    } finally { after.close(); }
+    // 会话文件被移除：增量扫描把它从表里摘掉（turns / calls / session_files 一起清）
+    fs.rmSync(path.join(sessDir, SPLIT), { force: true });
+    await shared.scan(false);
+    assert.equal(count(), 0, "会话没了，它的轮次行也要清掉");
+    assert.equal(Number(db.prepare("SELECT COUNT(*) AS n FROM calls").get().n), 0, "调用行一起清掉");
+    assert.equal(shared.usageStore.getSessionFile(SESSION_KEY), null, "会话登记行也被清掉");
   } finally {
     dispose();
   }
