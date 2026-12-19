@@ -150,7 +150,8 @@ function splitTurns(text) {
     for (let i = 0; i < t.callList.length; i++) {
       const id = t.callIds[i];
       const raw = id != null ? byCall.get(id) : null;
-      // 失败调用 / 没有 id 的调用不进 byCall：给全 0，不拿相邻调用的数字充数。
+      // 没有 id 的调用不进 byCall：给全 0，不拿相邻调用的数字充数。
+      // 失败尝试同样在 byCall 里（带 failed 标记）：「失败」不等于「没发出」，字节照计。
       t.callList[i].traffic = raw
         ? { upText: raw.upText, upImage: raw.upImage, downText: raw.downText, upload: raw.upText + raw.upImage, download: raw.downText }
         : { upText: 0, upImage: 0, downText: 0, upload: 0, download: 0 };

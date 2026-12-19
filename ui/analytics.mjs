@@ -828,7 +828,7 @@ export function renderAnalytics(container, dashboard, state, patch) {
   const traffic = summaryTraffic(summary);
   const trafficText = traffic ? formatBytes(traffic.total) : '—';
   const trafficHint = traffic
-    ? `上传 ${formatBytes(traffic.upload)} · 下载 ${formatBytes(traffic.download)}。按本机会话原文、图片与生成媒体文件大小估算的网络体积`
+    ? `上传 ${formatBytes(traffic.upload)} · 下载 ${formatBytes(traffic.download)}。按会话原文、图片、生成媒体文件、流式协议外壳与每次调用的系统提示基线估算的网络体积（失败与中断的尝试也计入）`
     : '这份数据里没有流量字段（旧版本扫描的数据不含流量）';
   const primaryHint = !days.length
     ? '所选范围没有记录'

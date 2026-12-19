@@ -1744,7 +1744,7 @@ export class WorkspaceApp {
           h("th", { className: "num" }, "缓存写"),
           h("th", { className: "num" }, "推理"),
           h("th", { className: "num" }, "合计"),
-          h("th", { style: "width:176px", title: "上传 = 本次调用重发的上下文（含图片 base64）· 下载 = 模型输出（含思考与工具调用参数）；均按会话原文的 UTF-8 字节估算" }, "流量"),
+          h("th", { style: "width:176px", title: "上传 = 本次调用重发的上下文（按请求体 JSON 序列化字节，含系统提示基线与图片 base64）· 下载 = 模型输出（含思考、工具参数与流式协议外壳）；失败与中断的尝试也计入" }, "流量"),
         )),
         h("tbody", {}, ...list.map((c, i) => {
           const line = trafficLine(c.traffic);
@@ -1832,8 +1832,8 @@ export class WorkspaceApp {
         h("span", { className: "tt-module-title" }, "流量"),
         h("span", {
           className: "tt-module-meta",
-          title: "按本机会话原文、图片与生成媒体文件的 UTF-8 字节估算\n上传 = 文本 + 图片（图片按 base64 计）；下载 = 文本 + 生成媒体\n含每次调用重发的上下文，随当前时间范围与筛选变化",
-        }, "上传 = 文本 + 图片 · 下载 = 文本 + 生成媒体"),
+          title: "按会话原文、图片、流式协议外壳与每次调用的系统提示基线估算\n上传 = 文本（含 JSON 序列化字节与系统提示基线）+ 图片（图片按 base64 计）；下载 = 文本（含思考、工具参数与 SSE 流式外壳）+ 生成媒体\n含每次调用重发的上下文与失败尝试，随当前时间范围与筛选变化",
+        }, "上传 = 文本（含系统基线）+ 图片 · 下载 = 文本（含流式外壳）+ 生成媒体"),
       ),
       body,
     );

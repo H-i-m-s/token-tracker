@@ -27,7 +27,7 @@ import { presentFiles, sweepVanished } from "./services/scan-sweep.js";
 const HOME = resolveHanaHome();
 const AGENTS = path.join(HOME, "agents");
 const CACHE = "token-cache.json";
-const CACHE_VERSION = 27; // 27：扫描时按 traffic.js 算每次调用的上传 / 下载字节与生成媒体字节，写进轮次（conversations[].upText/upImage/downText/downMedia）与 dailyBreakdown，turns 表补四列 up_text/up_image/down_text/down_media；26：扫描时按 entry id 跨文件去重（会话分叉会把历史复制进新文件，以前同一批消息被算十几遍）。本次全量重建顺带填满 entry_owner 表；25：轮次明细另立 turns 表（SQLite 行存储）；24：轮次记录补缓存拆分（cacheRead/cacheWrite/reasoning）；23：轮次明细不再裁剪（22 那次全量重建赶在裁剪移除之前，旧行还带着 5 天窗口）
+const CACHE_VERSION = 28; // 28：流量口径修正（上下文按请求体 JSON 序列化数字节、每调用加不落盘的系统提示基线、下载加 SSE 流式外壳、失败尝试也计入流量）；27：扫描时按 traffic.js 算每次调用的上传 / 下载字节与生成媒体字节，写进轮次（conversations[].upText/upImage/downText/downMedia）与 dailyBreakdown，turns 表补四列 up_text/up_image/down_text/down_media；26：扫描时按 entry id 跨文件去重（会话分叉会把历史复制进新文件，以前同一批消息被算十几遍）。本次全量重建顺带填满 entry_owner 表；25：轮次明细另立 turns 表（SQLite 行存储）；24：轮次记录补缓存拆分（cacheRead/cacheWrite/reasoning）；23：轮次明细不再裁剪（22 那次全量重建赶在裁剪移除之前，旧行还带着 5 天窗口）
 const ARCHIVE = "usage-archive.json";
 const ARCHIVE_VERSION = 1;
 
@@ -1112,8 +1112,10 @@ function scanSessionFile(fp, fn, key, agent, type, channel, cache, prev, touched
           }
         }
       }
-      // 失败请求（stopReason=error / isError / errorMessage）不产生有效调用，不计入统计
-      const _failedMsg = m.role === "assistant" && m.usage && (m.stopReason === "error" || m.isError === true || !!m.errorMessage);
+      // 失败请求（stopReason=error / isError / errorMessage）不产生有效调用，不计入 token 统计，
+      // 但请求体已经发出、响应流已收回：流量字节照计（只进 conv / 天桶的流量字段，不进 turns 的 token 与模型）。
+      const _failedCall = m.role === "assistant" && (m.stopReason === "error" || m.isError === true || !!m.errorMessage);
+      const _failedMsg = _failedCall && !!m.usage;
       if (m.role === "assistant" && m.usage && !_failedMsg) {
         const msgProvider = m.provider || currentProvider;
         const u = m.usage;
@@ -1241,6 +1243,18 @@ function scanSessionFile(fp, fn, key, agent, type, channel, cache, prev, touched
           data.providers[pk].output += out;
           data.providers[pk].cacheRead += cr;
           data.providers[pk].cacheWrite += cw;
+        }
+      }
+      // 失败尝试的流量：byCall 里带 failed 标记，字节按同一口径（上下文序列化 + 图片 + system 基线）。
+      // token / input / output / cost / 模型归属一律不动，turns 行继续只写有效调用的 token 与 model。
+      if (_failedCall) {
+        const _ft = p.id != null ? traffic.byCall.get(p.id) : null;
+        if (_ft && _ft.failed) {
+          if (conv) { conv.upText += _ft.upText; conv.upImage += _ft.upImage; conv.downText += _ft.downText; }
+          const _fdb = dayBucket(localDayOf(ts) || "unknown");
+          _fdb.upText += _ft.upText;
+          _fdb.upImage += _ft.upImage;
+          _fdb.downText += _ft.downText;
         }
       }
       _prevEvTs = _evTs;

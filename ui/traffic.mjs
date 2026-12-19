@@ -2,10 +2,11 @@
 // 不碰 DOM、不读全局状态，单测直接覆盖这一层；怎么画、怎么排由调用方决定。
 //
 // 数据口径（引擎侧 runtime/engine/services/traffic.js）：
-//   upText   文本上传（会话原文里每次调用重发的上下文）
-//   upImage  图片上传（base64 字节）
-//   downText 文本下载（模型输出，含思考与工具调用参数）
+//   upText   文本上传（上下文按请求体 JSON 序列化字节 + 图片 data URL 外壳 + 每次调用的系统提示基线）
+//   upImage  图片上传（base64 字节 + data URL 外壳）
+//   downText 文本下载（模型输出，含思考、工具调用参数与 SSE 流式协议外壳）
 //   downMedia 生成媒体下载
+//   失败 / 取消 / 被换线的尝试同样计入（按同一口径）
 // 这里只做「兜底 + 格式化 + 排版素材」，不重算口径：
 // 合计类字段（upload / download / total）以后端给的为准，缺了才由分项相加。
 

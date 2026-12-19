@@ -68,6 +68,12 @@ function setMtime(file, sec) {
 // ── 合成 entry 的构造器（字段与真实会话文件一致：id + parentId 链） ──
 const bytes = (s) => Buffer.byteLength(s, "utf8");
 const jsonBytes = (v) => Buffer.byteLength(JSON.stringify(v), "utf8");
+const UNLOGGED_SYSTEM_BYTES = 85 * 1024;
+const SSE_ENVELOPE_BYTES_PER_TOKEN = 120;
+// 请求体里一条 message 的代表对象字节（与 traffic.js 同形）。
+const upBytes = (role, content) => jsonBytes({ role, content });
+// 下载：正文内容字节 + max(output, reasoning) 个 token 的 SSE 外壳。
+const downBytes = (contentText, usage) => contentText + Math.max(usage?.output || 0, usage?.reasoning || 0) * SSE_ENVELOPE_BYTES_PER_TOKEN;
 const DAY = "2026-12-01";
 const T = (min, sec = 0) => `${DAY}T10:${String(min).padStart(2, "0")}:${String(sec).padStart(2, "0")}.000Z`;
 
@@ -303,18 +309,22 @@ test("压缩：压缩点前后的上传字节符合 traffic.js 口径（summary 
   const { shared, dispose } = await boot();
   try {
     const sess = shared.data.sessions[`hanako::desktop::::${fn}`];
-    const sysBytes = jsonBytes(sys.message.sections) + jsonBytes(sys.message.toolsAdded);
+    const sysBytes = jsonBytes(sys.message.sections) + jsonBytes(sys.message.toolsAdded) + UNLOGGED_SYSTEM_BYTES;
+    const DEFAULT_USAGE = { output: 20, reasoning: 0 };
 
-    // 压缩前那次调用：system + 它之前的 user 文本
+    // 压缩前那次调用：system（含基线）+ 它之前的 user 文本（序列化字节）
     const convA1 = sess.conversations.find((c) => c.time === T(0, 1));
-    assert.equal(convA1.upText, sysBytes + bytes("被压缩掉的历史"));
-    assert.equal(convA1.downText, bytes("被压缩掉的回答"));
+    assert.equal(convA1.upText, sysBytes + upBytes("user", [{ type: "text", text: "被压缩掉的历史" }]));
+    assert.equal(convA1.downText, downBytes(bytes("被压缩掉的回答"), DEFAULT_USAGE));
 
-    // 压缩后那次调用：system + summary + 保留尾部（c-c1 之后到 h3）+ 压缩后的问题
+    // 压缩后那次调用：system + 基线 + summary + 保留尾部（c-c1 之后到 h3）+ 压缩后的问题
     const convA4 = sess.conversations.find((c) => c.time === T(3));
-    const expA4 = sysBytes + bytes(summary) + bytes("保留尾部一") + bytes("保留尾部二") + bytes("压缩后的问题");
+    const expA4 = sysBytes + bytes(summary) +
+      upBytes("user", [{ type: "text", text: "保留尾部一" }]) +
+      upBytes("user", [{ type: "text", text: "保留尾部二" }]) +
+      upBytes("user", [{ type: "text", text: "压缩后的问题" }]);
     assert.equal(convA4.upText, expA4);
-    assert.ok(convA4.upText < sysBytes + bytes("被压缩掉的历史") + bytes("被压缩掉的回答") + expA4, "被压掉的历史不再上传");
+    assert.ok(convA4.upText < sysBytes + upBytes("user", [{ type: "text", text: "被压缩掉的历史" }]) + upBytes("assistant", [{ type: "text", text: "被压缩掉的回答" }]) + expA4, "被压掉的历史不再上传");
 
     // 与 traffic.js 直接算的一致
     const exp = computeSessionTraffic(entries).byCall;
@@ -568,7 +578,7 @@ test("轮次详情：/turn 走现场重读，callList 带 traffic，汇总与 tu
   fs.writeFileSync(mediaFile, Buffer.alloc(2048, 3));
 
   const { ids, entries } = normalSession("tc");
-  // 第一轮里插一条媒体回执，并插一个失败调用（失败调用 callList 里 traffic 为全 0）
+  // 第一轮里插一条媒体回执，并插一个失败调用（失败尝试也有流量，按 traffic.js 口径算）
   const d1 = deferredEntry("tc-d1", ids.a1, T(1, 30), { status: "success", type: "image-generation", result: { sessionFiles: [{ filePath: mediaFile }] } });
   const bad = callEntry("tc-bad", ids.a1, T(1, 40), [{ type: "text", text: "失败输出" }], { stopReason: "error" });
   // 重排成链：u1 → a1 → bad(失败) → d1 → a2 …（失败调用不进统计，但 a2 的上下文仍沿链）
@@ -604,21 +614,145 @@ test("轮次详情：/turn 走现场重读，callList 带 traffic，汇总与 tu
     assert.equal(turns[1].traffic.downMedia, 2048, "第一轮的媒体回执计入该轮");
     assert.equal(turns[2].traffic.downMedia, 0);
 
-    // 失败调用：仍在 callList，traffic 全 0
+    // 失败调用：仍在 callList，traffic 按 byCall（非零）给，与轮合计一起算
     const failed = turns[1].callList.find((c) => c.failed);
     assert.ok(failed, "失败调用在 callList 里");
-    assert.deepEqual(failed.traffic, { upText: 0, upImage: 0, downText: 0, upload: 0, download: 0 });
 
     // 与 traffic.js 逐调用一致
     const exp = computeSessionTraffic(entries2).byCall;
+    const expFailed = exp.get("tc-bad");
+    assert.equal(expFailed.failed, true, "byCall 里失败尝试带 failed 标记");
+    assert.ok(expFailed.upText > 0 && expFailed.downText > 0, "失败尝试的流量非零");
+    assert.deepEqual(failed.traffic, {
+      upText: expFailed.upText, upImage: expFailed.upImage, downText: expFailed.downText,
+      upload: expFailed.upText + expFailed.upImage, download: expFailed.downText,
+    });
     const okCalls = turns[1].callList.filter((c) => !c.failed);
     assert.equal(okCalls.length, 2);
-    assert.equal(okCalls[0].traffic.upText + okCalls[1].traffic.upText, exp.get(ids.a1).upText + exp.get(ids.a2).upText);
+    assert.equal(
+      okCalls[0].traffic.upText + okCalls[1].traffic.upText + failed.traffic.upText,
+      exp.get(ids.a1).upText + exp.get(ids.a2).upText + expFailed.upText,
+    );
     assert.equal(okCalls[1].traffic.downText, exp.get(ids.a2).downText);
 
     // 空壳（缺文件）同样有全 0 traffic
     const gone = readTurnCalls({ session: { type: "desktop", filePath: path.join(sessDir, "nope.jsonl") }, seq: 1 });
     assert.deepEqual(gone.traffic, { upText: 0, upImage: 0, downText: 0, downMedia: 0, upload: 0, download: 0 });
+  } finally { dispose(); }
+});
+
+// ───────────────────────────── 7b. 失败尝试流量 ─────────────────────────────
+
+test("失败尝试：流量进 conv、turns 行与天桶；token / 模型 / dailyBreakdown.totalTokens 不变", async () => {
+  resetSessions();
+  const sys = sysEntry("ff-sys", { preamble: "系统" }, []);
+  const u1 = userEntry("ff-u1", "ff-sys", T(0, 5), "问题一");
+  const ok = callEntry("ff-ok", "ff-u1", T(1), [{ type: "text", text: "成功回答" }]);
+  const bad = callEntry("ff-bad", "ff-ok", T(1, 30), [{ type: "text", text: "失败输出" }], {
+    model: "mFail", provider: "pFail", stopReason: "error",
+    usage: { input: 999, output: 77, cacheRead: 0, cacheWrite: 0, totalTokens: 1076 },
+  });
+  const u2 = userEntry("ff-u2", "ff-bad", T(2), "问题二");
+  const ok2 = callEntry("ff-ok2", "ff-u2", T(3), [{ type: "text", text: "第二答" }]);
+  const entries = [sys, u1, ok, bad, u2, ok2];
+  const fn = "2026-12-01T10-00-00-000Z_failed.jsonl";
+  writeJsonl(sessDir, fn, entries);
+
+  const { shared, ctx, dispose } = await boot();
+  try {
+    const key = `hanako::desktop::::${fn}`;
+    const sess = shared.data.sessions[key];
+    const exp = computeSessionTraffic(entries).byCall;
+    const expBad = exp.get("ff-bad");
+    assert.equal(expBad.failed, true);
+
+    assert.equal(sess.conversations.length, 2, "u1 与 u2 各切一轮");
+    const [conv, conv2] = sess.conversations;
+    assert.equal(conv.upText, exp.get("ff-ok").upText + expBad.upText);
+    assert.equal(conv.upImage, expBad.upImage);
+    assert.equal(conv.downText, exp.get("ff-ok").downText + expBad.downText);
+    assert.equal(conv2.upText, exp.get("ff-ok2").upText);
+    assert.equal(conv2.downText, exp.get("ff-ok2").downText);
+    // token 统计照旧只含有效调用
+    assert.equal(conv.totalTokens, 120);
+    assert.equal(conv.inTokens, 100);
+    assert.equal(conv.outTokens, 20);
+    assert.equal(conv.model, "mA", "失败尝试的模型不写进轮次 model");
+    assert.equal(conv.provider, "p1");
+    assert.equal(sess.assistantCount, 2);
+    assert.equal(sess.totalTokens, 240);
+    assert.equal(sess.input, 200);
+    assert.equal(sess.output, 40);
+    assert.ok(!sess.models.mFail, "失败尝试的模型不进 models");
+
+    const day = sess.dailyBreakdown[DAY];
+    assert.equal(day.totalTokens, 240, "dailyBreakdown.totalTokens 不变");
+    assert.equal(day.assistantCount, 2);
+    assert.equal(day.upText, conv.upText + conv2.upText);
+    assert.equal(day.downText, conv.downText + conv2.downText);
+    assert.ok(!day.models.mFail);
+
+    const rows = queryTurns(shared.turnsStore, { agent: "hanako", all: true, sortKey: "time", order: "asc" }).rows
+      .filter((r) => r.sessionKey === key);
+    assert.equal(rows.length, 2);
+    assert.equal(rows[0].upText, conv.upText);
+    assert.equal(rows[0].downText, conv.downText);
+    assert.equal(rows[0].total, 120, "turns 行 token 合计不含失败尝试");
+    assert.equal(rows[1].upText, conv2.upText);
+    assert.equal(rows[1].downText, conv2.downText);
+
+    // /turn：第一轮失败调用 traffic 非零且与 byCall 一致
+    const turn = await ctx._readTurnCalls(key, 1);
+    assert.equal(turn.totalTokens, 120, "轮次 token 合计不含失败尝试");
+    const failedCall = turn.callList.find((c) => c.failed);
+    assert.deepEqual(failedCall.traffic, {
+      upText: expBad.upText, upImage: expBad.upImage, downText: expBad.downText,
+      upload: expBad.upText + expBad.upImage, download: expBad.downText,
+    });
+    assert.equal(turn.traffic.upText, conv.upText);
+    assert.equal(turn.traffic.downText, conv.downText);
+  } finally { dispose(); }
+});
+
+test("分叉复制：失败尝试同样只算一次，分叉新增调用的上传含失败消息字节", async () => {
+  resetSessions();
+  const sys = sysEntry("fk-sys", { preamble: "系统" }, []);
+  const u1 = userEntry("fk-u1", "fk-sys", T(0, 5), "父问题");
+  const bad = callEntry("fk-bad", "fk-u1", T(1), [{ type: "text", text: "失败的尝试" }], { stopReason: "error" });
+  const u2 = userEntry("fk-u2", "fk-bad", T(2), "子问题");
+  const ok2 = callEntry("fk-ok2", "fk-u2", T(3), [{ type: "text", text: "子回答" }]);
+  writeJsonl(sessDir, "2026-12-01T10-00-00-000Z_fparent.jsonl", [sys, u1, bad]);
+  const forkEntries = [sys, u1, bad, u2, ok2];
+  const fork = writeJsonl(sessDir, "2026-12-01T10-05-00-000Z_ffork.jsonl", forkEntries);
+  setMtime(fork, 5);
+
+  const { shared, dispose } = await boot();
+  try {
+    const pKey = "hanako::desktop::::2026-12-01T10-00-00-000Z_fparent.jsonl";
+    const fKey = "hanako::desktop::::2026-12-01T10-05-00-000Z_ffork.jsonl";
+    const parent = shared.data.sessions[pKey];
+    const child = shared.data.sessions[fKey];
+    const expParent = computeSessionTraffic([sys, u1, bad]);
+    const expFork = computeSessionTraffic(forkEntries);
+    const expBad = expParent.byCall.get("fk-bad");
+    assert.equal(expBad.failed, true);
+
+    assert.equal(parent.conversations.length, 1);
+    assert.equal(parent.conversations[0].downText, expBad.downText);
+    assert.equal(parent.conversations[0].upText, expBad.upText);
+
+    assert.equal(child.conversations.length, 1, "复制来的失败轮被跳过，只剩新增一轮");
+    const fc = child.conversations[0];
+    assert.equal(fc.downText, expFork.byCall.get("fk-ok2").downText, "复制的失败尝试不在分叉里再算一次");
+    assert.equal(fc.upText, expFork.byCall.get("fk-ok2").upText);
+    assert.equal(fc.totalTokens, 120, "分叉的 token 只算新增有效调用");
+
+    let sumDown = 0, sumUp = 0;
+    for (const s of Object.values(shared.data.sessions)) {
+      for (const c of s.conversations || []) { sumDown += c.downText || 0; sumUp += c.upText || 0; }
+    }
+    assert.equal(sumDown, expBad.downText + expFork.byCall.get("fk-ok2").downText, "失败尝试只计一次");
+    assert.equal(sumUp, expBad.upText + expFork.byCall.get("fk-ok2").upText);
   } finally { dispose(); }
 });
 

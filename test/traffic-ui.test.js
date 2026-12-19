@@ -280,21 +280,21 @@ test("renderTraffic：dashboard 还没到时写加载占位", () => {
   assert.ok(plainText(root).includes("正在读取用量统计…"));
 });
 
-test("buildTurnPanel：轮次汇总带流量 fact，逐次调用表带流量列（失败调用为 0 B）", () => {
+test("buildTurnPanel：轮次汇总带流量 fact，逐次调用表带流量列（失败调用也显示其流量）", () => {
   const turn = {
     seq: 3, time: "2026-12-19T10:00:00Z", model: "m", provider: "p", calls: 2,
     input: 100, cacheRead: 10, cacheWrite: 0, output: 20, reasoning: 0, totalTokens: 120,
-    traffic: { upText: 1024, upImage: 512, downText: 1024, downMedia: 0 },
+    traffic: { upText: 2048, upImage: 512, downText: 1264, downMedia: 0 },
     callList: [
       { time: "2026-12-19T10:00:00Z", model: "m", input: 100, output: 20, totalTokens: 120, traffic: { upText: 1024, upImage: 512, downText: 1024, upload: 1536, download: 1024 } },
-      { time: "2026-12-19T10:00:05Z", model: "m", failed: true, input: 0, output: 0, totalTokens: 0, traffic: { upText: 0, upImage: 0, downText: 0, upload: 0, download: 0 } },
+      { time: "2026-12-19T10:00:05Z", model: "m", failed: true, input: 0, output: 0, totalTokens: 0, traffic: { upText: 1024, upImage: 0, downText: 240, upload: 1024, download: 240 } },
     ],
   };
   const panel = WorkspaceApp.prototype.renderTurnPanel.call(WorkspaceApp.prototype, { status: "ready", key: "k", sessionKey: "s", seq: 3, data: turn });
   const facts = byClass(panel, "tt-turn-fact").map(plainText);
-  assert.ok(facts.some((t) => t.startsWith("流量") && t.includes("上传 1.5 KB · 下载 1 KB")), `轮次流量 fact 缺失：${facts.join(" | ")}`);
+  assert.ok(facts.some((t) => t.startsWith("流量") && t.includes("上传 2.5 KB · 下载 1.23 KB")), `轮次流量 fact 缺失：${facts.join(" | ")}`);
   const cells = byClass(panel, "tt-turn-traffic").map(plainText);
-  assert.deepEqual(cells, ["上传 1.5 KB · 下载 1 KB", "上传 0 B · 下载 0 B"]);
+  assert.deepEqual(cells, ["上传 1.5 KB · 下载 1 KB", "上传 1 KB · 下载 240 B"]);
 });
 
 test("buildTurnPanel：旧轮次没有 traffic 字段时流量列按 0 兜底，不抛错", () => {

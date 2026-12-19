@@ -8,12 +8,16 @@
 //
 // ── 上下文怎么重建 ──
 // 不按文件行序，沿 parentId 往上走：一次请求的上下文就是它自己之前那条链。
+//   · 链上的每条非 system message 节点，按请求体形状组装成代表对象再 JSON.stringify
+//     数 UTF-8 字节（引号、换行、反斜杠的转义与键名、数组逗号都自然计入），不再把
+//     text / thinking / toolCall 的裸字符长度直接相加。
+//     图片块不参与 stringify：hanaImage / 旧格式 image 从代表对象里剔掉，图片字节另加。
+//     hanaImage 线上按 base64 传，字节 = ceil(encodedBytes / 3) * 4；旧格式 image 的 data
+//     已是内联 base64，按 data 的字节计；每张再各加 IMAGE_ENVELOPE_BYTES 的 data URL 外壳。
 //   · system 消息的 sections 与 toolsAdded 是每次请求都带上的系统提示与工具定义，
 //     按文件合计一次、加到每一次调用的上传里；链上遇到 system 节点时正文记 0，避免重复。
 //     多个 system 消息（运行中补发 cwd 变化 / 新增工具）各自只带增量，全部相加。
-//   · 链上的 message 节点：text / thinking / toolCall（arguments 序列化成 JSON 数字节）
-//     算文本，hanaImage 算图片。图片线上按 base64 传，字节 = ceil(encodedBytes / 3) * 4。
-//     旧格式的 image 块（data 已是内联 base64）同样按 data 的字节计入图片。
+//     会话文件不落完整系统提示与完整工具定义，每次调用另有 UNLOGGED_SYSTEM_BYTES 的基线。
 //   · 其他类型的节点（custom / custom_message / model_change …）不上传，记 0 但继续往上走。
 //   · compaction 把更早的历史压成 summary：走到它就把 summary 加上，再补上从
 //     compaction.parentId 到 firstKeptEntryId（含）那一段保留的尾部，然后停止；
@@ -22,13 +26,38 @@
 //   · fork 出来的会话文件会把父会话的历史整行复制进来，id 原样保留：只要这些节点在这个
 //     文件里，就照常属于上下文（跨文件去重是扫描器 entry_owner 的事，这里不做）。
 //
+// ── 下载 ──
+// 正文内容字节（thinking / text / toolCall arguments）之外，流式响应每帧还带 SSE 骨架
+// （id、model、choices、delta…）：每次调用按 max(output, reasoning) 个 token 乘
+// SSE_ENVELOPE_BYTES_PER_TOKEN 加外壳。
+//
+// ── 失败尝试 ──
+// 失败 / 取消 / 被换线的尝试一样把整份请求体发出去了：照样进 byCall（带 failed: true），
+// 上传与成功调用同口径，下载有 usage 按同一公式、没有 usage 只算正文内容字节。
+//
 // ── 性能 ──
 // 全量要扫近两千个会话文件，每个节点「从它往上走到上下文边界为止的累计字节」只算一次
-// 并记住；后续调用沿父链走到已算过的节点直接复用，整体近似线性。全程循环，不递归。
+// 并记住（代表对象的序列化也按 entry 记忆化）；后续调用沿父链走到已算过的节点直接复用，
+// 整体近似线性。全程循环，不递归。
 import fs from "node:fs";
 
 const MEDIA_TYPES = new Set(["image-generation", "video-generation", "audio-generation"]);
 const ZERO = { text: 0, image: 0 };
+
+// 会话文件不落完整系统提示与完整工具定义：线上每次还带一份不落盘的基线。
+// 按实测，每调用 system ≈ 65 KB、tools ≈ 43 KB，会话里能数到的约 23 KB，差额约 85 KB。
+// 属于估算项：Hana 改提示词或工具定义后会漂，改口径时重新量一次。
+const UNLOGGED_SYSTEM_BYTES = 85 * 1024;
+
+// 每张图片在请求体里还要套一层 data URL 的键名与 mime 前缀（如
+// {"type":"image_url","image_url":{"url":"data:image/jpeg;base64,"…}}），约 80 字节；
+// 图片本身的 base64 / 内联 data 字节另算。
+const IMAGE_ENVELOPE_BYTES = 80;
+
+// OpenAI 兼容流的一帧 SSE：`data: ` 前缀 + 一帧 JSON（id、created、model、choices、delta…）+ 空行，
+// 典型骨架 180 字节上下；平均约 1.5 个 token 一帧，折成每个输出 token 约 120 字节外壳。
+// 只数外壳，正文内容字节另加。思考（reasoning_content 键更长）与工具参数分片同样成帧。
+const SSE_ENVELOPE_BYTES_PER_TOKEN = 120;
 
 function utf8Bytes(s) {
   return typeof s === "string" && s.length ? Buffer.byteLength(s, "utf8") : 0;
@@ -50,12 +79,11 @@ function base64Bytes(encodedBytes) {
   return Math.ceil(n / 3) * 4;
 }
 
-// 一条消息正文的字节：文本类与图片分开记。
-function contentBytes(content) {
-  if (typeof content === "string") return { text: utf8Bytes(content), image: 0 };
-  if (!Array.isArray(content)) return ZERO;
+// 正文文本字节（下载用）：thinking / text / toolCall arguments 按原样相加，不套请求体 JSON 外壳。
+function contentTextBytes(content) {
+  if (typeof content === "string") return utf8Bytes(content);
+  if (!Array.isArray(content)) return 0;
   let text = 0;
-  let image = 0;
   for (const block of content) {
     if (typeof block === "string") {
       text += utf8Bytes(block);
@@ -72,23 +100,89 @@ function contentBytes(content) {
       case "toolCall":
         text += jsonBytes(block.arguments);
         break;
-      case "image":
-        // 旧格式图片块：data 本身就是 base64；带 hanaImage 的走下面统一口径。
-        if (!block.hanaImage && typeof block.data === "string") image += utf8Bytes(block.data);
-        break;
       default:
         break;
     }
-    if (block.hanaImage) image += base64Bytes(block.hanaImage.encodedBytes);
   }
-  return { text, image };
+  return text;
+}
+
+// 图片字节：hanaImage 按 base64、旧格式 image 按内联 data，每张再加 data URL 外壳。
+function imageBytesOfContent(content) {
+  if (!Array.isArray(content)) return 0;
+  let image = 0;
+  for (const block of content) {
+    if (!block || typeof block !== "object") continue;
+    if (block.hanaImage) {
+      image += base64Bytes(block.hanaImage.encodedBytes) + IMAGE_ENVELOPE_BYTES;
+    } else if (block.type === "image" && typeof block.data === "string") {
+      image += utf8Bytes(block.data) + IMAGE_ENVELOPE_BYTES;
+    }
+  }
+  return image;
+}
+
+// 请求体里一个 content 块的代表对象；图片块返回 undefined（剔掉，图片字节另算）。
+function representativeBlock(block) {
+  if (typeof block === "string") return block;
+  if (!block || typeof block !== "object") return undefined;
+  switch (block.type) {
+    case "text":
+      return { type: "text", text: block.text };
+    case "thinking":
+      return { type: "thinking", thinking: block.thinking };
+    case "toolCall":
+      return { type: "toolCall", name: block.name, arguments: block.arguments };
+    case "image":
+      // 旧格式图片块（data 是内联 base64）；带 hanaImage 的图片块也一样：都不进 stringify。
+      return undefined;
+    default: {
+      // 未知块：保留原对象里除图片 meta 外的可 JSON 化字段。
+      const copy = {};
+      for (const k of Object.keys(block)) {
+        if (k === "hanaImage") continue;
+        copy[k] = block[k];
+      }
+      return copy;
+    }
+  }
+}
+
+// 按请求体形状组装一条 message 的代表对象：{ role, content: [...] }，toolResult 带 tool_call_id。
+function representativeMessage(message) {
+  const out = { role: message.role, content: [] };
+  const content = message.content;
+  if (typeof content === "string") {
+    out.content = content;
+  } else if (Array.isArray(content)) {
+    const blocks = [];
+    for (const block of content) {
+      const rep = representativeBlock(block);
+      if (rep !== undefined) blocks.push(rep);
+    }
+    out.content = blocks;
+  }
+  if (message.role === "toolResult" && message.toolCallId != null) out.tool_call_id = message.toolCallId;
+  return out;
 }
 
 // 链上的一条 message 贡献多少：system 统一由文件级合计，链上记 0。
+// 文本按代表对象 JSON.stringify 后的字节，图片另算。
 function messageBytes(entry) {
   if (!entry || entry.type !== "message" || !entry.message) return ZERO;
-  if (entry.message.role === "system") return ZERO;
-  return contentBytes(entry.message.content);
+  const m = entry.message;
+  if (m.role === "system") return ZERO;
+  return { text: jsonBytes(representativeMessage(m)), image: imageBytesOfContent(m.content) };
+}
+
+function tokVal(v) {
+  if (v == null) return 0;
+  if (typeof v === "number") return Number.isFinite(v) ? v : 0;
+  if (typeof v === "object") {
+    const n = v.totalTokens;
+    return Number.isFinite(n) ? n : 0;
+  }
+  return 0;
 }
 
 // system 消息的 sections + toolsAdded 按文件合计一次，加到每次调用上传里。
@@ -115,7 +209,7 @@ function defaultFileSize(filePath) {
  * @param {Array<object>} entries 已 JSON.parse 的会话 entry 数组
  * @param {{ getFileSize?: (filePath: string) => number }} [options]
  * @returns {{
- *   byCall: Map<string, { upText: number, upImage: number, downText: number }>,
+ *   byCall: Map<string, { upText: number, upImage: number, downText: number, failed?: true }>,
  *   media: Map<string, number>,
  * }}
  */
@@ -222,22 +316,26 @@ export function computeSessionTraffic(entries, options = {}) {
     return memo.get(startId) ?? ZERO;
   }
 
-  // 有效调用：assistant、有 usage、不是失败的调用。上下文从它自己的 parentId 起算，
-  // 它自己的正文属于这次下载。
+  // 每次调用（含失败尝试）：assistant、有效调用必须有 usage，失败尝试没有 usage 也计入。
+  // 上下文从它自己的 parentId 起算，它自己的正文属于这次下载。
   const byCall = new Map();
   for (const e of list) {
     if (!e || e.type !== "message" || !e.message || e.message.role !== "assistant") continue;
     if (e.id == null) continue;
     const m = e.message;
-    if (!m.usage) continue;
-    if (m.stopReason === "error" || m.isError === true || !!m.errorMessage) continue;
+    const failed = m.stopReason === "error" || m.isError === true || !!m.errorMessage;
+    if (!m.usage && !failed) continue;
     const ctx = contextFrom(e.parentId);
-    const down = contentBytes(m.content);
-    byCall.set(e.id, {
-      upText: Math.round(sysBytes + ctx.text),
+    const content = contentTextBytes(m.content);
+    // 流式响应按帧收：外壳按输出 token 数（reasoning 可能已含在 output 里，取大值避免漏帧）。
+    const output = m.usage ? Math.max(tokVal(m.usage.output), tokVal(m.usage.reasoning)) : 0;
+    const value = {
+      upText: Math.round(sysBytes + UNLOGGED_SYSTEM_BYTES + ctx.text),
       upImage: Math.round(ctx.image),
-      downText: Math.round(down.text),
-    });
+      downText: Math.round(content + output * SSE_ENVELOPE_BYTES_PER_TOKEN),
+    };
+    if (failed) value.failed = true;
+    byCall.set(e.id, value);
   }
 
   // 生成媒体回执：成功、是媒体类、列出 sessionFiles；文件大小由回调给，读不到算 0。
