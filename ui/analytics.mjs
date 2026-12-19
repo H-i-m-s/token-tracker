@@ -950,7 +950,7 @@ export function renderAnalytics(container, dashboard, state, patch) {
     // 直接挂上去就是硬生生闪现。所以把“上一帧有没有”记在容器上，
     // 新节点出生时就知道这次该进场还是该退场，过渡由 kpi-fit.mjs 分两帧驱动。
     primaryCard(),
-    // 二级：右侧上行，块状卡片。
+    // 二级：右侧上行，块状卡片（命中率 / 日均或单轮 P90 / 流量总消耗 / 费用）。
     h('div', { className: 'tt-kpi-row tt-kpi-row-secondary' },
       tile('', '缓存命中率', fmtPct(summary.cacheHitRate, 1),
         '缓存读取 Token / 总 Token；命中部分按折后单价计'),
@@ -962,8 +962,9 @@ export function renderAnalytics(container, dashboard, state, patch) {
           '一轮对话累计用量（含该轮全部工具调用）的 90 分位，不是单次 API 请求')
         : swapTile('日均消耗', compact(dailyAverage(total, days.length)),
           '合计 Token ÷ 所选范围的日历天数（含没有记录的空白日）'),
-      tile('', '会话数', a?.sessionCount ? compact(a.sessionCount) : '—',
-        '有记录用量的日志会话数量（含桌面、子代理、后台、桥接四类）'),
+      // 流量总消耗：与命中率、日均、费用同列，四块等重；字节格式由 traffic.mjs 统一。
+      // 旧数据没有 summary.traffic 时写「—」，不假装是 0。
+      tile('', '流量总消耗', trafficText, trafficHint),
       h('div', {
         className: 'tt-kpi tt-kpi-cost',
         title: costKnown ? moneyHint(getCurrency(), { rate: moneyRate }) : '价格表里还没有可用单价，费用无法估算',
@@ -974,15 +975,11 @@ export function renderAnalytics(container, dashboard, state, patch) {
         // 拿标签当键会让新节点找不到自己的上一帧，金额只能硬跳。
         valueNode('cost', costKnown ? formatMoney(summary.estimatedCost, { rate: moneyRate }) : '—')),
     ),
-    // 三级：右侧下行，长条形。流量总消耗排第一列（列宽见 CSS：它比另外三条字长）；
-    // 键固定用 'traffic'，不拿标签文字当 key。
+    // 三级：右侧下行，长条形。会话数降到这一级，与轮次、平均每轮、输入输出比同重，
+    // 四块等宽；形状比块矮一截，整个 KPI 区只有三级，不再多出一层。
     h('div', { className: 'tt-kpi-row tt-kpi-row-tertiary' },
-      h('div', {
-        className: 'tt-kpi tt-kpi-strip tt-kpi-traffic',
-        title: trafficHint,
-        'data-tt-select': '',
-        ...(traffic ? {} : { 'data-empty': '' }),
-      }, h('span', {}, '流量总消耗'), valueNode('traffic', trafficText)),
+      strip('会话数', a?.sessionCount ? compact(a.sessionCount) : '—',
+        '有记录用量的日志会话数量（含桌面、子代理、后台、桥接四类）'),
       ...footprint.map(([label, value, hint]) => strip(label, value, hint))),
   );
   container.append(kpiBlock);
