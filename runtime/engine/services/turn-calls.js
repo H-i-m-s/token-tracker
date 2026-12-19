@@ -8,6 +8,7 @@
 // 只照抄，不「顺手优化」。改了那边就必须回头改这边。
 import fs from "node:fs";
 import { readTextFile } from "./platform.js";
+import { computeSessionTraffic } from "./traffic.js";
 
 const CALL_LIMIT = 400;
 
@@ -66,14 +67,24 @@ function gapMsOf(evTs, prevEvTs) {
 //   - user：收掉上一轮、开新轮（新轮 time = 这条记录的 ts）
 //   - assistant 且已有当前轮 → 归属当前轮；失败的不计有效统计，但进 callList
 //   - 文件末尾未收尾的一轮补上
+// 流量（traffic.js）：整份文件算一次，再按 entry id 填回每条 callList 项与本轮合计。
 function splitTurns(text) {
   const turns = [];
+  const entries = [];     // 解析成功的 entry（流量要沿 parentId 走上下文 + 文件级合计，得在整份文件上算）
   let current = null;      // 当前轮
+  let pendingMediaIds = []; // 媒体回执落在首条 user 之前：攒到下一轮（与 scanDir 的 pendingMedia 同口径）
   let prevMsgTs = NaN;     // 上一条 message 记录的时间（任何 role），用于算间隔
   for (const line of text.split("\n").filter(Boolean)) {
     let p;
     try { p = JSON.parse(line); } catch { continue; }   // 解析失败的行跳过（scanDir 亦然）
+    entries.push(p);
     if (p.type === "model_change" && p.provider) continue;
+    if (p.type === "custom" && p.customType === "hana-deferred-result") {
+      // 生成媒体的回执（custom 行）不上传也不算调用；字节由 traffic.media 按 id 给。
+      if (current) current.mediaIds.push(p.id);
+      else pendingMediaIds.push(p.id);
+      continue;
+    }
     if (p.type !== "message" || !p.message) continue;    // custom / toolResult 等一律不参与拆轮
     const m = p.message;
     const ts = p.timestamp || m.timestamp || "";
@@ -85,8 +96,10 @@ function splitTurns(text) {
         totalTokens: 0, input: 0, output: 0, cacheRead: 0, cacheWrite: 0, reasoning: 0,
         calls: 0, failedCalls: 0,
         firstTs: evTs, lastTs: evTs,
-        callList: [],
+        callList: [], callIds: [], mediaIds: pendingMediaIds,
+        traffic: { upText: 0, upImage: 0, downText: 0, downMedia: 0 },
       };
+      pendingMediaIds = [];
     }
     if (m.role === "assistant" && current) {
       const u = m.usage || null;
@@ -124,17 +137,36 @@ function splitTurns(text) {
         failed: !!failed,
         gapMs: gapMsOf(evTs, prevMsgTs),
       });
+      current.callIds.push(p.id ?? null);   // 与 callList 平行：回填流量时用 entry id 查 byCall
     }
     if (current) current.lastTs = evTs;   // 这一轮最后一条 message 记录的时间
     prevMsgTs = evTs;
   }
   if (current) turns.push(current);       // 末尾未收尾的一轮补上（scanDir 就是这么做的）
+
+  // 流量：整份文件按 traffic.js 口径算一次（上下文、system、compaction、媒体大小），再回填到各轮。
+  const { byCall, media } = computeSessionTraffic(entries);
+  for (const t of turns) {
+    for (let i = 0; i < t.callList.length; i++) {
+      const id = t.callIds[i];
+      const raw = id != null ? byCall.get(id) : null;
+      // 失败调用 / 没有 id 的调用不进 byCall：给全 0，不拿相邻调用的数字充数。
+      t.callList[i].traffic = raw
+        ? { upText: raw.upText, upImage: raw.upImage, downText: raw.downText, upload: raw.upText + raw.upImage, download: raw.downText }
+        : { upText: 0, upImage: 0, downText: 0, upload: 0, download: 0 };
+      t.traffic.upText += t.callList[i].traffic.upText;
+      t.traffic.upImage += t.callList[i].traffic.upImage;
+      t.traffic.downText += t.callList[i].traffic.downText;
+    }
+    for (const id of t.mediaIds) t.traffic.downMedia += (id != null && media.get(id)) || 0;
+  }
   return turns;
 }
 
 function finalizeTurn(t) {
   const elapsedMs = (Number.isFinite(t.firstTs) && Number.isFinite(t.lastTs)) ? (t.lastTs - t.firstTs) : null;
   const truncated = t.callList.length > CALL_LIMIT;
+  const tr = t.traffic || { upText: 0, upImage: 0, downText: 0, downMedia: 0 };
   return {
     ok: true,
     seq: null,
@@ -149,6 +181,7 @@ function finalizeTurn(t) {
     calls: t.calls, failedCalls: t.failedCalls,
     elapsedMs,
     truncated,
+    traffic: { upText: tr.upText, upImage: tr.upImage, downText: tr.downText, downMedia: tr.downMedia, upload: tr.upText + tr.upImage, download: tr.downText + tr.downMedia },
     callList: truncated ? t.callList.slice(0, CALL_LIMIT) : t.callList,
   };
 }
@@ -169,6 +202,7 @@ function emptyShell(seq, kind, filePath, fileExists) {
     calls: 0, failedCalls: 0,
     elapsedMs: null,
     truncated: false,
+    traffic: { upText: 0, upImage: 0, downText: 0, downMedia: 0, upload: 0, download: 0 },
     callList: [],
     fileSize: null, turnCount: null,
   };

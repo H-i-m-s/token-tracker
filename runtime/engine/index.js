@@ -5,6 +5,8 @@ import { collectBalances } from "./services/balance.js";
 import { createSettingsService } from "./services/settings.js";
 import { loadSqliteDriver, createSqliteCacheStore } from "./services/cache-store.js";
 import { createSqliteTurnsStore } from "./services/turns-store.js";
+// 调用流量（上传 / 下载字节）按会话原文的字节推断，口径见 services/traffic.js 顶部。
+import { computeSessionTraffic } from "./services/traffic.js";
 // 会话分叉会把父会话历史整行复制进新文件，同一个 entry 只能统计一次（见该文件顶部说明）。
 import { createEntryOwnerStore } from "./services/entry-owner.js";
 // 「Hana 里配了哪些模型」只能由引擎读（App 进程被限制在自己的 dataDir 内）。
@@ -25,7 +27,7 @@ import { presentFiles, sweepVanished } from "./services/scan-sweep.js";
 const HOME = resolveHanaHome();
 const AGENTS = path.join(HOME, "agents");
 const CACHE = "token-cache.json";
-const CACHE_VERSION = 26; // 26：扫描时按 entry id 跨文件去重（会话分叉会把历史复制进新文件，以前同一批消息被算十几遍）。本次全量重建顺带填满 entry_owner 表；25：轮次明细另立 turns 表（SQLite 行存储）；24：轮次记录补缓存拆分（cacheRead/cacheWrite/reasoning）；23：轮次明细不再裁剪（22 那次全量重建赶在裁剪移除之前，旧行还带着 5 天窗口）
+const CACHE_VERSION = 27; // 27：扫描时按 traffic.js 算每次调用的上传 / 下载字节与生成媒体字节，写进轮次（conversations[].upText/upImage/downText/downMedia）与 dailyBreakdown，turns 表补四列 up_text/up_image/down_text/down_media；26：扫描时按 entry id 跨文件去重（会话分叉会把历史复制进新文件，以前同一批消息被算十几遍）。本次全量重建顺带填满 entry_owner 表；25：轮次明细另立 turns 表（SQLite 行存储）；24：轮次记录补缓存拆分（cacheRead/cacheWrite/reasoning）；23：轮次明细不再裁剪（22 那次全量重建赶在裁剪移除之前，旧行还带着 5 天窗口）
 const ARCHIVE = "usage-archive.json";
 const ARCHIVE_VERSION = 1;
 
@@ -932,6 +934,13 @@ async function scanAll(shared, log, force) {
 // 本轮扫描看到了哪些目录、哪些文件。只在 scanAll 期间有效，由 scanAll 重置与消费。
 let _scanDirs = [];
 
+// 本地时区取日（与 turns-store 的 localDay 同一个写法）；时间戳缺失或非法给空串，归桶方式由调用方决定。
+function localDayOf(ts) {
+  const d = ts ? new Date(ts) : null;
+  if (!d || isNaN(d.getTime())) return "";
+  return d.getFullYear() + "-" + String(d.getMonth() + 1).padStart(2, "0") + "-" + String(d.getDate()).padStart(2, "0");
+}
+
 /**
  * 处理单个会话文件：stat → 比 mtime → 整份解析 → 写进 cache.sessions。
  * 目录扫描（scanDir）与单会话扫描共用这一份，解析逻辑只有这里一处。
@@ -958,26 +967,43 @@ function scanSessionFile(fp, fn, key, agent, type, channel, cache, prev, touched
   dedupe?.releaseOwner?.(key);
 
   let conv = null;
+  // 生成媒体回执落在第一条 user 消息之前（还没有当前轮）：先攒着，等下一轮 conv 建出来再补进去；
+  // 文件结束还没有 conv 就丢弃 —— 不为一条回执造一个轮次，也不落天桶。
+  const pendingMedia = []; // [{ bytes, day }]：首条 user 之前收到的媒体回执（day 为回执自己的日期，没时间则为空）
   const data = { agent, type, channelName: channel||null,  filePath: fp, mtime: stat.mtimeMs, size: stat.size, fileName: fn, firstTime: null, lastTime: null, msgCount: 0, assistantCount: 0, input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: 0, models: {}, providers: {}, conversations: [], mediaGen: {} };
+
+  // 当日桶：调用与生成媒体都往同一个桶里攒流量字节。
+  const dayBucket = (day) => {
+    if (!data.dailyBreakdown) data.dailyBreakdown = {};
+    if (!data.dailyBreakdown[day]) data.dailyBreakdown[day] = { totalTokens:0, desktop:0, channel:0, bridge:0, background:0, sub:0, ledger:0, input:0, output:0, cacheRead:0, cacheWrite:0, assistantCount:0, models:{}, upText:0, upImage:0, downText:0, downMedia:0 };
+    return data.dailyBreakdown[day];
+  };
 
   try {
     var currentProvider = null;
     var _lastModel = null;
     var _skipped = 0;
     var _prevEvTs = NaN; // 上一条消息事件时间，用于计算本次 LLM 调用耗时
-    for (const line of readTextFile(fp).split("\n").filter(Boolean)) {
-      let p;
-      try { p = JSON.parse(line); } catch { _skipped++; continue; }
-      if (_skipped > 0 && !(data._skipReported)) {
-        // 调用方拿不到 scanDir，这里最早结束在 scanAll（data 走 changed 路径拿到）
-        data._skipReported = true;
-      }
+    // 先把本文件全部可解析的 entry 收成一个数组再逐条走原有逻辑：流量要沿 parentId 回溯上下文、
+    // 还要做文件级合计（system 一次、compaction 尾部），流式逐行看做不到。
+    // 只留这一个文件的数组，函数返回即释放，不跨文件常驻内存。
+    const entries = [];
+    for (const line of readTextFile(fp).split("\n")) {
+      if (!line) continue;
+      try { entries.push(JSON.parse(line)); } catch { _skipped++; }
+    }
+    if (_skipped > 0) data._skipReported = true; // 调用方拿不到 scanDir，这里最早结束在 scanAll（data 走 changed 路径拿到）
+    const traffic = computeSessionTraffic(entries);
+
+    for (const p of entries) {
       if (p.type === "model_change" && p.provider) {
         currentProvider = p.provider;
         _lastModel = null;
         continue;
       }
       if (p.type === "custom" && p.customType === "hana-deferred-result" && p.data) {
+        // 分叉文件会把回执行整行复制：与 message 行同一套 claim，同一份媒体只记一次。
+        if (dedupe && typeof p.id === "string" && p.id && !dedupe.claim(p.id, key)) continue;
         var _hd = p.data;
         if (_hd.taskId && _hd.status === "success") {
           var _mk = _hd.type === "video-generation" ? "video" : "image";
@@ -987,6 +1013,18 @@ function scanSessionFile(fp, fn, key, agent, type, channel, cache, prev, touched
               _mg.successCount = (_mg.successCount || 0) + 1;
               break;
             }
+          }
+        }
+        // 生成媒体的下载字节（traffic.media 已按回执列出的文件大小合计过；读不到文件为 0、不出现）。
+        var _mediaBytes = traffic.media.get(p.id) || 0;
+        if (_mediaBytes > 0) {
+          // 按回执自己的时间落天；回执没时间就跟当前轮的时间。
+          var _mediaDay = localDayOf(p.timestamp || _hd.timestamp);
+          if (conv) {
+            conv.downMedia += _mediaBytes;
+            dayBucket(_mediaDay || localDayOf(conv.time) || "unknown").downMedia += _mediaBytes;
+          } else {
+            pendingMedia.push({ bytes: _mediaBytes, day: _mediaDay });
           }
         }
         continue;
@@ -1009,7 +1047,16 @@ function scanSessionFile(fp, fn, key, agent, type, channel, cache, prev, touched
         if (conv) data.conversations.push(conv);
         // 不存对话正文与工具参数：用量统计只需要下面这几个数字（正文本来就在会话文件里，
         // 且界面上没有任何地方读它）。
-        conv = { time: ts, model: null, provider: null, totalTokens: 0, msgCount: 0, inTokens: 0, outTokens: 0, cacheRead: 0, cacheWrite: 0, reasoning: 0 };
+        conv = { time: ts, model: null, provider: null, totalTokens: 0, msgCount: 0, inTokens: 0, outTokens: 0, cacheRead: 0, cacheWrite: 0, reasoning: 0, upText: 0, upImage: 0, downText: 0, downMedia: 0 };
+        // 首条 user 之前攒下的媒体回执（如果有）算进新开这一轮，也落进它们自己的天桶。
+        if (pendingMedia.length) {
+          const convDay = localDayOf(conv.time) || "unknown";
+          for (const pm of pendingMedia) {
+            conv.downMedia += pm.bytes;
+            dayBucket(pm.day || convDay).downMedia += pm.bytes;
+          }
+          pendingMedia.length = 0;
+        }
       }
       if (m.role === "assistant" && conv) {
         const _f = m.stopReason === "error" || m.isError === true || !!m.errorMessage;
@@ -1091,44 +1138,51 @@ function scanSessionFile(fp, fn, key, agent, type, channel, cache, prev, touched
         if (_lastModel !== null && _lastModel !== model) currentProvider = null;
         _lastModel = model;
         // 按天统计 — 存在会话自身上，不往 cache 里累加
-        const d = new Date(ts); const day = d.getFullYear() + "-" + String(d.getMonth()+1).padStart(2,"0") + "-" + String(d.getDate()).padStart(2,"0");
+        const day = localDayOf(ts) || "unknown";
         if (day) {
-          if (!data.dailyBreakdown) data.dailyBreakdown = {};
-          if (!data.dailyBreakdown[day]) data.dailyBreakdown[day] = { totalTokens:0, desktop:0, channel:0, bridge:0, background:0, sub:0, ledger:0, input:0, output:0, cacheRead:0, cacheWrite:0, assistantCount:0, models:{} };
-          data.dailyBreakdown[day].totalTokens += tot;
-          data.dailyBreakdown[day].input += inp;
-          data.dailyBreakdown[day].output += out;
-          data.dailyBreakdown[day].cacheRead += cr;
-          data.dailyBreakdown[day].cacheWrite += cw;
-          data.dailyBreakdown[day].assistantCount += 1;
-          if (type === "desktop") data.dailyBreakdown[day].desktop += tot;
-          else if (type === "bridge") data.dailyBreakdown[day].bridge += tot;
-          else if (type === "background") data.dailyBreakdown[day].background += tot;
-          else if (type === "sub") data.dailyBreakdown[day].sub += tot;
-          else if (type === "ledger") data.dailyBreakdown[day].ledger += tot;
-          else data.dailyBreakdown[day].channel += tot;
+          const db = dayBucket(day);
+          db.totalTokens += tot;
+          db.input += inp;
+          db.output += out;
+          db.cacheRead += cr;
+          db.cacheWrite += cw;
+          db.assistantCount += 1;
+          if (type === "desktop") db.desktop += tot;
+          else if (type === "bridge") db.bridge += tot;
+          else if (type === "background") db.background += tot;
+          else if (type === "sub") db.sub += tot;
+          else if (type === "ledger") db.ledger += tot;
+          else db.channel += tot;
+          // 这次调用的上传 / 下载字节（traffic.js：上下文 + system 在 up，本次输出在 down）。
+          const ct = p.id != null ? traffic.byCall.get(p.id) : null;
+          if (ct) {
+            if (conv) { conv.upText += ct.upText; conv.upImage += ct.upImage; conv.downText += ct.downText; }
+            db.upText += ct.upText;
+            db.upImage += ct.upImage;
+            db.downText += ct.downText;
+          }
           // 按 model 精确统计
-          if (!data.dailyBreakdown[day].models[model]) data.dailyBreakdown[day].models[model] = { input:0, output:0, cacheRead:0, cacheWrite:0, totalTokens:0, assistantCount:0 };
-          data.dailyBreakdown[day].models[model].input += inp;
-          data.dailyBreakdown[day].models[model].output += out;
-          data.dailyBreakdown[day].models[model].cacheRead += cr;
-          data.dailyBreakdown[day].models[model].cacheWrite += cw;
-          data.dailyBreakdown[day].models[model].totalTokens += tot;
-          data.dailyBreakdown[day].models[model].assistantCount += 1;
+          if (!db.models[model]) db.models[model] = { input:0, output:0, cacheRead:0, cacheWrite:0, totalTokens:0, assistantCount:0 };
+          db.models[model].input += inp;
+          db.models[model].output += out;
+          db.models[model].cacheRead += cr;
+          db.models[model].cacheWrite += cw;
+          db.models[model].totalTokens += tot;
+          db.models[model].assistantCount += 1;
           // 按供应商/模型统计
           if (msgProvider) {
             const pk = msgProvider + "/" + model;
-            if (!data.dailyBreakdown[day].providerTotals) data.dailyBreakdown[day].providerTotals = {};
-            if (!data.dailyBreakdown[day].providerTotals[pk]) data.dailyBreakdown[day].providerTotals[pk] = { totalTokens: 0, input: 0, output: 0, cacheRead: 0, cacheWrite: 0, assistantCount: 0 };
-            data.dailyBreakdown[day].providerTotals[pk].totalTokens += tot;
-            data.dailyBreakdown[day].providerTotals[pk].input += inp;
-            data.dailyBreakdown[day].providerTotals[pk].output += out;
-            data.dailyBreakdown[day].providerTotals[pk].cacheRead += cr;
-            data.dailyBreakdown[day].providerTotals[pk].cacheWrite += cw;
-            data.dailyBreakdown[day].providerTotals[pk].assistantCount += 1;
+            if (!db.providerTotals) db.providerTotals = {};
+            if (!db.providerTotals[pk]) db.providerTotals[pk] = { totalTokens: 0, input: 0, output: 0, cacheRead: 0, cacheWrite: 0, assistantCount: 0 };
+            db.providerTotals[pk].totalTokens += tot;
+            db.providerTotals[pk].input += inp;
+            db.providerTotals[pk].output += out;
+            db.providerTotals[pk].cacheRead += cr;
+            db.providerTotals[pk].cacheWrite += cw;
+            db.providerTotals[pk].assistantCount += 1;
           }
           // 按小时统计 — 用于今日维度
-          const hour = String(d.getHours()).padStart(2,"0");
+          const hour = String(new Date(ts).getHours()).padStart(2,"0");
           if (!data.hourlyBreakdown) data.hourlyBreakdown = {};
           if (!data.hourlyBreakdown[day]) data.hourlyBreakdown[day] = {};
           if (!data.hourlyBreakdown[day][hour]) data.hourlyBreakdown[day][hour] = { totalTokens:0, desktop:0, channel:0, bridge:0, background:0, sub:0, ledger:0, cacheRead:0, cacheWrite:0 };

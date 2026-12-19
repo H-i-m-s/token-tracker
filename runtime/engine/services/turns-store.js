@@ -21,15 +21,30 @@ const SCHEMA = [
      provider TEXT NOT NULL, model TEXT NOT NULL,
      total INTEGER NOT NULL, input INTEGER, output INTEGER,
      cache_read INTEGER, calls INTEGER,
+     up_text INTEGER, up_image INTEGER, down_text INTEGER, down_media INTEGER,
      PRIMARY KEY (session_key, seq)
    )`,
   `CREATE INDEX IF NOT EXISTS turns_at ON turns(at)`,
   `CREATE INDEX IF NOT EXISTS turns_day ON turns(day)`,
 ];
 
+// 流量四列（字节）。列名是固定常量，只在这里写一次：建表、补列、插入、查询都引用它。
+const TRAFFIC_COL = { upText: "up_text", upImage: "up_image", downText: "down_text", downMedia: "down_media" };
+const TRAFFIC_KEYS = Object.keys(TRAFFIC_COL);
+
+// 老库升级：CREATE TABLE IF NOT EXISTS 不会给已存在的表补列，
+// 所以每次打开都按 PRAGMA table_info 对一遍，缺哪列补哪列（列允许为空，旧行读出来用 COALESCE 当 0）。
+function ensureTrafficColumns(d) {
+  const have = new Set(d.prepare("PRAGMA table_info(turns)").all().map((r) => String(r.name)));
+  for (const k of TRAFFIC_KEYS) {
+    const col = TRAFFIC_COL[k];
+    if (!have.has(col)) d.exec(`ALTER TABLE turns ADD COLUMN ${col} INTEGER`);
+  }
+}
+
 const INSERT_SQL =
-  "INSERT INTO turns (session_key, seq, at, day, agent, type, provider, model, total, input, output, cache_read, calls) " +
-  "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)";
+  "INSERT INTO turns (session_key, seq, at, day, agent, type, provider, model, total, input, output, cache_read, calls, up_text, up_image, down_text, down_media) " +
+  "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)";
 const DELETE_SESSION_SQL = "DELETE FROM turns WHERE session_key = ?";
 
 // 排序键白名单：键 → SQL 表达式。表达式只来自这里，绝不拼接调用方字符串。
@@ -77,6 +92,25 @@ function numOrNull(v) {
   return v == null ? null : num(v);
 }
 
+function zeroTraffic() {
+  return { upText: 0, upImage: 0, downText: 0, downMedia: 0 };
+}
+
+// 筛选列 → WHERE（day 范围 + agent/model/provider/type 多值 IN）。
+// query / queryTurnSizes / queryTraffic 共用这一份，筛选口径只有一处。
+function buildWhere(o) {
+  const where = [];
+  const params = [];
+  const eq = (col, v) => pushEq(where, params, col, v);
+  if (typeof o.from === "string" && o.from !== "") { where.push("day >= ?"); params.push(o.from); }
+  if (typeof o.to === "string" && o.to !== "") { where.push("day <= ?"); params.push(o.to); }
+  eq("agent", o.agent);
+  eq("model", o.model);
+  eq("provider", o.provider);
+  eq("type", o.type);
+  return { where, params };
+}
+
 // 一个会话的 record → 该会话所有轮次的参数元组。seq 从 1 起（第几轮），与 conversations 顺序一一对应。
 export function turnRowsFor(key, session) {
   const convs = Array.isArray(session?.conversations) ? session.conversations : [];
@@ -94,6 +128,7 @@ export function turnRowsFor(key, session) {
       c.model == null ? "" : String(c.model),
       num(c.totalTokens), numOrNull(c.inTokens), numOrNull(c.outTokens),
       numOrNull(c.cacheRead), numOrNull(c.msgCount),
+      num(c.upText), num(c.upImage), num(c.downText), num(c.downMedia),
     ]);
   }
   return out;
@@ -112,6 +147,7 @@ export function createSqliteTurnsStore({ DatabaseSync, file, log = () => {} }) {
     try { d.exec("PRAGMA journal_mode = WAL"); } catch {}
     try { d.exec("PRAGMA synchronous = NORMAL"); } catch {}
     for (const sql of SCHEMA) d.exec(sql);
+    ensureTrafficColumns(d);
     db = d;
     return db;
   }
@@ -225,15 +261,7 @@ export function createSqliteTurnsStore({ DatabaseSync, file, log = () => {} }) {
   function query(opts) {
     const o = opts && typeof opts === "object" ? opts : {};
     const d = open();
-    const where = [];
-    const params = [];
-    const eq = (col, v) => pushEq(where, params, col, v);
-    if (typeof o.from === "string" && o.from !== "") { where.push("day >= ?"); params.push(o.from); }
-    if (typeof o.to === "string" && o.to !== "") { where.push("day <= ?"); params.push(o.to); }
-    eq("agent", o.agent);
-    eq("model", o.model);
-    eq("provider", o.provider);
-    eq("type", o.type);
+    const { where, params } = buildWhere(o);
     const min = Number(o.minTokens);
     if (Number.isFinite(min) && min > 0) { where.push("total >= ?"); params.push(min); }
     const clause = where.length ? " WHERE " + where.join(" AND ") : "";
@@ -255,7 +283,9 @@ export function createSqliteTurnsStore({ DatabaseSync, file, log = () => {} }) {
     const offRaw = Number(o.offset);
     const offset = Number.isFinite(offRaw) && offRaw > 0 ? Math.floor(offRaw) : 0;
 
-    const select = "SELECT session_key AS sessionKey, seq, at, day, agent, type, provider, model, total, input, output, cache_read AS cacheRead, calls " +
+    // 流量四列：旧行（补列前写入 / 老缓存重建出来的）可能是 NULL，读出来当 0。
+    const select = "SELECT session_key AS sessionKey, seq, at, day, agent, type, provider, model, total, input, output, cache_read AS cacheRead, calls, " +
+      TRAFFIC_KEYS.map((k) => `COALESCE(${TRAFFIC_COL[k]}, 0) AS ${k}`).join(", ") + " " +
       "FROM turns" + clause + " ORDER BY " + orderBy;
     // all=true：不分页（导出要的就是「当前筛选下的全部行」，而不是某一页）。
     const rows = o.all === true
@@ -272,18 +302,32 @@ export function createSqliteTurnsStore({ DatabaseSync, file, log = () => {} }) {
   function queryTurnSizes(opts) {
     const o = opts && typeof opts === "object" ? opts : {};
     const d = open();
-    const where = [];
-    const params = [];
-    const eq = (col, v) => pushEq(where, params, col, v);
-    if (typeof o.from === "string" && o.from !== "") { where.push("day >= ?"); params.push(o.from); }
-    if (typeof o.to === "string" && o.to !== "") { where.push("day <= ?"); params.push(o.to); }
-    eq("agent", o.agent);
-    eq("model", o.model);
-    eq("provider", o.provider);
-    eq("type", o.type);
+    const { where, params } = buildWhere(o);
     const clause = where.length ? " WHERE " + where.join(" AND ") : "";
     return d.prepare("SELECT model, total FROM turns" + clause).all(...params)
       .map((r) => ({ model: String(r.model ?? ""), totalTokens: Number(r.total) || 0 }));
+  }
+
+  // 流量汇总：与 query / queryTurnSizes 同一套筛选（day 范围 + agent/model/provider/type），
+  // 按天分组给出四列合计。流量不进明细的排序与分页，也不吃 minTokens —— 看板要的是
+  // 「这批筛选下的全部流量」，与门槛无关（门槛只作用在明细列表上）。
+  function queryTraffic(opts) {
+    const o = opts && typeof opts === "object" ? opts : {};
+    const d = open();
+    const { where, params } = buildWhere(o);
+    const clause = where.length ? " WHERE " + where.join(" AND ") : "";
+    const sums = TRAFFIC_KEYS
+      .map((k) => `COALESCE(SUM(COALESCE(${TRAFFIC_COL[k]}, 0)), 0) AS ${TRAFFIC_COL[k]}`)
+      .join(", ");
+    const rows = d.prepare("SELECT day, " + sums + " FROM turns" + clause + " GROUP BY day").all(...params);
+    const total = zeroTraffic();
+    const byDay = [];
+    for (const r of rows) {
+      const t = { day: String(r.day ?? "") };
+      for (const k of TRAFFIC_KEYS) { t[k] = Number(r[TRAFFIC_COL[k]]) || 0; total[k] += t[k]; }
+      byDay.push(t);
+    }
+    return { total, byDay };
   }
 
   function close() {
@@ -291,7 +335,7 @@ export function createSqliteTurnsStore({ DatabaseSync, file, log = () => {} }) {
     db = null;
   }
 
-  return { open, replaceSession, removeSession, rebuild, apply, count, backfill, query, queryTurnSizes, close };
+  return { open, replaceSession, removeSession, rebuild, apply, count, backfill, query, queryTurnSizes, queryTraffic, close };
 }
 
 // 查询入口（工单约定的签名）。store 缺失时退化成空结果，调用方不必先判空。
@@ -306,6 +350,12 @@ export function queryTurnSizes(store, opts) {
   return store.queryTurnSizes(opts);
 }
 
+// 流量汇总（按天）。没 store 时给全 0 与空天表，调用方不必先判空。
+export function queryTraffic(store, opts) {
+  if (!store || typeof store.queryTraffic !== "function") return { total: zeroTraffic(), byDay: [] };
+  return store.queryTraffic(opts);
+}
+
 // 驱动拿不到时返回 null，调用方退化到「不落 turns 表」，功能不受影响。
 export function openTurnsStore({ file, log = () => {} } = {}) {
   const DatabaseSync = loadSqliteDriver();
@@ -318,4 +368,4 @@ export function openTurnsStore({ file, log = () => {} } = {}) {
   }
 }
 
-export default { createSqliteTurnsStore, queryTurns, queryTurnSizes, openTurnsStore, turnRowsFor };
+export default { createSqliteTurnsStore, queryTurns, queryTurnSizes, queryTraffic, openTurnsStore, turnRowsFor };

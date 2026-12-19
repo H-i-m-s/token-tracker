@@ -1,6 +1,6 @@
 import { resolveHanaHome, readTextFile } from "../services/platform.js";
 import { buildVisualAnalytics } from "../services/visual-analytics.js";
-import { queryTurns, queryTurnSizes } from "../services/turns-store.js";
+import { queryTurns, queryTurnSizes, queryTraffic } from "../services/turns-store.js";
 import { readTurnCalls } from "../services/turn-calls.js";
 import { loadLedger } from "../services/ledger-source.js";
 import fs from "node:fs";
@@ -1052,6 +1052,64 @@ function collectDetails({ cache, sessions, sessionKeys, dateFilter, dayFrom, day
   };
 }
 
+// ── 流量（上传 / 下载字节）──
+// 四个原始分量（字节）+ 三个派生合计。没有流量的旧数据一律 0，不给 null。
+// 口径与 UI 约定：upload = upText + upImage，download = downText + downMedia，total = upload + download。
+const TRAFFIC_FIELDS = ["upText", "upImage", "downText", "downMedia"];
+function shapeTraffic(t) {
+  const upText = Number(t?.upText) || 0, upImage = Number(t?.upImage) || 0;
+  const downText = Number(t?.downText) || 0, downMedia = Number(t?.downMedia) || 0;
+  const upload = upText + upImage, download = downText + downMedia;
+  return { upText, upImage, downText, downMedia, upload, download, total: upload + download };
+}
+function sumTrafficInto(acc, t) {
+  for (const k of TRAFFIC_FIELDS) acc[k] += Number(t?.[k]) || 0;
+}
+
+// 当前请求（range + 四个筛选）下的流量合计与按天流量。
+// 走 turns 表：每行带着 agent/type/provider/model/day，模型与供应商筛选才筛得动
+//（会话上的 dailyBreakdown 只有整天合计，切不开模型）。表不在 / 表空时退回内存的
+// conversations（每轮已带流量字段），筛选口径与 collectDetails 的回落路一致。
+function collectTraffic({ sessions, dateFilter, filters, turnsStore, dayFrom, dayTo, today }) {
+  const total = { upText: 0, upImage: 0, downText: 0, downMedia: 0 };
+  const byDay = new Map();
+  const addDay = (day, t) => {
+    if (!day) return;
+    if (!byDay.has(day)) byDay.set(day, { upText: 0, upImage: 0, downText: 0, downMedia: 0 });
+    sumTrafficInto(byDay.get(day), t);
+  };
+
+  let useTable = false;
+  if (turnsStore && typeof turnsStore.queryTraffic === "function") {
+    try { useTable = turnsStore.count() > 0; } catch { useTable = false; }
+  }
+  if (useTable) {
+    // 筛选列原样交给 turns-store（与明细的 SQL 路同一份 where）：from/to 是 day 端点，四个筛选已归一为 string[]。
+    const res = queryTraffic(turnsStore, {
+      from: dayFrom || "", to: dayTo || "",
+      agent: filters.agent, model: filters.model, provider: filters.provider, type: filters.type,
+    });
+    sumTrafficInto(total, res.total);
+    for (const r of res.byDay) addDay(r.day, r);
+  } else {
+    const fModel = asList(filters.model);
+    const fProvider = asList(filters.provider);
+    for (const s of sessions) {
+      for (const c of s.conversations || []) {
+        if (fModel.length && !fModel.includes(c.model)) continue;
+        if (fProvider.length && !fProvider.includes(c.provider)) continue;
+        const timestamp = c.time ? new Date(c.time) : null;
+        const day = timestamp && Number.isFinite(timestamp.getTime()) ? CN_DAY.format(timestamp) : "";
+        if (dateFilter && (!day || !dateFilter(day))) continue;
+        const t = { upText: c.upText, upImage: c.upImage, downText: c.downText, downMedia: c.downMedia };
+        sumTrafficInto(total, t);
+        addDay(day, t);
+      }
+    }
+  }
+  return { total: shapeTraffic(total), today: shapeTraffic(byDay.get(today)), byDay };
+}
+
 /**
  * @param {object|null} priceTable 已读好的价格表。由 _buildDashboardData 传入，
  *   避免同一请求内重复读盘。省略时（测试、单独调用）自己读一份作兵底。
@@ -1182,7 +1240,11 @@ function build(cache, range = "all", filters = {}, fxRate = null, turnsStore = n
 
   const agents = Object.entries(agentMap).map(([id, d]) => ({ id, ...d })).sort((a, b) => b.totalTokens - a.totalTokens);
   const models = Object.entries(modelMap).map(([id, d]) => ({ id, ...d })).sort((a, b) => (b.input + b.output + (b.cacheRead || 0)) - (a.input + a.output + (a.cacheRead || 0)));
-  const daily = Object.keys(dailyMap).sort().map(d => ({ date: d, totalTokens: dailyMap[d].totalTokens, desktop: dailyMap[d].desktop, channel: dailyMap[d].channel, bridge: dailyMap[d].bridge, background: dailyMap[d].background, sub: dailyMap[d].sub, ledger: dailyMap[d].ledger, cacheRead: dailyMap[d].cacheRead, assistantCount: dailyMap[d].assistantCount }));
+  // 流量：当前 range + 四个筛选下的上传 / 下载字节（表路优先，表不在退回内存）。
+  // 与上面的 token 合计取的是同一批轮次（同一套 range / 筛选）。
+  const traffic = collectTraffic({ sessions, dateFilter, filters, turnsStore, dayFrom, dayTo, today: cnToday() });
+  // daily 的日期集合与排序不变（仍取 dailyBreakdown），每行补上当天流量；没流量的日期给全 0。
+  const daily = Object.keys(dailyMap).sort().map(d => ({ date: d, totalTokens: dailyMap[d].totalTokens, desktop: dailyMap[d].desktop, channel: dailyMap[d].channel, bridge: dailyMap[d].bridge, background: dailyMap[d].background, sub: dailyMap[d].sub, ledger: dailyMap[d].ledger, cacheRead: dailyMap[d].cacheRead, assistantCount: dailyMap[d].assistantCount, traffic: shapeTraffic(traffic.byDay.get(d)) }));
 
   // ── 按小时汇总（今日或自定义单天） ──
   let hourly = null;
@@ -1355,6 +1417,9 @@ function build(cache, range = "all", filters = {}, fxRate = null, turnsStore = n
       fxRate: fxRate || null,
       excludedTokens: Math.max(0, sums.totalTokens - (details?.sumTokens || 0)),
       excludedLedgerTokens: sums.totalLedger || 0,
+      // 流量合计（字节）：与上面 token 合计同一套 range + 筛选。today 是同一范围里
+      // 日期为今天（cnToday，Asia/Shanghai）的那一份；今天不在范围内时为全 0。
+      traffic: { ...traffic.total, today: traffic.today },
     },
     agents, models, modelOptions, providers: allProviderList, daily, hourly,
     // 明细改成服务端分页：只发当前页，行数组编码 + 列名（前端 decodeRows 解回对象）。

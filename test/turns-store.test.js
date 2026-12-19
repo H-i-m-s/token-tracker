@@ -67,6 +67,8 @@ function brute(sessions, opts = {}) {
         output: c.outTokens == null ? null : Number(c.outTokens) || 0,
         cacheRead: c.cacheRead == null ? null : Number(c.cacheRead) || 0,
         calls: c.msgCount == null ? null : Number(c.msgCount) || 0,
+        upText: Number(c.upText) || 0, upImage: Number(c.upImage) || 0,
+        downText: Number(c.downText) || 0, downMedia: Number(c.downMedia) || 0,
       });
     }
   }

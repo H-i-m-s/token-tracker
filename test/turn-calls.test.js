@@ -46,16 +46,21 @@ test("正常一轮：多条调用逐项对（合计、逐条、间隔、elapsed�
   assert.equal(t.truncated, false);
   assert.equal(t.callList.length, 2);
   // 逐条：单条 input 是「未命中」，totalTokens = input+output+cacheRead
+  // 这些合成行没有 entry id，算不出流量：traffic 给全 0，不拿相邻调用的数字充数。
+  const ZERO_CALL_TRAFFIC = { upText: 0, upImage: 0, downText: 0, upload: 0, download: 0 };
   assert.deepEqual(t.callList[0], {
     time: "2026-09-30T12:00:05.000Z", model: "A", provider: "P",
     input: 1000, output: 200, cacheRead: 5000, cacheWrite: 800, reasoning: 50,
     totalTokens: 6200, failed: false, gapMs: 5000,     // 距上一条（user）
+    traffic: ZERO_CALL_TRAFFIC,
   });
   assert.deepEqual(t.callList[1], {
     time: "2026-09-30T12:00:12.000Z", model: "A", provider: "P",
     input: 500, output: 100, cacheRead: 9000, cacheWrite: 0, reasoning: 20,
     totalTokens: 9600, failed: false, gapMs: 7000,     // 距上一条 assistant
+    traffic: ZERO_CALL_TRAFFIC,
   });
+  assert.deepEqual(t.traffic, { upText: 0, upImage: 0, downText: 0, downMedia: 0, upload: 0, download: 0 });
 });
 
 test("失败调用：不计入合计，但要进 callList 并标 failed，failedCalls 单独计", () => {
