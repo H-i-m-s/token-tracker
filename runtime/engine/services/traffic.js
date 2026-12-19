@@ -185,17 +185,6 @@ function tokVal(v) {
   return 0;
 }
 
-// system 消息的 sections + toolsAdded 按文件合计一次，加到每次调用上传里。
-function systemBytes(entries) {
-  let total = 0;
-  for (const e of entries) {
-    if (!e || e.type !== "message" || e.message?.role !== "system") continue;
-    total += jsonBytes(e.message.sections);
-    total += jsonBytes(e.message.toolsAdded);
-  }
-  return total;
-}
-
 function defaultFileSize(filePath) {
   try {
     const st = fs.statSync(filePath);
@@ -203,6 +192,212 @@ function defaultFileSize(filePath) {
   } catch {
     return 0;
   }
+}
+
+/**
+ * 增量累加器：按会话文件行序 add(entry)，只保留轻量索引，finish() 产出与
+ * 旧 computeSessionTraffic 同形状的 { byCall, media }。
+ *
+ * @param {{ getFileSize?: (filePath: string) => number }} [options]
+ * @returns {{
+ *   add: (entry: object) => void,
+ *   finish: () => {
+ *     byCall: Map<string, { upText: number, upImage: number, downText: number, failed?: true }>,
+ *     media: Map<string, number>,
+ *   },
+ * }}
+ */
+export function createSessionTrafficAccumulator(options = {}) {
+  const getFileSize = typeof options.getFileSize === "function" ? options.getFileSize : defaultFileSize;
+  // fileSize 的缓存只活在一次 finish 里：同一个文件路径可能在不同回执中重复列出。
+  let sizeCache = null;
+
+  let sysBytes = 0;
+  // id → 轻量节点：只留 type / parentId / 代表对象字节 / compaction 摘要信息。
+  // 同一文件里 id 重复时以先出现的为准（与旧实现 byId 一致），不抛错。
+  const byId = new Map();
+  // 每次调用（含失败尝试）的轻量描述，按文件行序；finish 时沿 parentId 算上下文。
+  const calls = [];
+  // 生成媒体回执：只留 id 与列出文件的路径，finish 时读大小。
+  const mediaEntries = [];
+  let finished = null;
+
+  function add(e) {
+    if (!e || typeof e !== "object") return;
+
+    // system 消息的 sections + toolsAdded 按文件合计一次，加到每次调用上传里。
+    if (e.type === "message" && e.message && e.message.role === "system") {
+      sysBytes += jsonBytes(e.message.sections);
+      sysBytes += jsonBytes(e.message.toolsAdded);
+    }
+
+    if (e.id != null && !byId.has(e.id)) {
+      const node = { type: e.type, parentId: e.parentId, text: 0, image: 0 };
+      if (e.type === "message") {
+        const b = messageBytes(e);
+        node.text = b.text;
+        node.image = b.image;
+      } else if (e.type === "compaction") {
+        node.summaryBytes = utf8Bytes(e.summary);
+        node.firstKeptEntryId = e.firstKeptEntryId;
+      }
+      byId.set(e.id, node);
+    }
+
+    if (e.type === "message" && e.message && e.message.role === "assistant" && e.id != null) {
+      const m = e.message;
+      const failed = m.stopReason === "error" || m.isError === true || !!m.errorMessage;
+      if (m.usage || failed) {
+        // 流式响应按帧收：外壳按输出 token 数（reasoning 可能已含在 output 里，取大值避免漏帧）。
+        const output = m.usage ? Math.max(tokVal(m.usage.output), tokVal(m.usage.reasoning)) : 0;
+        calls.push({
+          id: e.id,
+          parentId: e.parentId,
+          contentBytes: contentTextBytes(m.content),
+          output,
+          failed,
+        });
+      }
+    }
+
+    if (e.type === "custom" && e.customType === "hana-deferred-result" && e.id != null) {
+      const d = e.data;
+      if (!d || d.status !== "success" || !MEDIA_TYPES.has(d.type)) return;
+      const files = d.result?.sessionFiles;
+      if (!Array.isArray(files)) return;
+      const paths = [];
+      for (const item of files) {
+        paths.push(item && typeof item === "object" ? item.filePath : null);
+      }
+      mediaEntries.push({ id: e.id, paths });
+    }
+  }
+
+  function fileSize(fp) {
+    if (typeof fp !== "string" || !fp) return 0;
+    if (sizeCache.has(fp)) return sizeCache.get(fp);
+    let n = 0;
+    try {
+      n = Number(getFileSize(fp));
+    } catch {
+      n = 0;
+    }
+    if (!Number.isFinite(n) || n <= 0) n = 0;
+    sizeCache.set(fp, n);
+    return n;
+  }
+
+  function finalize() {
+    // 节点 id → 从它往上走到上下文边界为止的累计字节（含它自己）。
+    const memo = new Map();
+
+    // 压缩保留的尾部：从 compaction.parentId 往上走到 firstKeptEntryId（含），
+    // 只数这一段里的 message；找不到 firstKeptEntryId 返回 null。
+    function tailBytes(startId, keptId) {
+      if (startId == null || keptId == null) return null;
+      let text = 0;
+      let image = 0;
+      let cur = startId;
+      const seen = new Set();
+      while (cur != null && byId.has(cur) && !seen.has(cur)) {
+        seen.add(cur);
+        const node = byId.get(cur);
+        if (node.type === "message") {
+          text += node.text;
+          image += node.image;
+        }
+        if (cur === keptId) return { text, image };
+        cur = node.parentId;
+      }
+      return null;
+    }
+
+    function compactionBytes(comp) {
+      let text = comp.summaryBytes;
+      let image = 0;
+      const kept = comp.firstKeptEntryId;
+      if (kept != null) {
+        const tail = tailBytes(comp.parentId, kept);
+        if (tail) {
+          text += tail.text;
+          image += tail.image;
+        }
+      }
+      return { text, image };
+    }
+
+    // 从 startId 开始沿 parentId 往上累计，迭代展开 + 记忆化；遇环截断。
+    function contextFrom(startId) {
+      if (startId == null || !byId.has(startId)) return ZERO;
+      if (memo.has(startId)) return memo.get(startId);
+
+      const path = [];
+      const onPath = new Set();
+      let base = ZERO;
+      let cur = startId;
+      while (cur != null && byId.has(cur)) {
+        if (memo.has(cur)) {
+          base = memo.get(cur);
+          break;
+        }
+        if (onPath.has(cur)) {
+          base = ZERO;
+          break;
+        }
+        const node = byId.get(cur);
+        if (node.type === "compaction") {
+          base = compactionBytes(node);
+          memo.set(cur, base);
+          break;
+        }
+        onPath.add(cur);
+        path.push(cur);
+        cur = node.parentId;
+      }
+
+      let acc = base;
+      for (let i = path.length - 1; i >= 0; i--) {
+        const id = path[i];
+        const node = byId.get(id);
+        const c = node.type === "message" ? node : ZERO;
+        acc = { text: acc.text + c.text, image: acc.image + c.image };
+        memo.set(id, acc);
+      }
+      return memo.get(startId) ?? ZERO;
+    }
+
+    // 每次调用（含失败尝试）：assistant、有效调用必须有 usage，失败尝试没有 usage 也计入。
+    // 上下文从它自己的 parentId 起算，它自己的正文属于这次下载。
+    const byCall = new Map();
+    for (const c of calls) {
+      const ctx = contextFrom(c.parentId);
+      const value = {
+        upText: Math.round(sysBytes + UNLOGGED_SYSTEM_BYTES + ctx.text),
+        upImage: Math.round(ctx.image),
+        downText: Math.round(c.contentBytes + c.output * SSE_ENVELOPE_BYTES_PER_TOKEN),
+      };
+      if (c.failed) value.failed = true;
+      byCall.set(c.id, value);
+    }
+
+    // 生成媒体回执：成功、是媒体类、列出 sessionFiles；文件大小由回调给，读不到算 0。
+    const media = new Map();
+    sizeCache = new Map();
+    for (const rec of mediaEntries) {
+      let total = 0;
+      for (const fp of rec.paths) total += fileSize(fp);
+      if (total > 0) media.set(rec.id, Math.round(total));
+    }
+
+    return { byCall, media };
+  }
+
+  function finish() {
+    if (!finished) finished = finalize();
+    return finished;
+  }
+
+  return { add, finish };
 }
 
 /**
@@ -215,160 +410,9 @@ function defaultFileSize(filePath) {
  */
 export function computeSessionTraffic(entries, options = {}) {
   const list = Array.isArray(entries) ? entries : [];
-  const getFileSize = typeof options.getFileSize === "function" ? options.getFileSize : defaultFileSize;
-
-  // 先建 id 索引：同一文件里 id 重复时以先出现的为准，不抛错。
-  const byId = new Map();
-  for (const e of list) {
-    if (!e || typeof e !== "object" || e.id == null) continue;
-    if (!byId.has(e.id)) byId.set(e.id, e);
-  }
-
-  const sysBytes = systemBytes(list);
-
-  // 同一条 message 可能在「主链」和「压缩保留尾部」里各被算一次，字节只数一遍。
-  const bytesCache = new WeakMap();
-  const msgBytes = (entry) => {
-    let c = bytesCache.get(entry);
-    if (!c) {
-      c = messageBytes(entry);
-      bytesCache.set(entry, c);
-    }
-    return c;
-  };
-
-  // 节点 id → 从它往上走到上下文边界为止的累计字节（含它自己）。
-  const memo = new Map();
-
-  // 压缩保留的尾部：从 compaction.parentId 往上走到 firstKeptEntryId（含），
-  // 只数这一段里的 message；找不到 firstKeptEntryId 返回 null。
-  function tailBytes(startId, keptId) {
-    if (startId == null || keptId == null) return null;
-    let text = 0;
-    let image = 0;
-    let cur = startId;
-    const seen = new Set();
-    while (cur != null && byId.has(cur) && !seen.has(cur)) {
-      seen.add(cur);
-      const node = byId.get(cur);
-      if (node.type === "message") {
-        const b = msgBytes(node);
-        text += b.text;
-        image += b.image;
-      }
-      if (cur === keptId) return { text, image };
-      cur = node.parentId;
-    }
-    return null;
-  }
-
-  function compactionBytes(comp) {
-    let text = utf8Bytes(comp.summary);
-    let image = 0;
-    const kept = comp.firstKeptEntryId;
-    if (kept != null) {
-      const tail = tailBytes(comp.parentId, kept);
-      if (tail) {
-        text += tail.text;
-        image += tail.image;
-      }
-    }
-    return { text, image };
-  }
-
-  // 从 startId 开始沿 parentId 往上累计，迭代展开 + 记忆化；遇环截断。
-  function contextFrom(startId) {
-    if (startId == null || !byId.has(startId)) return ZERO;
-    if (memo.has(startId)) return memo.get(startId);
-
-    const path = [];
-    const onPath = new Set();
-    let base = ZERO;
-    let cur = startId;
-    while (cur != null && byId.has(cur)) {
-      if (memo.has(cur)) {
-        base = memo.get(cur);
-        break;
-      }
-      if (onPath.has(cur)) {
-        base = ZERO;
-        break;
-      }
-      const node = byId.get(cur);
-      if (node.type === "compaction") {
-        base = compactionBytes(node);
-        memo.set(cur, base);
-        break;
-      }
-      onPath.add(cur);
-      path.push(cur);
-      cur = node.parentId;
-    }
-
-    let acc = base;
-    for (let i = path.length - 1; i >= 0; i--) {
-      const id = path[i];
-      const node = byId.get(id);
-      const c = node.type === "message" ? msgBytes(node) : ZERO;
-      acc = { text: acc.text + c.text, image: acc.image + c.image };
-      memo.set(id, acc);
-    }
-    return memo.get(startId) ?? ZERO;
-  }
-
-  // 每次调用（含失败尝试）：assistant、有效调用必须有 usage，失败尝试没有 usage 也计入。
-  // 上下文从它自己的 parentId 起算，它自己的正文属于这次下载。
-  const byCall = new Map();
-  for (const e of list) {
-    if (!e || e.type !== "message" || !e.message || e.message.role !== "assistant") continue;
-    if (e.id == null) continue;
-    const m = e.message;
-    const failed = m.stopReason === "error" || m.isError === true || !!m.errorMessage;
-    if (!m.usage && !failed) continue;
-    const ctx = contextFrom(e.parentId);
-    const content = contentTextBytes(m.content);
-    // 流式响应按帧收：外壳按输出 token 数（reasoning 可能已含在 output 里，取大值避免漏帧）。
-    const output = m.usage ? Math.max(tokVal(m.usage.output), tokVal(m.usage.reasoning)) : 0;
-    const value = {
-      upText: Math.round(sysBytes + UNLOGGED_SYSTEM_BYTES + ctx.text),
-      upImage: Math.round(ctx.image),
-      downText: Math.round(content + output * SSE_ENVELOPE_BYTES_PER_TOKEN),
-    };
-    if (failed) value.failed = true;
-    byCall.set(e.id, value);
-  }
-
-  // 生成媒体回执：成功、是媒体类、列出 sessionFiles；文件大小由回调给，读不到算 0。
-  const media = new Map();
-  const sizeCache = new Map();
-  const fileSize = (fp) => {
-    if (typeof fp !== "string" || !fp) return 0;
-    if (sizeCache.has(fp)) return sizeCache.get(fp);
-    let n = 0;
-    try {
-      n = Number(getFileSize(fp));
-    } catch {
-      n = 0;
-    }
-    if (!Number.isFinite(n) || n <= 0) n = 0;
-    sizeCache.set(fp, n);
-    return n;
-  };
-  for (const e of list) {
-    if (!e || e.type !== "custom" || e.customType !== "hana-deferred-result") continue;
-    if (e.id == null) continue;
-    const d = e.data;
-    if (!d || d.status !== "success" || !MEDIA_TYPES.has(d.type)) continue;
-    const files = d.result?.sessionFiles;
-    if (!Array.isArray(files)) continue;
-    let total = 0;
-    for (const item of files) {
-      total += fileSize(item && typeof item === "object" ? item.filePath : null);
-    }
-    if (total > 0) media.set(e.id, Math.round(total));
-  }
-
-  return { byCall, media };
+  const acc = createSessionTrafficAccumulator(options);
+  for (const e of list) acc.add(e);
+  return acc.finish();
 }
 
-export default { computeSessionTraffic };
+export default { computeSessionTraffic, createSessionTrafficAccumulator };
