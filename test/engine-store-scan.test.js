@@ -38,6 +38,7 @@ fs.utimesSync(fileB, tB, tB);
 
 const { default: Engine } = await import("../runtime/engine/index.js");
 const { loadSqliteDriver } = await import("../runtime/engine/services/cache-store.js");
+const { hashSessionKey } = await import("../runtime/engine/services/usage-schema.js");
 const hasSqlite = !!loadSqliteDriver();
 const log = { info() {}, warn() {}, error() {} };
 
@@ -63,8 +64,9 @@ test("首次全量写 calls/turns/entry_claims；增量只动改过的文件", {
     assert.equal(count("SELECT COUNT(*) AS n FROM turns"), 2);
     assert.equal(count("SELECT COUNT(*) AS n FROM calls"), 2);
     assert.equal(count("SELECT COUNT(*) AS n FROM entry_claims"), 4, "两个会话各两条 message entry 的认领");
-    const claimsA = db.prepare("SELECT entry_id FROM entry_claims WHERE session_key = ? ORDER BY entry_id").all(KEY_A).map((r) => r.entry_id);
-    assert.deepEqual(claimsA, ["a-a1", "a-u1"], "认领按会话归属");
+    const claimsA = db.prepare("SELECT entry_id FROM entry_claims WHERE owner = ? ORDER BY entry_id").all(hashSessionKey(KEY_A)).map((r) => r.entry_id);
+    assert.deepEqual(claimsA, ["a-a1", "a-u1"], "认领按会话归属（owner = session_key 指纹）");
+    assert.equal(count("SELECT COUNT(DISTINCT owner) AS n FROM entry_claims"), 2, "两个会话两个 owner");
     assert.equal(Number(db.prepare("SELECT total FROM turns WHERE session_key = ? AND seq = 1").get(KEY_A).total), 110);
     assert.equal(Number(db.prepare("SELECT total FROM turns WHERE session_key = ? AND seq = 1").get(KEY_B).total), 210);
     const callA = db.prepare("SELECT * FROM calls WHERE session_key = ?").get(KEY_A);
@@ -90,7 +92,7 @@ test("首次全量写 calls/turns/entry_claims；增量只动改过的文件", {
     assert.equal(rowB1.mtime, rowB0.mtime, "B 没改，登记不动");
     assert.equal(rowB1.updatedAt, rowB0.updatedAt, "B 没改，连更新时间都不会被重写");
     assert.equal(Number(db.prepare("SELECT total FROM turns WHERE session_key = ? AND seq = 1").get(KEY_B).total), 210, "B 的轮次保持原样");
-    const claimsA2 = db.prepare("SELECT entry_id FROM entry_claims WHERE session_key = ? ORDER BY entry_id").all(KEY_A).map((r) => r.entry_id);
+    const claimsA2 = db.prepare("SELECT entry_id FROM entry_claims WHERE owner = ? ORDER BY entry_id").all(hashSessionKey(KEY_A)).map((r) => r.entry_id);
     assert.deepEqual(claimsA2, ["a2-a1", "a2-u1"], "A 重扫后旧认领被退回、新认领写入");
     assert.equal(count("SELECT COUNT(*) AS n FROM entry_claims"), 4, "B 的认领未受影响");
   } finally {

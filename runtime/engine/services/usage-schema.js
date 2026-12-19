@@ -10,7 +10,22 @@
 import fs from "node:fs";
 import path from "node:path";
 
-export const SCHEMA_VERSION = 1;
+export const SCHEMA_VERSION = 2;
+
+// session_key → 53 位稳定指纹（同一套双散列口径见 entry-owner.js 的 hashEntryId）。
+// 空 / null 按 "" 算：归属表不再存 session_key 原文（40 万行重复 87 字符太贵）。
+export function hashSessionKey(key) {
+  const s = key == null ? "" : String(key);
+  let h1 = 0x811c9dc5;
+  let h2 = 0x9e3779b9;
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charCodeAt(i);
+    h1 = Math.imul(h1 ^ c, 0x01000193) >>> 0;
+    h2 = Math.imul(h2 ^ c, 0x85ebca6b) >>> 0;
+  }
+  // h1 最大 4294967295，乘以 2^21 得 9.007e15，仍小于 2^53 = 9.0072e15，整数不丢精度。
+  return h1 * 0x200000 + (h2 & 0x1fffff);
+}
 
 export const SCHEMA_SQL = [
   `CREATE TABLE IF NOT EXISTS meta (
@@ -90,10 +105,7 @@ export const SCHEMA_SQL = [
      cost REAL NOT NULL DEFAULT 0,
      PRIMARY KEY (session_key, call_no)
    )`,
-  `CREATE INDEX IF NOT EXISTS calls_entry ON calls(entry_id)`,
   `CREATE INDEX IF NOT EXISTS calls_day ON calls(day)`,
-  `CREATE INDEX IF NOT EXISTS calls_at ON calls(at)`,
-  `CREATE INDEX IF NOT EXISTS calls_turn ON calls(session_key, turn_no)`,
   `CREATE TABLE IF NOT EXISTS ledger_entries (
      rid TEXT PRIMARY KEY,
      at TEXT NOT NULL,
@@ -122,9 +134,9 @@ export const SCHEMA_SQL = [
   `CREATE INDEX IF NOT EXISTS ledger_provider ON ledger_entries(provider)`,
   `CREATE TABLE IF NOT EXISTS entry_claims (
      entry_id TEXT PRIMARY KEY,
-     session_key TEXT NOT NULL
+     owner INTEGER NOT NULL
    ) WITHOUT ROWID`,
-  `CREATE INDEX IF NOT EXISTS entry_claims_session ON entry_claims(session_key)`,
+  `CREATE INDEX IF NOT EXISTS entry_claims_owner ON entry_claims(owner)`,
   // scan_log 与 services/scan-log-store.js 的 SCHEMA 同构：那份 SCHEMA 没导出，本单又不改现有模块，
   // 所以在这里再建一遍（scan-log-store 后续会直接打开新库）。改那边时必须同步这里。
   `CREATE TABLE IF NOT EXISTS scan_log (
@@ -153,15 +165,75 @@ export function configureDatabase(db) {
 
 export function applySchema(db) {
   for (const sql of SCHEMA_SQL) db.exec(sql);
-  // 新库第一次建表时盖上版本号；已有版本不覆盖（将来的升级步骤自己按版本判断）。
+  // 新库第一次建表时盖上版本号；已有版本不覆盖（升级步骤自己按版本判断）。
   db.prepare("INSERT OR IGNORE INTO meta (key, value) VALUES ('schema_version', ?)").run(JSON.stringify(SCHEMA_VERSION));
 }
 
-// 建库（父目录不存在则创建）并建表。store 与迁移器共用这一个入口，PRAGMA 与表结构不会两样。
-export function openDatabase(DatabaseSync, file) {
+function readSchemaVersion(db) {
+  try {
+    const row = db.prepare("SELECT value FROM meta WHERE key = 'schema_version'").get();
+    if (!row) return null;
+    const n = Number(JSON.parse(row.value));
+    return Number.isFinite(n) ? n : null;
+  } catch {
+    return null;
+  }
+}
+
+function tableColumns(db, table) {
+  try {
+    return new Set(db.prepare("PRAGMA table_info(" + table + ")").all().map((r) => String(r.name)));
+  } catch {
+    return new Set();
+  }
+}
+
+/**
+ * v1 → v2：entry_claims 改存 owner 指纹，并去掉三个没人用的 calls 索引。
+ * 单事务完成；任何一步失败回滚且不把 schema_version 写成 2。提交后 checkpoint + VACUUM 收回页。
+ * @returns {number} 迁移的 entry_claims 行数
+ */
+export function migrateSchemaV1ToV2(db, log = () => {}) {
+  let rows = 0;
+  db.exec("BEGIN");
+  try {
+    db.exec("DROP TABLE IF EXISTS entry_claims_v2");
+    db.exec("CREATE TABLE entry_claims_v2 (entry_id TEXT PRIMARY KEY, owner INTEGER NOT NULL) WITHOUT ROWID");
+    const ins = db.prepare("INSERT OR IGNORE INTO entry_claims_v2 (entry_id, owner) VALUES (?, ?)");
+    for (const row of db.prepare("SELECT entry_id, session_key FROM entry_claims").iterate()) {
+      ins.run(String(row.entry_id), hashSessionKey(row.session_key));
+      rows += 1;
+    }
+    db.exec("DROP TABLE entry_claims");
+    db.exec("ALTER TABLE entry_claims_v2 RENAME TO entry_claims");
+    db.exec("CREATE INDEX IF NOT EXISTS entry_claims_owner ON entry_claims(owner)");
+    db.exec("DROP INDEX IF EXISTS entry_claims_session");
+    db.exec("DROP INDEX IF EXISTS calls_entry");
+    db.exec("DROP INDEX IF EXISTS calls_at");
+    db.exec("DROP INDEX IF EXISTS calls_turn");
+    db.prepare(META_SET_SQL).run("schema_version", JSON.stringify(SCHEMA_VERSION));
+    db.exec("COMMIT");
+  } catch (e) {
+    try { db.exec("ROLLBACK"); } catch {}
+    throw e;
+  }
+  log?.info?.("[token-tracker] usage.sqlite schema 升级 1 → 2：entry_claims " + rows + " 行改存 owner 指纹，旧索引已清理");
+  try { db.exec("PRAGMA wal_checkpoint(TRUNCATE)"); } catch {}
+  try { db.exec("VACUUM"); } catch (e) {
+    log?.warn?.("[token-tracker] usage.sqlite VACUUM 失败（不影响使用）：", e?.message || e);
+  }
+  return rows;
+}
+
+// 建库（父目录不存在则创建）并建表；已有 v1 库在这里一次性升级到 v2。
+export function openDatabase(DatabaseSync, file, log = () => {}) {
   fs.mkdirSync(path.dirname(file), { recursive: true });
   const db = new DatabaseSync(file);
   configureDatabase(db);
+  const version = readSchemaVersion(db);
+  if (version === 1) {
+    migrateSchemaV1ToV2(db, log);
+  }
   applySchema(db);
   return db;
 }
@@ -388,6 +460,7 @@ export function ledgerValues(row) {
 export default {
   SCHEMA_VERSION, SCHEMA_SQL, META_GET_SQL, META_SET_SQL,
   configureDatabase, applySchema, openDatabase, readMeta, writeMeta,
+  hashSessionKey, migrateSchemaV1ToV2,
   localDay, localHour,
   SESSION_FILE_COLS, SESSION_FILE_INSERT_SQL, sessionFileValues,
   TURN_COLS, TURN_INSERT_SQL, turnValues,

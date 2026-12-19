@@ -59,7 +59,7 @@ export async function migrateLegacyStore({ legacyCacheFile, legacyArchiveFile, t
   try {
     db = new DatabaseSync(tmp);
     configureDatabase(db);
-    applySchema(db); // 顺带写入 schema_version=1
+    applySchema(db); // 顺带写入 schema_version=2
 
     if (legacyCacheFile && fs.existsSync(legacyCacheFile)) {
       const before = { sessions: stats.sessions, turns: stats.turns, skipped: stats.skipped };

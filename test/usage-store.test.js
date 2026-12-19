@@ -6,6 +6,7 @@ import path from "node:path";
 import crypto from "node:crypto";
 import { openUsageStore } from "../runtime/engine/services/usage-store.js";
 import { migrateLegacyStore } from "../runtime/engine/services/usage-migrate.js";
+import { hashSessionKey } from "../runtime/engine/services/usage-schema.js";
 import { loadSqliteDriver } from "../runtime/engine/services/cache-store.js";
 
 const DatabaseSync = loadSqliteDriver();
@@ -142,12 +143,91 @@ function buildLegacyArchive(file) {
   fs.writeFileSync(file, lines.join("\n") + "\n");
 }
 
+// 手工建一个 v1 结构的 usage.sqlite（entry_claims 存 session_key 原文 + 四个旧索引），
+// 并放少量 session_files / turns / calls / ledger_entries 行，验证升级不动这些数据。
+function buildV1Database(file) {
+  const db = new DatabaseSync(file);
+  try {
+    db.exec("PRAGMA journal_mode = WAL");
+    db.exec(`
+      CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+      CREATE TABLE session_files (
+        key TEXT PRIMARY KEY, agent TEXT NOT NULL, type TEXT NOT NULL, channel TEXT,
+        file_path TEXT NOT NULL, file_name TEXT NOT NULL, mtime REAL NOT NULL, size INTEGER NOT NULL,
+        first_at TEXT, last_at TEXT, title TEXT, message_count INTEGER NOT NULL DEFAULT 0,
+        assistant_count INTEGER NOT NULL DEFAULT 0, skipped_lines INTEGER NOT NULL DEFAULT 0,
+        origin TEXT NOT NULL DEFAULT 'scan', updated_at TEXT
+      );
+      CREATE TABLE turns (
+        session_key TEXT NOT NULL, seq INTEGER NOT NULL, at TEXT NOT NULL, day TEXT NOT NULL,
+        agent TEXT NOT NULL, type TEXT NOT NULL, provider TEXT NOT NULL, model TEXT NOT NULL,
+        total INTEGER NOT NULL, input INTEGER, output INTEGER, cache_read INTEGER, cache_write INTEGER,
+        reasoning INTEGER, calls INTEGER, failed_calls INTEGER NOT NULL DEFAULT 0,
+        up_text INTEGER NOT NULL DEFAULT 0, up_image INTEGER NOT NULL DEFAULT 0,
+        down_text INTEGER NOT NULL DEFAULT 0, down_media INTEGER NOT NULL DEFAULT 0,
+        elapsed_ms INTEGER, origin TEXT NOT NULL DEFAULT 'scan',
+        PRIMARY KEY (session_key, seq)
+      );
+      CREATE INDEX turns_at ON turns(at);
+      CREATE INDEX turns_day ON turns(day);
+      CREATE TABLE calls (
+        session_key TEXT NOT NULL, turn_no INTEGER NOT NULL DEFAULT 0, call_no INTEGER NOT NULL,
+        entry_id TEXT, at TEXT NOT NULL, day TEXT NOT NULL, hour INTEGER, agent TEXT NOT NULL, type TEXT NOT NULL,
+        provider TEXT NOT NULL DEFAULT '', model TEXT NOT NULL DEFAULT '', failed INTEGER NOT NULL DEFAULT 0,
+        has_usage INTEGER NOT NULL DEFAULT 0, input INTEGER NOT NULL DEFAULT 0, output INTEGER NOT NULL DEFAULT 0,
+        cache_read INTEGER NOT NULL DEFAULT 0, cache_write INTEGER NOT NULL DEFAULT 0, reasoning INTEGER NOT NULL DEFAULT 0,
+        total INTEGER NOT NULL DEFAULT 0, up_text INTEGER NOT NULL DEFAULT 0, up_image INTEGER NOT NULL DEFAULT 0,
+        down_text INTEGER NOT NULL DEFAULT 0, gap_ms INTEGER, duration_ms INTEGER, cost REAL NOT NULL DEFAULT 0,
+        PRIMARY KEY (session_key, call_no)
+      );
+      CREATE INDEX calls_entry ON calls(entry_id);
+      CREATE INDEX calls_day ON calls(day);
+      CREATE INDEX calls_at ON calls(at);
+      CREATE INDEX calls_turn ON calls(session_key, turn_no);
+      CREATE TABLE ledger_entries (
+        rid TEXT PRIMARY KEY, at TEXT NOT NULL, ended_at TEXT, day TEXT NOT NULL, hour INTEGER,
+        agent TEXT NOT NULL, model TEXT NOT NULL, provider TEXT NOT NULL DEFAULT '', kind TEXT NOT NULL,
+        subsystem TEXT NOT NULL DEFAULT '', surface TEXT NOT NULL DEFAULT '', conversation_type TEXT NOT NULL DEFAULT '',
+        input INTEGER NOT NULL DEFAULT 0, output INTEGER NOT NULL DEFAULT 0, cache_read INTEGER NOT NULL DEFAULT 0,
+        cache_write INTEGER NOT NULL DEFAULT 0, total INTEGER NOT NULL DEFAULT 0, cost REAL NOT NULL DEFAULT 0,
+        duration_ms REAL NOT NULL DEFAULT 0
+      );
+      CREATE INDEX ledger_kind ON ledger_entries(kind);
+      CREATE INDEX ledger_day ON ledger_entries(day);
+      CREATE INDEX ledger_agent ON ledger_entries(agent);
+      CREATE INDEX ledger_model ON ledger_entries(model);
+      CREATE INDEX ledger_provider ON ledger_entries(provider);
+      CREATE TABLE entry_claims (entry_id TEXT PRIMARY KEY, session_key TEXT NOT NULL) WITHOUT ROWID;
+      CREATE INDEX entry_claims_session ON entry_claims(session_key);
+      CREATE TABLE scan_log (
+        at INTEGER NOT NULL, kind TEXT NOT NULL, ms INTEGER NOT NULL, cpu_user INTEGER NOT NULL,
+        cpu_sys INTEGER NOT NULL, files INTEGER NOT NULL, bytes INTEGER NOT NULL, changed INTEGER NOT NULL
+      );
+      CREATE INDEX scan_log_at ON scan_log(at);
+    `);
+    db.prepare("INSERT INTO meta (key, value) VALUES ('schema_version', ?)").run(JSON.stringify(1));
+    db.prepare("INSERT INTO session_files (key, agent, type, file_path, file_name, mtime, size, origin) VALUES (?,?,?,?,?,?,?,?)")
+      .run("k1", "hanako", "desktop", "/a/k1.jsonl", "k1.jsonl", 100, 10, "scan");
+    db.prepare("INSERT INTO turns (session_key, seq, at, day, agent, type, provider, model, total) VALUES (?,?,?,?,?,?,?,?,?)")
+      .run("k1", 1, "2026-12-01T09:00:00", "2026-12-01", "hanako", "desktop", "p", "m", 100);
+    db.prepare("INSERT INTO calls (session_key, call_no, at, day, agent, type) VALUES (?,?,?,?,?,?)")
+      .run("k1", 1, "2026-12-01T09:00:00", "2026-12-01", "hanako", "desktop");
+    db.prepare("INSERT INTO ledger_entries (rid, at, day, agent, model, kind, total) VALUES (?,?,?,?,?,?,?)")
+      .run("r1", "2026-12-01T09:00:00", "2026-12-01", "hanako", "m", "memory", 50);
+    const ins = db.prepare("INSERT INTO entry_claims (entry_id, session_key) VALUES (?, ?)");
+    ins.run("e1", "hanako::desktop::::s1.jsonl");
+    ins.run("e2", "hanako::desktop::::s1.jsonl");
+    ins.run("e3", "hanako::desktop::::s2.jsonl");
+    ins.run("e4", "");
+  } finally { db.close(); }
+}
+
 // ───────────────────────────── 存储层 ─────────────────────────────
 
-test("新库建表：七张表、索引齐全、schema_version=1、WAL；meta 按 JSON 读写", SKIP, () => {
+test("新库建表：七张表、索引齐全、schema_version=2、WAL；meta 按 JSON 读写", SKIP, () => {
   const file = path.join(tempDir(), "usage.sqlite");
   const store = openUsageStore({ DatabaseSync, file, log });
-  assert.equal(store.getSchemaVersion(), 1);
+  assert.equal(store.getSchemaVersion(), 2);
 
   const tables = all(file, "SELECT name FROM sqlite_master WHERE type = 'table'").map((r) => r.name);
   for (const t of ["meta", "session_files", "turns", "calls", "ledger_entries", "entry_claims", "scan_log"]) {
@@ -155,12 +235,20 @@ test("新库建表：七张表、索引齐全、schema_version=1、WAL；meta �
   }
   const indexes = all(file, "SELECT name FROM sqlite_master WHERE type = 'index'").map((r) => r.name);
   for (const ix of [
-    "turns_at", "turns_day", "calls_entry", "calls_day", "calls_at", "calls_turn",
+    "turns_at", "turns_day", "calls_day",
     "ledger_kind", "ledger_day", "ledger_agent", "ledger_model", "ledger_provider",
-    "entry_claims_session", "scan_log_at",
+    "entry_claims_owner", "scan_log_at",
   ]) {
     assert.ok(indexes.includes(ix), "缺索引 " + ix);
   }
+  for (const gone of ["calls_entry", "calls_at", "calls_turn", "entry_claims_session"]) {
+    assert.ok(!indexes.includes(gone), "v2 不应再有旧索引 " + gone);
+  }
+  // entry_claims：只存 entry_id 与 owner 指纹列
+  const claimCols = all(file, "PRAGMA table_info(entry_claims)");
+  assert.deepEqual(claimCols.map((c) => c.name), ["entry_id", "owner"]);
+  assert.equal(String(claimCols[1].type).toUpperCase(), "INTEGER");
+  assert.equal(Number(claimCols[1].notnull), 1);
   assert.equal(one(file, "PRAGMA journal_mode").journal_mode, "wal");
   assert.deepEqual(
     all(file, "PRAGMA table_info(scan_log)").map((c) => c.name),
@@ -188,7 +276,7 @@ test("新库建表：七张表、索引齐全、schema_version=1、WAL；meta �
 
   // 再打开：幂等、不抛，值还在
   const again = openUsageStore({ DatabaseSync, file, log });
-  assert.equal(again.getSchemaVersion(), 1);
+  assert.equal(again.getSchemaVersion(), 2);
   assert.equal(again.getMeta("last_scan"), "2026-12-19T00:00:00.000Z");
   assert.deepEqual(again.getMeta("agent_names"), { hanako: "小花" });
   assert.equal(again.getMeta("migration_pending"), 1);
@@ -381,6 +469,15 @@ test("entry_claims：重复 claim 返回 false，release 后可再 claim，clear
   assert.equal(store.claimExists(null), false);
   assert.equal(Number(one(file, "SELECT COUNT(*) AS n FROM entry_claims").n), 3);
 
+  // 表里存的是 session_key 指纹（owner 列），不再存原文
+  const ownerRows = all(file, "SELECT entry_id, owner FROM entry_claims ORDER BY entry_id");
+  const ownerOf = new Map(ownerRows.map((r) => [r.entry_id, r.owner]));
+  assert.equal(ownerOf.get("e1"), hashSessionKey("s1"));
+  assert.equal(ownerOf.get("e2"), hashSessionKey("s1"));
+  assert.equal(ownerOf.get("e3"), hashSessionKey("s2"));
+  assert.equal(typeof ownerOf.get("e1"), "number");
+  assert.equal(hashSessionKey(null), hashSessionKey(""), "空/null 按空串算");
+
   assert.equal(store.releaseClaims("s1"), 2, "退回 s1 认领的 e1 / e2");
   assert.equal(store.claimExists("e1"), false);
   assert.equal(store.claimEntry("e1", "s2"), true, "release 之后别的会话可以重新认领");
@@ -393,6 +490,97 @@ test("entry_claims：重复 claim 返回 false，release 后可再 claim，clear
   assert.equal(store.claimExists("e3"), false);
   assert.equal(store.claimEntry("e3", "s1"), true);
   store.close();
+});
+
+test("v1 → v2 升级：entry_claims 改存 owner 指纹、旧索引清理、其余数据原样、幂等", SKIP, () => {
+  const file = path.join(tempDir(), "usage.sqlite");
+  buildV1Database(file);
+  const logs = [];
+  const cap = { info: (...a) => logs.push(a.join(" ")), warn: (...a) => logs.push(a.join(" ")), error() {} };
+  const store = openUsageStore({ DatabaseSync, file, log: cap });
+  try {
+    assert.equal(store.getSchemaVersion(), 2);
+    assert.ok(logs.some((l) => l.includes("schema 升级 1 → 2")), "升级要留日志");
+
+    const cols = all(file, "PRAGMA table_info(entry_claims)");
+    assert.deepEqual(cols.map((c) => c.name), ["entry_id", "owner"], "表结构变成 owner");
+    assert.equal(String(cols[1].type).toUpperCase(), "INTEGER");
+    const idx = all(file, "SELECT name FROM sqlite_master WHERE type = 'index'").map((r) => r.name);
+    assert.ok(idx.includes("entry_claims_owner"), "新索引已建");
+    assert.ok(idx.includes("calls_day"), "calls_day 保留");
+    for (const gone of ["entry_claims_session", "calls_entry", "calls_at", "calls_turn"]) {
+      assert.ok(!idx.includes(gone), "旧索引已删：" + gone);
+    }
+
+    // 旧行指纹正确（含空 session_key 按 "" 算）
+    const rows = all(file, "SELECT entry_id, owner FROM entry_claims ORDER BY entry_id");
+    assert.deepEqual(rows.map((r) => r.entry_id), ["e1", "e2", "e3", "e4"]);
+    const byId = new Map(rows.map((r) => [r.entry_id, r.owner]));
+    assert.equal(byId.get("e1"), hashSessionKey("hanako::desktop::::s1.jsonl"));
+    assert.equal(byId.get("e2"), hashSessionKey("hanako::desktop::::s1.jsonl"));
+    assert.equal(byId.get("e3"), hashSessionKey("hanako::desktop::::s2.jsonl"));
+    assert.equal(byId.get("e4"), hashSessionKey(""));
+    assert.equal(typeof byId.get("e1"), "number");
+
+    // 其余表的数据原样
+    assert.equal(store.getSessionFile("k1").filePath, "/a/k1.jsonl");
+    assert.equal(all(file, "SELECT total FROM turns WHERE session_key = 'k1'")[0].total, 100);
+    assert.equal(all(file, "SELECT COUNT(*) AS n FROM calls")[0].n, 1);
+    assert.equal(store.countLedgerEntries(), 1);
+    assert.equal(all(file, "SELECT rid, total FROM ledger_entries")[0].rid, "r1");
+    store.close();
+
+    // 再打开幂等：版本仍为 2、不重跑升级、行数不变
+    logs.length = 0;
+    const again = openUsageStore({ DatabaseSync, file, log: cap });
+    assert.equal(again.getSchemaVersion(), 2);
+    assert.ok(!logs.some((l) => l.includes("schema 升级")), "第二次打开不重跑升级");
+    assert.equal(all(file, "SELECT COUNT(*) AS n FROM entry_claims")[0].n, 4);
+
+    // 重复 claim / release 语义按指纹生效
+    assert.equal(again.claimExists("e1"), true);
+    assert.equal(again.claimEntry("e1", "other-session"), false, "已认领的不能被别人抢");
+    assert.equal(again.releaseClaims("hanako::desktop::::s1.jsonl"), 2, "按 session_key 指纹释放 s1 的两条");
+    assert.equal(again.claimExists("e1"), false);
+    assert.equal(again.claimExists("e2"), false);
+    assert.equal(again.claimExists("e3"), true, "别的会话不受影响");
+    assert.equal(again.claimEntry("e1", "hanako::desktop::::s2.jsonl"), true);
+    assert.equal(again.releaseClaims(null), 1, "null 按空串指纹释放 e4");
+    assert.equal(all(file, "SELECT COUNT(*) AS n FROM entry_claims")[0].n, 2);
+    again.close();
+  } finally {
+    try { store.close(); } catch {}
+  }
+});
+
+test("v1 → v2 升级失败：整事务回滚，版本号不写 2，旧表与旧数据原样；清障后可升级", SKIP, () => {
+  const file = path.join(tempDir(), "usage.sqlite");
+  buildV1Database(file);
+  // 占住 entry_claims_owner 这个名字（表/索引共用命名空间），让升级里的 CREATE INDEX 失败
+  const sab = new DatabaseSync(file);
+  sab.exec("CREATE TABLE entry_claims_owner (x)");
+  sab.close();
+
+  assert.throws(() => openUsageStore({ DatabaseSync, file, log }));
+  assert.deepEqual(all(file, "PRAGMA table_info(entry_claims)").map((c) => c.name), ["entry_id", "session_key"], "旧表结构未被改坏");
+  assert.equal(one(file, "SELECT value FROM meta WHERE key = 'schema_version'").value, JSON.stringify(1), "版本号仍是 1");
+  assert.equal(all(file, "SELECT COUNT(*) AS n FROM entry_claims")[0].n, 4, "旧行仍在");
+  const idx = all(file, "SELECT name FROM sqlite_master WHERE type = 'index'").map((r) => r.name);
+  assert.ok(idx.includes("entry_claims_session"), "旧索引未被提前删掉");
+  assert.ok(!idx.includes("entry_claims_v2"), "临时表不留痕");
+
+  // 清掉障碍再打开：升级成功
+  const fix = new DatabaseSync(file);
+  fix.exec("DROP TABLE entry_claims_owner");
+  fix.close();
+  const store = openUsageStore({ DatabaseSync, file, log });
+  try {
+    assert.equal(store.getSchemaVersion(), 2);
+    assert.deepEqual(all(file, "PRAGMA table_info(entry_claims)").map((c) => c.name), ["entry_id", "owner"]);
+    assert.equal(all(file, "SELECT COUNT(*) AS n FROM entry_claims")[0].n, 4);
+  } finally {
+    store.close();
+  }
 });
 
 test("ledger_entries：INSERT OR IGNORE 去重、字段映射、day/hour 本地时区、无效时间归 unknown", SKIP, () => {
@@ -500,7 +688,7 @@ test("migrateLegacyStore：sessions / turns / meta / archive 全量迁移，旧�
   assert.deepEqual(leftover(dir, ".migrating"), []);
 
   const store = openUsageStore({ DatabaseSync, file: target, log });
-  assert.equal(store.getSchemaVersion(), 1);
+  assert.equal(store.getSchemaVersion(), 2);
   assert.equal(store.getMeta("migration_pending"), 1);
   assert.equal(store.getMeta("archive_updated_at"), "2026-12-11T22:33:44.000Z", "最后一条 meta 的 updatedAt 为准");
   assert.equal(store.getMeta("last_scan"), "2026-12-10T11:22:33.000Z");
@@ -652,7 +840,7 @@ test("旧 cache 整体读不了：不拦迁移（skippedCache:true），照常�
   assert.deepEqual(leftover(dir, ".migrating"), []);
 
   const store = openUsageStore({ DatabaseSync, file: target, log });
-  assert.equal(store.getSchemaVersion(), 1);
+  assert.equal(store.getSchemaVersion(), 2);
   assert.equal(store.getMeta("migration_pending"), 1);
   assert.equal(store.getMeta("archive_updated_at"), "2026-12-11T22:33:44.000Z");
   assert.deepEqual(store.listSessionFiles(), []);
@@ -701,7 +889,7 @@ test("迁移中断：目标已存在不碰；临时库残留先清再建；写�
   assert.ok(fs.existsSync(targetB));
   assert.deepEqual(leftover(dir, ".migrating"), []);
   const s = openUsageStore({ DatabaseSync, file: targetB, log });
-  assert.equal(s.getSchemaVersion(), 1);
+  assert.equal(s.getSchemaVersion(), 2);
   assert.equal(s.countLedgerEntries(), 3);
   assert.equal(s.listSessionFiles().length, 2);
   assert.equal(s.getMeta("migration_pending"), 1);

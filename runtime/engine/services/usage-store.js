@@ -10,7 +10,7 @@
 import { loadSqliteDriver } from "./cache-store.js";
 import {
   META_GET_SQL, META_SET_SQL,
-  openDatabase,
+  openDatabase, hashSessionKey,
   SESSION_FILE_INSERT_SQL, sessionFileValues,
   TURN_INSERT_SQL, turnValues,
   CALL_INSERT_SQL, callValues,
@@ -30,10 +30,10 @@ const DELETE_CALLS_SQL = "DELETE FROM calls WHERE session_key = ?";
 const DELETE_SESSION_FILE_SQL = "DELETE FROM session_files WHERE key = ?";
 const COUNT_LEDGER_SQL = "SELECT COUNT(*) AS n FROM ledger_entries";
 
-// 归属表：entry_id 为合并主键，重复 claim 靠 INSERT OR IGNORE 的 changes 判「是不是我抢到的」。
-const CLAIM_INSERT_SQL = "INSERT OR IGNORE INTO entry_claims (entry_id, session_key) VALUES (?, ?)";
+// 归属表：entry_id 为合并主键，owner 是 session_key 的 53 位指纹；重复 claim 靠 INSERT OR IGNORE 的 changes 判「是不是我抢到的」。
+const CLAIM_INSERT_SQL = "INSERT OR IGNORE INTO entry_claims (entry_id, owner) VALUES (?, ?)";
 const CLAIM_EXISTS_SQL = "SELECT 1 AS hit FROM entry_claims WHERE entry_id = ?";
-const CLAIM_RELEASE_SQL = "DELETE FROM entry_claims WHERE session_key = ?";
+const CLAIM_RELEASE_SQL = "DELETE FROM entry_claims WHERE owner = ?";
 const CLAIM_CLEAR_SQL = "DELETE FROM entry_claims";
 
 /**
@@ -51,7 +51,7 @@ export function openUsageStore({ DatabaseSync = null, file, log = () => {} } = {
 
   function open() {
     if (db) return db;
-    db = openDatabase(Driver, file);
+    db = openDatabase(Driver, file, log);
     stmts.clear();
     return db;
   }
@@ -187,8 +187,7 @@ export function openUsageStore({ DatabaseSync = null, file, log = () => {} } = {
   // 与旧 entry-owner 同口径：没有 id 的行无法判定归属，不拦（返回 true，宁可重复也不能丢）。
   function claimEntry(entryId, sessionKey) {
     if (typeof entryId !== "string" || entryId === "") return true;
-    const owner = sessionKey == null ? "" : String(sessionKey);
-    return Number(stmt(CLAIM_INSERT_SQL).run(entryId, owner)?.changes) > 0;
+    return Number(stmt(CLAIM_INSERT_SQL).run(entryId, hashSessionKey(sessionKey))?.changes) > 0;
   }
 
   function claimExists(entryId) {
@@ -198,8 +197,7 @@ export function openUsageStore({ DatabaseSync = null, file, log = () => {} } = {
 
   /** 退回某个会话的全部归属（重扫该文件之前调），返回删除条数。 */
   function releaseClaims(sessionKey) {
-    if (sessionKey == null) return 0;
-    return Number(stmt(CLAIM_RELEASE_SQL).run(String(sessionKey))?.changes) || 0;
+    return Number(stmt(CLAIM_RELEASE_SQL).run(hashSessionKey(sessionKey))?.changes) || 0;
   }
 
   function clearClaims() {
