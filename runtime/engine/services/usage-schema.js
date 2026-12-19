@@ -222,6 +222,8 @@ export function migrateSchemaV1ToV2(db, log = () => {}) {
   try { db.exec("VACUUM"); } catch (e) {
     log?.warn?.("[token-tracker] usage.sqlite VACUUM 失败（不影响使用）：", e?.message || e);
   }
+  // VACUUM 在 WAL 模式下会把整库重写一遍进 WAL；不给第二次 checkpoint，WAL 会停在跟主库一样大。
+  try { db.exec("PRAGMA wal_checkpoint(TRUNCATE)"); } catch {}
   return rows;
 }
 
@@ -235,6 +237,8 @@ export function openDatabase(DatabaseSync, file, log = () => {}) {
     migrateSchemaV1ToV2(db, log);
   }
   applySchema(db);
+  // 打开时把上一次运行可能留下的 WAL 收掉（连接刚建、尚无并发读，截断失败就留给自动 checkpoint）。
+  try { db.exec("PRAGMA wal_checkpoint(TRUNCATE)"); } catch {}
   return db;
 }
 
