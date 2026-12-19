@@ -7,6 +7,7 @@ import { asList, pickValues, modsOf } from './selection.mjs';
 import { splineCurve, splineValueAt } from './curve.mjs';
 import { upgradeTitles } from './hover-tip.mjs';
 import { getFlowStack } from './flow-stack.mjs';
+import { formatBytes, summaryTraffic } from './traffic.mjs';
 
 const COLORS = ['#d1b477', '#7ea3cf', '#81b4a1', '#c68487', '#aa97c8', '#a7b779', '#bd987b', '#8897aa'];
 
@@ -823,6 +824,12 @@ export function renderAnalytics(container, dashboard, state, patch) {
   const endLabel = startDay && endDay && startDay.slice(0, 4) === endDay.slice(0, 4) ? endDay.slice(5) : endDay;
   // 只看一天时，日均恒等于合计（同一块地方把同一个数印两遍），主卡悬停里也不再写它。
   const singleDay = days.length === 1;
+  // 流量总消耗（字节）：旧数据没有 summary.traffic 时写「—」，不假装是 0。
+  const traffic = summaryTraffic(summary);
+  const trafficText = traffic ? formatBytes(traffic.total) : '—';
+  const trafficHint = traffic
+    ? `上传 ${formatBytes(traffic.upload)} · 下载 ${formatBytes(traffic.download)}。按本机会话原文、图片与生成媒体文件大小估算的网络体积`
+    : '这份数据里没有流量字段（旧版本扫描的数据不含流量）';
   const primaryHint = !days.length
     ? '所选范围没有记录'
     : singleDay
@@ -965,10 +972,18 @@ export function renderAnalytics(container, dashboard, state, patch) {
       }, h('span', {}, `预估费用 · ${moneyCode()}`),
         // 键用固定的 'cost' 而不是标签文字：货币一换（USD→CNY）标签就变了，
         // 拿标签当键会让新节点找不到自己的上一帧，金额只能硬跳。
-        valueNode('cost', costKnown ? formatMoney(summary.estimatedCost, { rate: moneyRate }) : '—'))),
-    // 三级：右侧下行，长条形。
-    footprint.length ? h('div', { className: 'tt-kpi-row tt-kpi-row-tertiary' },
-      ...footprint.map(([label, value, hint]) => strip(label, value, hint))) : null,
+        valueNode('cost', costKnown ? formatMoney(summary.estimatedCost, { rate: moneyRate }) : '—')),
+    ),
+    // 三级：右侧下行，长条形。流量总消耗排第一列（列宽见 CSS：它比另外三条字长）；
+    // 键固定用 'traffic'，不拿标签文字当 key。
+    h('div', { className: 'tt-kpi-row tt-kpi-row-tertiary' },
+      h('div', {
+        className: 'tt-kpi tt-kpi-strip tt-kpi-traffic',
+        title: trafficHint,
+        'data-tt-select': '',
+        ...(traffic ? {} : { 'data-empty': '' }),
+      }, h('span', {}, '流量总消耗'), valueNode('traffic', trafficText)),
+      ...footprint.map(([label, value, hint]) => strip(label, value, hint))),
   );
   container.append(kpiBlock);
 

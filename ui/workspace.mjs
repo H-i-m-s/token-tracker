@@ -16,6 +16,7 @@ import { getUnitSystem, setUnitSystem, unitsFromSnapshot } from "./units.mjs";
 import { getCurrency, setCurrency, setFxRate, getFxRate, currencyFromSnapshot } from "./currency.mjs";
 import { getFlowStack, setFlowStack, stackFromSnapshot } from "./flow-stack.mjs";
 import { DETAIL_SORTS, DETAIL_THRESHOLDS, viewRows, sumTokens, pageSlice, hitRate, decodeRows } from "./details-view.mjs";
+import { formatBytes, trafficOf, trafficSeries, trafficTip, trafficSegments, TRAFFIC_SEGMENTS, dateTicks, trafficAxisMax, trafficLine } from "./traffic.mjs";
 import { createDateField, closeOpenDate } from "./custom-date.mjs";
 import { createViewGestures } from "./view-track.mjs";
 import { drawSparkline, drawRing, drawUsageChart, fmtTokensShort } from "./charts.mjs";
@@ -26,8 +27,8 @@ import { expandFromZero, collapseToZero } from "./collapse-anim.mjs";
 
 const PAGE_SIZE = 50;
 const POLL_INTERVAL_MS = 5000;
-// 四块视图的先后顺序：切页签时用它判断方向（往右的页签 = 内容往左滑）。
-const VIEW_ORDER = ["overview", "balance", "details", "realtime"];
+// 五块视图的先后顺序：切页签时用它判断方向（往右的页签 = 内容往左滑）。
+const VIEW_ORDER = ["overview", "traffic", "balance", "details", "realtime"];
 
 // 「点得开」抽屉里的小组件（模块级：不依赖实例状态）
 const turnFact = (label, value) => h("span", { className: "tt-turn-fact" }, h("em", {}, label), value);
@@ -82,6 +83,69 @@ function dsClock(ts) {
   const d = new Date(ts * 1000);
   const p = (n) => String(n).padStart(2, "0");
   return `${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
+}
+
+// ── 流量视图的图：每日堆叠柱 ──
+// 几何画在固定坐标系的 SVG 里（preserveAspectRatio:none 铺满容器），刻度文字放 HTML 层 ——
+// 与官网账单图同一套做法：界面变宽时图形横向铺开，字不跟着被拉宽。
+const TRAFFIC_VIEW = { W: 680, H: 220, padL: 50, padR: 8, padT: 10, padB: 22, ticks: 4 };
+function svgEl(tag, attrs = {}) {
+  const el = document.createElementNS("http://www.w3.org/2000/svg", tag);
+  for (const [k, v] of Object.entries(attrs)) if (v != null) el.setAttribute(k, String(v));
+  return el;
+}
+function buildTrafficChart(series) {
+  const { W, H, padL, padR, padT, padB, ticks } = TRAFFIC_VIEW;
+  const plotW = W - padL - padR;
+  const plotH = H - padT - padB;
+  const max = trafficAxisMax(Math.max(...series.map((d) => d.total), 1));
+  const yAt = (v) => padT + plotH - (v / max) * plotH;
+
+  const svg = svgEl("svg", { viewBox: `0 0 ${W} ${H}`, preserveAspectRatio: "none", role: "img", "aria-label": "每日流量：上传与下载堆叠柱状图" });
+  const axes = h("div", { className: "tt-traffic-axes" });
+  const put = (x, y, text, anchor = "end") => {
+    const label = h("span", {});
+    label.textContent = text;
+    label.style.left = ((x / W) * 100).toFixed(3) + "%";
+    label.style.top = ((y / H) * 100).toFixed(3) + "%";
+    label.style.transform = anchor === "end" ? "translate(-100%,-50%)" : anchor === "middle" ? "translate(-50%,-50%)" : "translate(0,-50%)";
+    axes.append(label);
+  };
+  for (let i = 0; i <= ticks; i++) {
+    const y = padT + (i / ticks) * plotH;
+    svg.append(svgEl("line", {
+      x1: padL, y1: y, x2: padL + plotW, y2: y,
+      stroke: "var(--tt-b3)", "stroke-width": 1,
+      "stroke-dasharray": i === ticks ? "0" : "2 4", "vector-effect": "non-scaling-stroke",
+    }));
+    put(padL - 6, y, formatBytes(max * (1 - i / ticks)), "end");
+  }
+
+  const slot = plotW / Math.max(1, series.length);
+  const barW = Math.max(1, Math.min(26, slot * 0.64));
+  series.forEach((day, i) => {
+    const x = padL + slot * i + (slot - barW) / 2;
+    const col = svgEl("g", { class: "tt-traffic-col" });
+    // 整列的透明命中区：柱子很矮的日子也悬停得到
+    col.append(svgEl("rect", { x: padL + slot * i, y: padT, width: slot, height: plotH, fill: "transparent" }));
+    let acc = 0;
+    for (const seg of trafficSegments(day)) {
+      if (!(seg.value > 0)) continue;
+      const y0 = yAt(acc);
+      const y1 = yAt(acc + seg.value);
+      col.append(svgEl("rect", { x, y: y1, width: barW, height: Math.max(0.5, y0 - y1), fill: `var(${seg.color})` }));
+      acc += seg.value;
+    }
+    // 没有数据的天不挂 title：upgradeTitles 只给带 title 的节点挂浮层
+    if (day.total > 0) col.setAttribute("title", trafficTip(day));
+    svg.append(col);
+  });
+
+  for (const i of dateTicks(series.length)) {
+    const cx = padL + slot * (i + 0.5);
+    put(cx, H - 6, String(series[i].date || "").slice(5), i === 0 ? "start" : i === series.length - 1 ? "end" : "middle");
+  }
+  return h("div", { className: "tt-traffic-chart", "data-tt-select": "" }, svg, axes);
 }
 
 export class WorkspaceApp {
@@ -289,7 +353,7 @@ export class WorkspaceApp {
     const rememberedView = this.state.get().view;
     this.view = VALID_VIEWS.includes(rememberedView) ? rememberedView : "overview";
     this.viewTabs = h("div", { className: "tt-view-tabs", role: "tablist", "aria-label": "用量视图" },
-      ...[["overview", "数据大屏"], ["balance", "余额与额度"], ["details", "消费明细"], ["realtime", "实时监控"]].map(([key,label]) =>
+      ...[["overview", "数据大屏"], ["traffic", "流量"], ["balance", "余额与额度"], ["details", "消费明细"], ["realtime", "实时监控"]].map(([key,label]) =>
         h("button", { type: "button", role: "tab", id: `tab-${key}`, "data-view": key, "aria-controls": `${key}-module`, "aria-selected": String(key === this.view), onClick: () => this.selectView(key) }, label)),
     );
     this.viewTabs.addEventListener("keydown", event => {
@@ -309,20 +373,20 @@ export class WorkspaceApp {
     this.filterStatus = this.filterChips.root;
     this.container.append(chrome, nav, this.filterStatus, this.statusEl, this.mainEl);
     this.renderBoardControls();
-    // 四块视图并排进一条轨道（真滑轨）：切换 = 整条轨道平移到位。
+    // 五块视图并排进一条轨道（真滑轨）：切换 = 整条轨道平移到位。
     // 首帧先带 tt-no-anim 把位置摆好，免得打开时从第 0 块滑过来。
     this.trackEl = h("div", { className: "tt-track tt-no-anim" });
-    for (const id of ["overview", "balance", "details", "realtime"]) {
+    for (const id of ["overview", "traffic", "balance", "details", "realtime"]) {
       // 数据大屏那一块由 analytics 把 className 整体换成 tt-board，它自己就是滚动层，
       // 卡片在内部的 .tt-kpi / .tt-board-panel 上，天生分好层，不需要壳。
       //
-      // 另三块的卡片就是 section 自己：滚动条永远画在滚动容器自己的 padding box 内侧，
-      // 只要容器同时是卡片，拇指就一定压在卡片上。所以这三块加一层壳专门负责滚，
+      // 另四块的卡片就是 section 自己：滚动条永远画在滚动容器自己的 padding box 内侧，
+      // 只要容器同时是卡片，拇指就一定压在卡片上。所以这四块加一层壳专门负责滚，
       // 壳不画背景，padding-right 让出的 10px 透出页面底色，拇指正好落在那里。
       //
       // 内层卡片带 data-tt-select：它现在不是 .tt-track 的直接子元素，
       // 手势层会把它当普通区域接管，结果是拖字选不中、点击被吞。标上 select 之后，
-      // 这块里的指针事件全部交回浏览器，代价是这三块不再兼作「拖动换页」的落脚面。
+      // 这块里的指针事件全部交回浏览器，代价是这四块不再兼作「拖动换页」的落脚面。
       const inner = h("section", {
         id: `${id}-module`,
         className: "tt-module",
@@ -407,9 +471,9 @@ export class WorkspaceApp {
       }
     }
     // 不在视口里的那几块：inert 挡交互、aria-hidden 挡读屏。
-    // 不这么做的话四块内容都在 DOM 里且都算可见，读屏会把四份内容一起念出来。
+    // 不这么做的话五块内容都在 DOM 里且都算可见，读屏会把五份内容一起念出来。
     for (const section of this.mainEl.querySelectorAll(".tt-track > section")) {
-      // 余额/明细/实时三块的卡片外面套了一层滚动壳（.tt-module-scroll），轨道的直接子节点
+      // 流量/余额/明细/实时四块的卡片外面套了一层滚动壳（.tt-module-scroll），轨道的直接子节点
       // 因此是那层壳本身，它没有 id；当前视图的 id 落在它的子节点上。
       // 只比 section.id 会把**正在看的这一块**判成「不在视口里」，于是它整块 inert +
       // aria-hidden：inert 的子树不参与命中测试，滚轮、滚动条拖拽、点击、选字一起失效，
@@ -423,6 +487,9 @@ export class WorkspaceApp {
       if (!this.diagData && !this.diagLoading) this.loadDiagnostics();
       else this.renderDiagnostics();
     }
+    // 流量页跟实时页一样：切进来时重画一次。平时 loadDashboard 也会画，
+    // 但首屏拿数据失败过、或页签被外部记忆切过来时，这里能保证落进来看得到东西。
+    if (view === "traffic") this.renderTraffic();
     // 只有用户自己切的才回写；否则 onStateChange 同步过来的会再写一次，绕成环
     if (persist && this.state.get().view !== view) this.state.patch({ view });
   }
@@ -515,6 +582,7 @@ export class WorkspaceApp {
       // 重画完把他送回顶部等于把他正在看的那块抽走（见 onStateChange 的调用）。
       this.renderOverview({ preserveScroll: keepScroll });
       this.renderDetails({ preserveScroll: silent });
+      this.renderTraffic({ preserveScroll: keepScroll });
     } catch (err) {
       if (request === this.dashboardRequest && !this.disposed) {
         if (err?.code === "NOT_READY") this.notReady = true;
@@ -1656,6 +1724,7 @@ export class WorkspaceApp {
       turnFact("输出", fmt(t.output)),
       turnFact("推理", fmt(t.reasoning)),
       turnFact("合计", fmt(t.totalTokens)),
+      turnFact("流量", trafficLine(t.traffic)),
     ));
 
     const list = Array.isArray(t.callList) ? t.callList : [];
@@ -1675,18 +1744,23 @@ export class WorkspaceApp {
           h("th", { className: "num" }, "缓存写"),
           h("th", { className: "num" }, "推理"),
           h("th", { className: "num" }, "合计"),
+          h("th", { style: "width:176px", title: "上传 = 本次调用重发的上下文（含图片 base64）· 下载 = 模型输出（含思考与工具调用参数）；均按会话原文的 UTF-8 字节估算" }, "流量"),
         )),
-        h("tbody", {}, ...list.map((c, i) => h("tr", { className: c.failed ? "tt-turn-call is-failed" : "tt-turn-call" },
-          h("td", { className: "num" }, String(i + 1)),
-          h("td", { title: c.time || "" }, clockOf(c.time) + (c.gapMs == null ? "" : "  ·" + gapText(c.gapMs))),
-          h("td", { title: c.model || "" }, c.model || "—"),
-          h("td", { className: "num" }, fmt(c.input)),
-          h("td", { className: "num" }, fmt(c.cacheRead)),
-          h("td", { className: "num" }, fmt(c.output)),
-          h("td", { className: "num" }, fmt(c.cacheWrite)),
-          h("td", { className: "num" }, fmt(c.reasoning)),
-          h("td", { className: "num" }, fmt(c.totalTokens)),
-        ))),
+        h("tbody", {}, ...list.map((c, i) => {
+          const line = trafficLine(c.traffic);
+          return h("tr", { className: c.failed ? "tt-turn-call is-failed" : "tt-turn-call" },
+            h("td", { className: "num" }, String(i + 1)),
+            h("td", { title: c.time || "" }, clockOf(c.time) + (c.gapMs == null ? "" : "  ·" + gapText(c.gapMs))),
+            h("td", { title: c.model || "" }, c.model || "—"),
+            h("td", { className: "num" }, fmt(c.input)),
+            h("td", { className: "num" }, fmt(c.cacheRead)),
+            h("td", { className: "num" }, fmt(c.output)),
+            h("td", { className: "num" }, fmt(c.cacheWrite)),
+            h("td", { className: "num" }, fmt(c.reasoning)),
+            h("td", { className: "num" }, fmt(c.totalTokens)),
+            h("td", { className: "tt-turn-traffic" }, line),
+          );
+        })),
       ),
     ));
     body.appendChild(h("div", { className: "tt-turn-foot" },
@@ -1708,6 +1782,64 @@ export class WorkspaceApp {
     } catch (err) {
       this.setError(`复制失败：${err?.message || err}`);
     }
+  }
+
+  // ---------- traffic module ----------
+
+  // 数据全从 /dashboard 的 summary.traffic 与 daily[].traffic 取，没有单独接口：
+  // loadDashboard 一到就重画，切范围 / 四个筛选也走同一条路（loadDashboard(true)）。
+  renderTraffic({ preserveScroll = false } = {}) {
+    const el = this.container.querySelector("#traffic-module");
+    if (!el) return;
+    // 整块重建：先收掉正悬停在这里的浮层（fixed，不收拾会停在原地）。
+    closeHoverTip(el);
+    const keepScroll = preserveScroll ? this.scrollBox(el).scrollTop : 0;
+    const tr = trafficOf(this.dashboard?.summary?.traffic);
+    const series = trafficSeries(this.dashboard?.daily);
+
+    const card = (label, value, sub) => h("div", { className: "tt-metric tt-traffic-card" },
+      h("div", { className: "tt-metric-label" }, label),
+      h("div", { className: "tt-metric-value" }, h("span", { className: "n" }, value)),
+      sub ? h("div", { className: "tt-traffic-sub" }, sub) : null,
+    );
+    const body = h("div", { className: "tt-module-bd dense tt-traffic", "data-tt-select": "" },
+      h("div", { className: "tt-traffic-cards" },
+        card("总上传", formatBytes(tr.upload), `文本 ${formatBytes(tr.upText)} · 图片 ${formatBytes(tr.upImage)}`),
+        card("总下载", formatBytes(tr.download), `文本 ${formatBytes(tr.downText)} · 生成媒体 ${formatBytes(tr.downMedia)}`),
+        card("流量合计", formatBytes(tr.total), "上传 + 下载"),
+      ),
+    );
+    if (!this.dashboard) {
+      body.append(h("div", { className: "tt-empty" }, "正在读取用量统计…"));
+    } else if (!(tr.total > 0)) {
+      body.append(h("div", { className: "tt-empty" }, "该时间范围内没有流量记录"));
+    } else if (!series.length) {
+      body.append(h("div", { className: "tt-empty" }, "该时间范围内没有每日流量明细"));
+    } else {
+      body.append(h("div", { className: "tt-traffic-panel" },
+        h("div", { className: "tt-traffic-legend" },
+          ...TRAFFIC_SEGMENTS.map((seg) => h("span", { className: "tt-traffic-leg" }, h("i", { style: `background:var(${seg.color})` }), seg.label)),
+          h("span", { className: "tt-traffic-grain" }, `${series.length} 天`),
+        ),
+        buildTrafficChart(series),
+        h("div", { className: "tt-traffic-foot" }, `每日堆叠 · 悬停柱子看当天拆分 · ${series[0].date} → ${series[series.length - 1].date}`),
+      ));
+    }
+
+    el.innerHTML = "";
+    el.append(
+      h("div", { className: "tt-module-hd tt-traffic-hd", "data-tt-select": "" },
+        h("span", { className: "tt-module-title" }, "流量"),
+        h("span", {
+          className: "tt-module-meta",
+          title: "按本机会话原文、图片与生成媒体文件的 UTF-8 字节估算\n上传 = 文本 + 图片（图片按 base64 计）；下载 = 文本 + 生成媒体\n含每次调用重发的上下文，随当前时间范围与筛选变化",
+        }, "上传 = 文本 + 图片 · 下载 = 文本 + 生成媒体"),
+      ),
+      body,
+    );
+    if (preserveScroll) this.scrollBox(el).scrollTop = keepScroll;
+    // 卡头说明与每根柱子的悬停文案都是新造的 title，统一换成自绘浮层。
+    upgradeTitles(el);
   }
 
   // ---------- realtime module ----------

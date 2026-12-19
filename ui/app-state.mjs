@@ -26,7 +26,7 @@ export const SHARED_KEYS = [
   "range", "from", "to", "agent", "model", "provider", "type", "autoRefresh",
   "view", "appearance", "cardActive", "cardTabs",
 ];
-export const VALID_VIEWS = ["overview", "balance", "details", "realtime"];
+export const VALID_VIEWS = ["overview", "traffic", "balance", "details", "realtime"];
 export const VALID_APPEARANCES = ["dark", "light", "system", ""];
 // 指名主题写成 theme:<id>（见 ui/theme-catalog.mjs）。这里只挡形状，
 // id 是否真实存在交给清单与宿主：存了个不存在的 id，也不该把整项偏好丢掉。

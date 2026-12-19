@@ -109,7 +109,7 @@ body {
   position: relative;
 }
 
-/* 四块视图并排成一条轨道，切换 = 整条轨道平移到位（真滑轨）。见下方 .tt-track 规则。 */
+/* 五块视图并排成一条轨道，切换 = 整条轨道平移到位（真滑轨）。见下方 .tt-track 规则。 */
 
 /* ── modules ── */
 .tt-module {
@@ -977,7 +977,7 @@ html[data-tt-appearance] body { background: var(--tt-bg); }
 .tt-appearance-controls { display: flex; align-items: center; gap: 7px; }
 .tt-dashboard-app .tt-icon-btn { width: 28px; height: 28px; font-size: 15px; padding: 0; border: 1px solid var(--tt-b1); border-radius: 6px; }
 .tt-dashboard-app .tt-main { flex: 1 1 0; min-height: 0; padding: 0; display: block; overflow: hidden; }
-/* 真滑轨：四块视图并排成一条轨道，切换就是整条轨道平移到位。
+/* 真滑轨：五块视图并排成一条轨道，切换就是整条轨道平移到位。
    一块一屏（flex: 0 0 100%），translateX 的百分比相对轨道自身宽度，所以位移 = 屏数 × 100%。
    这里用 transition 而不是 animation：将来接拖拽时，只要拖动期间把 tt-no-anim 加上、
    再把 transform 跟着指针改，就是跟手效果，不用另写一套。
@@ -1113,8 +1113,10 @@ html[data-tt-appearance] body { background: var(--tt-bg); }
    标签占的那一段一让，数字可用的高度就直接变大，字号跟着长。
    只改内边距与 gap，卡高仍由上面的 aspect-ratio 钉死，整块高度不受影响。 */
 .tt-kpi-row-secondary > .tt-kpi { padding-top: 8px; gap: 3px; --tt-fit-w: .97; }
-/* 下行：三级条均分（轮次 / 平均每轮 / 输入输出比）。 */
-.tt-kpi-row-tertiary { grid-template-columns: repeat(3,minmax(0,1fr)); gap: 10px; }
+/* 下行：四条（流量总消耗 / 轮次 / 平均每轮 / 输入输出比）。
+   首列（流量）放宽到 1.6fr：它的值是「13.4 MB」这种带空格与单位的字节串，比「轮次 1,234」长；
+   四列等宽会把它的数字压到比标签还小。其余三列仍然等宽，与以前一致。 */
+.tt-kpi-row-tertiary { grid-template-columns: minmax(0,1.6fr) repeat(3,minmax(0,1fr)); gap: 10px; }
 .tt-kpi-row-tertiary > .tt-kpi { aspect-ratio: 289 / 62; }
 /* ── 标签字号：整块 KPI 共用一套基准，不分级 ──
    以前每张卡各自乘“卡宽 × 比例”，于是二级和三级虽然看着差不多，却差 1px：
@@ -2187,3 +2189,44 @@ tr[data-turn-row] > td:first-child { white-space: nowrap; }
 .tt-update-ft .tt-btn.primary { margin-left: auto; }
 /* 系统开了「减少动态效果」：上面那组出场/退场动效根本不会声明，弹窗直接出现、直接消失。 */
 @media (prefers-reduced-motion: reduce) { .tt-update-dialog { scroll-behavior: auto; } }
+
+/* ── 流量视图 ──────────────────────────────────────────────────────────────
+   第五个页签「流量」：三张字节数字卡 + 每日堆叠柱。
+   颜色只用现有主题变量：上传两类是 --tt-blue 的实/浅两档，下载两类是 --tt-green 的实/浅两档
+   —— 同一色系深浅 = 同一方向（上行 / 下行），不为这个视图另引新颜色。 */
+.tt-traffic {
+  --tt-tf-up-text: var(--tt-blue);
+  --tt-tf-up-image: color-mix(in srgb, var(--tt-blue) 52%, transparent);
+  --tt-tf-down-text: var(--tt-green);
+  --tt-tf-down-media: color-mix(in srgb, var(--tt-green) 52%, transparent);
+}
+.tt-traffic-hd { flex-wrap: wrap; gap: 4px 10px; }
+.tt-traffic-hd .tt-module-title { flex: 0 0 auto; }
+.tt-traffic-hd .tt-module-meta { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.tt-traffic-cards { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
+.tt-traffic-card { padding: 12px 14px; border: 1px solid var(--tt-b1); border-radius: var(--tt-radius-inner); background: var(--tt-card); gap: 4px; }
+.tt-traffic-sub { font-size: 10px; color: var(--tt-t3); font-variant-numeric: tabular-nums; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.tt-traffic-panel { margin-top: 12px; padding-top: 10px; border-top: 1px solid var(--tt-row); display: flex; flex-direction: column; gap: 8px; }
+.tt-traffic-legend { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 14px; font-size: 10px; color: var(--tt-t2); }
+.tt-traffic-leg { display: inline-flex; align-items: center; gap: 5px; }
+.tt-traffic-leg i { display: inline-block; width: 8px; height: 8px; border-radius: 2px; flex: 0 0 auto; }
+.tt-traffic-grain { margin-left: auto; font-size: 9.5px; color: var(--tt-t4); font-variant-numeric: tabular-nums; }
+/* 图：几何画在 viewBox 里按比例铺满，刻度文字是 HTML 层（与官网账单图同一套做法），
+   界面变宽时图形横铺、字不跟着被拉宽。 */
+.tt-traffic-chart { position: relative; width: 100%; height: 230px; min-height: 170px; }
+.tt-traffic-chart svg { display: block; width: 100%; height: 100%; }
+.tt-traffic-axes { position: absolute; inset: 0; pointer-events: none; font: 10px/1 var(--font-mono); color: var(--tt-t3); }
+.tt-traffic-axes span { position: absolute; white-space: nowrap; }
+.tt-traffic-foot { font-size: 9.5px; color: var(--tt-t4); font-variant-numeric: tabular-nums; }
+@media (max-width: 650px) {
+  .tt-traffic-cards { grid-template-columns: minmax(0, 1fr); }
+  .tt-traffic-chart { height: 200px; }
+}
+
+/* 卡片汇总条三级行新增的「流量总消耗」条：旧数据没有流量字段时写「—」，压暗一档（与未定价费用同一套语言）。 */
+.tt-kpi-traffic[data-empty] > strong { color: var(--tt-t3); font-weight: 600; }
+
+/* 消费明细轮次详情：每轮汇总里的一条 fact + 逐次调用表的一列「上传 X · 下载 Y」。
+   列宽 176px 下一般单行放得下；窗口窄时允许换行，不把旁边的数字列挤到省略号。 */
+.tt-turn-calls .tt-turn-call td.tt-turn-traffic { color: var(--tt-t2); font-variant-numeric: tabular-nums; white-space: normal; line-height: 1.35; }
+.tt-turn-calls .tt-turn-call.is-failed td.tt-turn-traffic { color: var(--tt-t3); }
