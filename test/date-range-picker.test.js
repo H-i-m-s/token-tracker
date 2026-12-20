@@ -55,6 +55,7 @@ class FakeNode {
     if (fn) fn({ stopPropagation() {}, preventDefault() {}, ...event });
   }
   getBoundingClientRect() { return { left: 10, top: 10, right: 140, bottom: 34, width: 130, height: 24 }; }
+  focus() { this.focused = true; }
   contains(node) {
     if (node === this) return true;
     return this.children.some((c) => c.contains && c.contains(node));
@@ -197,6 +198,27 @@ test("高亮标在打开的那一格，不跟着当前端跑", () => {
   assert.ok(!picker.chipTo.classList.contains("open"), "结束格不亮");
   clickDay(picker, "2026-12-12");
   assert.ok(picker.chipFrom.classList.contains("open"), "选完开始仍是开始格亮着");
+});
+
+test("日历里按回车：选中这一天并立即应用", () => {
+  let applied = null;
+  const picker = createDateRangePicker({ from: "", to: "", document: doc, onApply: (r) => { applied = r; } });
+  picker.open("from");
+  const btn = daysOf(picker).find((b) => b.dataset.date === "2026-12-09");
+  btn.dispatch("keydown", { key: "Enter", target: btn });
+  assert.ok(applied, "回车触发了应用");
+  assert.equal(applied.from, "2026-12-09");
+  assert.equal(applied.to, "2026-12-09");
+});
+
+test("选完日期重画日历后，焦点还留在那一天上（回车才不会跑掉）", () => {
+  const picker = createDateRangePicker({ from: "", to: "", document: doc });
+  picker.open("from");
+  const btn = daysOf(picker).find((b) => b.dataset.date === "2026-12-09");
+  btn.dispatch("click", { target: btn });
+  // 重画后新造的那一天拿到了焦点
+  const after = daysOf(picker).find((b) => b.dataset.date === "2026-12-09");
+  assert.equal(after.focused, true, "重画后焦点回到同一天");
 });
 
 test("日历开着时点另一格：先收起面板，重新点那一格才从那一端开始", () => {

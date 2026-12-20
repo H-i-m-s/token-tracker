@@ -18,6 +18,7 @@ import { getFlowStack, setFlowStack, stackFromSnapshot } from "./flow-stack.mjs"
 import { DETAIL_SORTS, DETAIL_THRESHOLDS, viewRows, sumTokens, pageSlice, hitRate, decodeRows } from "./details-view.mjs";
 import { formatBytes, trafficOf, trafficSeries, trafficSegments, TRAFFIC_SEGMENTS, dateTicks, trafficAxisMax, trafficLine, trafficBreakdownOf, trafficBreakdownParts, trafficBreakdownBarLabel, trafficBreakdownEach, trafficBreakdownEachCell, trafficBreakdownTop } from "./traffic.mjs";
 import { createDateRangePicker, closeOpenDate } from "./custom-date.mjs";
+import { datePanelKeydown } from "./date-panel.mjs";
 import { createViewGestures } from "./view-track.mjs";
 import { drawSparkline, drawRing, drawUsageChart, fmtTokensShort } from "./charts.mjs";
 import { upgradeTitles, closeHoverTip } from "./hover-tip.mjs";
@@ -1103,19 +1104,26 @@ export class WorkspaceApp {
     // 菜单里那颗自绘下拉此时才挂进 DOM（mountSelect 要求先入树）。closeAllPickers 已在上面清过旧的。
     if (this.appearanceControls) enhanceSelects(this.appearanceControls);
     // 自绘日期字段：起止共用一个日历弹层，连着点两下就能把区间选完（见 custom-date.mjs）。
-    const picker = createDateRangePicker({ from: state.from, to: state.to });
-    const apply = h("button", { className: "tt-pill", onClick: () => {
-      const { from, to } = picker.getRange();
+    const applyDates = (range) => {
+      const { from, to } = range || picker.getRange();
       if (!from || !to || from > to) { this.setError("请选择有效日期，结束日期不能早于开始日期。"); return; }
       const days = (new Date(to) - new Date(from)) / 86400000;
       if (days > 366) { this.setError("自定义日期范围最多 367 天，请缩小范围。"); return; }
       this.clearError();
       this.state.patch({ range: "all", from, to });
-    } }, "应用日期");
+    };
+    // 日历里按回车 = 选中这一天并立即应用（与应用日期按钮等价）。
+    const picker = createDateRangePicker({ from: state.from, to: state.to, onApply: applyDates });
+    const apply = h("button", { className: "tt-pill", onClick: () => applyDates() }, "应用日期");
+    // 回车等价于点「应用日期」：焦点在面板里按回车即可生效。
+    const datesPanel = h("div", { className: "tt-board-dates" }, picker.chipFrom, h("span", {}, "至"), picker.chipTo, apply);
+    datesPanel.addEventListener("keydown", (event) => {
+      datePanelKeydown(event, { applyButton: apply, apply: applyDates });
+    });
     this.boardControls.replaceChildren(
       // 「全部历史」现在就在 RANGES 里，和别的范围同一排、同一套词表。
       this.rangePillRow(state.range),
-      h("details", { className: "tt-date-picker" }, h("summary", {}, state.from ? `${state.from} — ${state.to}` : "年 / 月 / 日"), h("div", { className: "tt-board-dates" }, picker.chipFrom, h("span", {}, "至"), picker.chipTo, apply)),
+      h("details", { className: "tt-date-picker" }, h("summary", {}, state.from ? `${state.from} — ${state.to}` : "年 / 月 / 日"), datesPanel),
     );
     // 挪完再让它就位：整排刚被重新挂进容器，这一步放在重挂之后，过渡才不会被“挪动”打断。
     this.rangePills?.update(state.range, { animate: true });

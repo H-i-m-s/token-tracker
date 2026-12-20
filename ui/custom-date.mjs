@@ -100,6 +100,7 @@ export function createDateRangePicker(options = {}) {
 
   let open = false;
   let hideTimer = null;
+  let focusIso = "";      // 重画后要还焦点的那个日期
 
   const activeValue = () => (target === "from" ? from : to);
   const otherValue = () => (target === "from" ? to : from);
@@ -160,13 +161,31 @@ export function createDateRangePicker(options = {}) {
         btn.setAttribute("aria-current", "date");
       }
       btn.addEventListener("click", (e) => { e.stopPropagation(); pick(iso); });
+      // 键盘回车 = 选中这天，并立即应用（与应用日期按钮等价）。
+      // preventDefault 是为了拦下浏览器默认的按钮激活：否则回车会先派发一次 click，
+      // 再走 keydown 这条路，选中与应用各来一遍。
+      btn.addEventListener("keydown", (e) => {
+        if (e.key !== "Enter") return;
+        e.preventDefault();
+        e.stopPropagation();
+        pick(iso);
+        if (typeof options.onApply === "function") options.onApply({ from, to });
+      });
       return btn;
     });
 
     grid.replaceChildren(...weekdayRow, ...dayNodes);
+    // 重画后把焦点还给同一天：否则点完一天，焦点就丢了，
+    // 接着按回车（想应用）根本不知道落在哪儿。
+    if (focusIso) {
+      const again = Array.from(grid.querySelectorAll(".tt-date-day")).find((b) => b.dataset.date === focusIso);
+      if (again && typeof again.focus === "function") again.focus();
+      focusIso = "";
+    }
   }
 
   function pick(iso) {
+    focusIso = iso;
     if (target === "from") {
       from = iso;
       // 结束还空着就先补成同一天（单日区间）；已有的结束早于开始时两头顶齐，不留倒挂区间。
