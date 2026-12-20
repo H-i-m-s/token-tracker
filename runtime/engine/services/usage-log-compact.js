@@ -101,6 +101,9 @@ export function compactLogSegments({
   keepBackup = LOG_COMPACT_DEFAULTS.keepBackup,
   force = false,
   now = () => Date.now(),
+  // 测试可注入失败点；生产调用使用默认真实实现。
+  exportSnapshot = exportStoreToSnapshot,
+  verifySnapshot = verifySnapshotStore,
 } = {}) {
   if (!dataDir) throw new Error("compactLogSegments 需要 dataDir");
   const inspect = inspectLogCompaction({ dataDir, maxBytes, maxSegments, maxAgeDays, now, force });
@@ -125,8 +128,8 @@ export function compactLogSegments({
       source.close(); source = null;
       return { ok: false, error: "压缩期间日志清单发生变化" };
     }
-    const exported = exportStoreToSnapshot({ store: source, targetDataDir: tmpDir, snapshotId, log, now });
-    const verified = verifySnapshotStore({ DatabaseSync, sourceStore: source, targetDataDir: tmpDir, log });
+    const exported = exportSnapshot({ store: source, targetDataDir: tmpDir, snapshotId, log, now });
+    const verified = verifySnapshot({ DatabaseSync, sourceStore: source, targetDataDir: tmpDir, log });
     source.close(); source = null;
     if (!verified.ok) {
       try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch {}

@@ -149,6 +149,19 @@ export class SnapshotBuilder {
     this.counts.calls += rows.length;
   }
 
+  // 未变化的会话直接搬运旧快照已压缩好的调用块，不重新解压/压缩。
+  addCallsBlockRaw(key, bytes, count) {
+    if (!bytes || !bytes.length) return;
+    if (!this.callsWriter) this.callsWriter = new BlockWriter(path.join(this.dir, "calls", "blocks.bin"));
+    this.callsWriter.open();
+    writeAll(this.callsWriter.fd, bytes, this.callsWriter.offset);
+    const entry = { offset: this.callsWriter.offset, bytes: bytes.length, count: Number(count) || 0 };
+    this.callsWriter.index.push(entry);
+    this.callsWriter.offset += bytes.length;
+    this.callsIndex.set(String(key), [entry.offset, entry.bytes, entry.count]);
+    this.counts.calls += entry.count;
+  }
+
   addLedgerBatch(rows) {
     if (!rows || !rows.length) return;
     if (!this.ledgerWriter) this.ledgerWriter = new BlockWriter(path.join(this.dir, "ledger", "blocks.bin"));
@@ -237,6 +250,17 @@ export class SnapshotReader {
     fs.readSync(this.callsBlocksFd, buf, 0, idx.bytes, idx.offset);
     const rows = JSON.parse(zlib.gunzipSync(buf).toString("utf8"));
     return Array.isArray(rows) ? rows : [];
+  }
+
+  readSessionCallsRaw(key) {
+    const idx = this.loadCallsIndex().get(String(key));
+    if (!idx || !idx.bytes) return null;
+    if (this.callsBlocksFd == null) {
+      this.callsBlocksFd = fs.openSync(path.join(this.dir, "calls", "blocks.bin"), "r");
+    }
+    const buf = Buffer.allocUnsafe(idx.bytes);
+    fs.readSync(this.callsBlocksFd, buf, 0, idx.bytes, idx.offset);
+    return { bytes: buf, count: idx.count };
   }
 
   _openHashFiles(prefix, withOwner) {

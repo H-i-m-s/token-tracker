@@ -43,6 +43,8 @@ function seedSnapshot(dataDir) {
   const src = openLogUsageStore({ DatabaseSync: Driver, dataDir: srcDir, file: path.join(srcDir, "usage.sqlite"), log });
   try {
     src.transaction(() => {
+      src.replaceSession({ key: "s0", file: FILE("s0"), turns: [TURN(1, 20)], calls: [CALL(1, "e0")] });
+      assert.equal(src.claimEntry("e0", "s0"), true);
       src.replaceSession({ key: "s1", file: FILE("s1"), turns: [TURN(1, 100)], calls: [CALL(1, "e1")] });
       assert.equal(src.claimEntry("e1", "s1"), true);
       src.insertLedgerEntries([LEDGER("led-1", 15)]);
@@ -122,8 +124,10 @@ test("日志段压缩：达到阈值才压，旧快照与日志增量合并成�
     const after = summary(store);
     assert.deepEqual(after, before, "压缩前后当前生效状态逐项一致");
     assert.equal(store.claimExists("e1"), true, "历史快照归属保留");
+    assert.equal(store.claimExists("e0"), true, "未改动会话的历史归属保留");
     assert.equal(store.claimExists("e2"), true, "日志新增归属保留");
     assert.equal(store.claimExists("e3"), false, "已释放归属不复活");
+    assert.equal(store.listSessionCalls("s0").length, 1, "未改动会话的调用块直接复用");
     assert.equal(store.listSessionCalls("s1").length, 2, "旧快照调用与新增调用合并");
     assert.equal(store.listSessionCalls("s2").length, 1);
     assert.equal(store.getMeta("last_scan"), "2026-12-20T10:02:00.000Z");
@@ -150,4 +154,49 @@ test("日志段压缩：阈值不足时不触碰原目录和清单", SKIP, () =>
   assert.equal(res.compacted, false);
   assert.equal(fs.readFileSync(path.join(dataDir, "usage-log", "manifest.json"), "utf8"), manifestBefore);
   assert.equal(fs.existsSync(path.join(dataDir, "usage-log", "snapshots", "snap-1")), true);
+});
+
+function seedWithLog() {
+  const dataDir = tmp("tt-compact-fail-");
+  seedSnapshot(dataDir);
+  const store = openLogUsageStore({ DatabaseSync: Driver, dataDir, file: path.join(dataDir, "usage.sqlite"), log });
+  try {
+    store.replaceSession({ key: "s2", file: FILE("s2"), turns: [TURN(1, 40)], calls: [CALL(1, "e2")] });
+  } finally { store.close(); }
+  const manifestBefore = fs.readFileSync(path.join(dataDir, "usage-log", "manifest.json"), "utf8");
+  return { dataDir, manifestBefore };
+}
+
+function assertUntouched(dataDir, manifestBefore) {
+  assert.equal(fs.readFileSync(path.join(dataDir, "usage-log", "manifest.json"), "utf8"), manifestBefore, "清单未被改写");
+  assert.deepEqual(fs.readdirSync(path.join(dataDir, "usage-log", "snapshots")), ["snap-1"], "旧快照保留");
+  assert.deepEqual(fs.readdirSync(dataDir).filter((n) => n.startsWith(".log-compact-") || n.startsWith("legacy-log-compaction-")), [], "临时目录和备份都清掉");
+  const store = openLogUsageStore({ DatabaseSync: Driver, dataDir, file: path.join(dataDir, "usage.sqlite"), log });
+  try {
+    assert.equal(store.listSessionCalls("s1").length, 1);
+    assert.equal(store.listSessionCalls("s2").length, 1);
+  } finally { store.close(); }
+}
+
+test("日志段压缩：校验失败保留原存储，返回失败", SKIP, () => {
+  const { dataDir, manifestBefore } = seedWithLog();
+  const res = compactLogSegments({
+    DatabaseSync: Driver, dataDir, log, force: true, now: () => T0 + 7000,
+    verifySnapshot: () => ({ ok: false, mismatches: ["calls(s1): 不一致"] }),
+  });
+  assert.equal(res.ok, false);
+  assert.match(res.error, /压缩校验失败/);
+  assertUntouched(dataDir, manifestBefore);
+});
+
+test("日志段压缩：换入阶段失败时回退旧目录，不留半套状态", SKIP, () => {
+  const { dataDir, manifestBefore } = seedWithLog();
+  const res = compactLogSegments({
+    DatabaseSync: Driver, dataDir, log, force: true, now: () => T0 + 8000,
+    exportSnapshot: () => ({ counts: { sessionFiles: 2 } }),
+    verifySnapshot: () => ({ ok: true, stats: { sessions: 2 } }),
+  });
+  assert.equal(res.ok, false);
+  assert.match(res.error, /ENOENT|no such file|会话数不一致/i);
+  assertUntouched(dataDir, manifestBefore);
 });

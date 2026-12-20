@@ -346,6 +346,23 @@ export function createJsonlScanLogStore({ file, log = () => {}, now = Date.now, 
   let timer = null;
   let closed = false;
 
+  function rewriteFile(list) {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    const text = list.map((r) => JSON.stringify(r)).join("\n") + (list.length ? "\n" : "");
+    const tmp = file + ".tmp-" + process.pid + "-" + Math.random().toString(36).slice(2);
+    const fd = fs.openSync(tmp, "w", 0o600);
+    try {
+      fs.writeSync(fd, text, 0, "utf8");
+      try { fs.fdatasyncSync(fd); } catch {}
+    } finally { try { fs.closeSync(fd); } catch {} }
+    try {
+      fs.renameSync(tmp, file);
+    } catch (e) {
+      try { fs.rmSync(tmp, { force: true }); } catch {}
+      throw e;
+    }
+  }
+
   function load() {
     try {
       const text = fs.readFileSync(file, "utf8");
@@ -360,9 +377,14 @@ export function createJsonlScanLogStore({ file, log = () => {}, now = Date.now, 
     } catch (e) {
       if (e && e.code !== "ENOENT") log?.warn?.("[token-tracker] scan_log 日志读取失败：", e?.message || e);
     }
-    // 文件里的行总是老到新；把超期行先筛掉
+    // 文件里的行总是老到新；把超期行先筛掉，并在文件仍有超期行时物理重写，避免 JSONL 无限增长。
     const kept = rows.filter((r) => r.at >= now() - SCAN_LOG_RETAIN_DAYS * DAY_MS);
-    if (kept.length !== rows.length) rows = kept;
+    if (kept.length !== rows.length) {
+      rows = kept;
+      try { rewriteFile(rows); } catch (e) {
+        log?.warn?.("[token-tracker] scan_log 过期行清理失败：", e?.message || e);
+      }
+    }
   }
   load();
 
@@ -384,7 +406,12 @@ export function createJsonlScanLogStore({ file, log = () => {}, now = Date.now, 
       fs.appendFileSync(file, text, "utf8");
       for (const r of out) rows.push(r);
       const before = now() - SCAN_LOG_RETAIN_DAYS * DAY_MS;
-      if (rows.some((r) => r.at < before)) rows = rows.filter((r) => r.at >= before);
+      if (rows.some((r) => r.at < before)) {
+        rows = rows.filter((r) => r.at >= before);
+        try { rewriteFile(rows); } catch (e) {
+          log?.warn?.("[token-tracker] scan_log 过期行清理失败：", e?.message || e);
+        }
+      }
       return out.length;
     } catch (e) {
       buf = out.concat(buf);

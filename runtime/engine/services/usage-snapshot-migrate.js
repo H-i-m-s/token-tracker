@@ -5,7 +5,7 @@
 import fs from "node:fs";
 import crypto from "node:crypto";
 import path from "node:path";
-import { SnapshotBuilder, SUMMARY_COLUMNS } from "./usage-snapshot.js";
+import { SnapshotBuilder, SnapshotReader, SUMMARY_COLUMNS } from "./usage-snapshot.js";
 import { SESSION_FILE_COLS, TURN_COLS, CALL_COLS, LEDGER_COLS } from "./usage-schema.js";
 import { createEmptyLogManifest, writeLogManifestAtomic } from "./usage-log-file.js";
 import { openLogUsageStore } from "./usage-log-store.js";
@@ -64,12 +64,36 @@ export function exportStoreToSnapshot({
   const claimsDigest = claimsHash.digest("hex");
   builder.writeClaims(claims);
 
-  // calls 按会话写入分块；导出时读取“最终生效”的 calls 视图，懒加载会话先补齐。
+  // calls 按会话写入分块；已有快照时，日志未改动过的会话直接搬运旧快照压缩块，只重建改动会话。
   const keys = base.session_files.map((row) => String(row[0]));
-  for (const key of keys) {
-    try { if (typeof store.ensureSessionCallsLoaded === "function") store.ensureSessionCallsLoaded(key); } catch {}
-    const rows = arrayRows(db, CALL_COLS, `SELECT ${CALL_COLS.join(", ")} FROM calls WHERE session_key = ? ORDER BY call_no`, [key]);
-    builder.addCallsSession(key, rows);
+  let oldSnapReader = null;
+  let changedSessions = null;
+  try {
+    const hints = typeof store.getStorageExportHints === "function" ? store.getStorageExportHints() : null;
+    if (hints?.snapshotDir && hints.changedSessions) {
+      oldSnapReader = new SnapshotReader(hints.snapshotDir, { log });
+      changedSessions = hints.changedSessions;
+      oldSnapReader.loadCallsIndex();
+    }
+  } catch (e) {
+    log?.warn?.("[token-tracker] 旧快照调用索引不可复用，改为全量重写：", e?.message || e);
+    try { oldSnapReader?.close?.(); } catch {}
+    oldSnapReader = null;
+    changedSessions = null;
+  }
+  try {
+    for (const key of keys) {
+      if (oldSnapReader && changedSessions && !changedSessions.has(key)) {
+        const raw = oldSnapReader.readSessionCallsRaw(key);
+        if (raw) builder.addCallsBlockRaw(key, raw.bytes, raw.count);
+        continue;
+      }
+      try { if (typeof store.ensureSessionCallsLoaded === "function") store.ensureSessionCallsLoaded(key); } catch {}
+      const rows = arrayRows(db, CALL_COLS, `SELECT ${CALL_COLS.join(", ")} FROM calls WHERE session_key = ? ORDER BY call_no`, [key]);
+      builder.addCallsSession(key, rows);
+    }
+  } finally {
+    try { oldSnapReader?.close?.(); } catch {}
   }
 
   // 账本原始行：快照历史 + 生效 SQL 行 + 日志帧里尚未落入主表的近期行，统一按 rid 去重。
@@ -161,16 +185,54 @@ export function verifySnapshotStore({
         rowsAsArrays(ddb, cols, `SELECT ${cols.join(", ")} FROM ${table} ORDER BY ${order}`));
     }
 
+    const targetManifest = JSON.parse(fs.readFileSync(path.join(targetDataDir, "usage-log", "manifest.json"), "utf8"));
+    const targetSnapshotId = targetManifest?.snapshot?.id || "snap-1";
+    const targetSnapDir = path.join(targetDataDir, "usage-log", "snapshots", targetSnapshotId);
+
     const keys = rowsAsArrays(sdb, ["key"], "SELECT key FROM session_files ORDER BY key").map((r) => String(r[0]));
     let callsTotal = 0;
-    for (const key of keys) {
-      try { sourceStore.ensureSessionCallsLoaded?.(key); } catch {}
-      try { target.ensureSessionCallsLoaded?.(key); } catch {}
-      const sql = `SELECT ${CALL_COLS.join(", ")} FROM calls WHERE session_key = ? ORDER BY call_no`;
-      const a = rowsAsArrays(sdb, CALL_COLS, sql, [key]);
-      const b = rowsAsArrays(ddb, CALL_COLS, sql, [key]);
-      callsTotal += a.length;
-      if (!sameRows(a, b)) { mismatches.push("calls(" + key + "): 不一致"); break; }
+    let reuseOld = null;
+    let reuseNew = null;
+    let reuseChanged = null;
+    try {
+      const hints = typeof sourceStore.getStorageExportHints === "function" ? sourceStore.getStorageExportHints() : null;
+      if (hints?.snapshotDir && hints.changedSessions) {
+        reuseOld = new SnapshotReader(hints.snapshotDir, { log });
+        reuseNew = new SnapshotReader(targetSnapDir, { log });
+        reuseChanged = hints.changedSessions;
+        reuseOld.loadCallsIndex();
+        reuseNew.loadCallsIndex();
+      }
+    } catch (e) {
+      log?.warn?.("[token-tracker] 快照核对无法复用调用块比较，改为逐会话加载：", e?.message || e);
+      try { reuseOld?.close?.(); } catch {}
+      try { reuseNew?.close?.(); } catch {}
+      reuseOld = null; reuseNew = null; reuseChanged = null;
+    }
+    try {
+      for (const key of keys) {
+        if (reuseOld && reuseNew && reuseChanged && !reuseChanged.has(key)) {
+          const aRaw = reuseOld.readSessionCallsRaw(key);
+          const bRaw = reuseNew.readSessionCallsRaw(key);
+          if (!aRaw && !bRaw) continue;
+          if (aRaw && bRaw && aRaw.count === bRaw.count && aRaw.bytes.equals(bRaw.bytes)) {
+            callsTotal += aRaw.count;
+            continue;
+          }
+          mismatches.push("calls(" + key + "): 复用块不一致");
+          break;
+        }
+        try { sourceStore.ensureSessionCallsLoaded?.(key); } catch {}
+        try { target.ensureSessionCallsLoaded?.(key); } catch {}
+        const sql = `SELECT ${CALL_COLS.join(", ")} FROM calls WHERE session_key = ? ORDER BY call_no`;
+        const a = rowsAsArrays(sdb, CALL_COLS, sql, [key]);
+        const b = rowsAsArrays(ddb, CALL_COLS, sql, [key]);
+        callsTotal += a.length;
+        if (!sameRows(a, b)) { mismatches.push("calls(" + key + "): 不一致"); break; }
+      }
+    } finally {
+      try { reuseOld?.close?.(); } catch {}
+      try { reuseNew?.close?.(); } catch {}
     }
 
     // 源侧去重归属与账本原始行的摘要，与快照构建时写入的摘要逐项比对。
@@ -180,9 +242,7 @@ export function verifySnapshotStore({
         .map((c) => ({ id: String(c.entry_id), owner: Number(c.owner) }));
     const claimsHash = crypto.createHash("sha256");
     for (const c of claims) claimsHash.update(c.id + "\u0000" + c.owner + "\n");
-    const targetManifest = JSON.parse(fs.readFileSync(path.join(targetDataDir, "usage-log", "manifest.json"), "utf8"));
-    const targetSnapshotId = targetManifest?.snapshot?.id || "snap-1";
-    const snapMeta = JSON.parse(fs.readFileSync(path.join(targetDataDir, "usage-log", "snapshots", targetSnapshotId, "meta.json"), "utf8"));
+    const snapMeta = JSON.parse(fs.readFileSync(path.join(targetSnapDir, "meta.json"), "utf8"));
     if (snapMeta.counts?.claims !== claims.length) mismatches.push("claims: 条数不一致");
     if (snapMeta.digests?.claims !== claimsHash.digest("hex")) mismatches.push("claims: 摘要不一致");
     for (const c of claims.slice(0, claimSample)) {
@@ -213,7 +273,7 @@ export function verifySnapshotStore({
     if (snapMeta.digests?.ledger !== ledgerHash.digest("hex")) mismatches.push("ledger: 摘要不一致");
 
     // 快照文件校验和：确保导出后文件没有被改写/损坏。
-    const snapDir = path.join(targetDataDir, "usage-log", "snapshots", snapMeta.id || "snap-1");
+    const snapDir = targetSnapDir;
     for (const [rel, want] of Object.entries(snapMeta.files || {})) {
       const fp = path.join(snapDir, rel);
       try {

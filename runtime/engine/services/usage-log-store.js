@@ -1826,6 +1826,15 @@ export function openLogUsageStore({
     try { if (!loadedCallSessions.has(key)) ensureSessionCallsLoaded(key); } catch {}
     try { return writer.prepare("SELECT * FROM calls WHERE session_key = ? ORDER BY at ASC, call_no ASC").all(key); } catch { return []; }
   }
+
+  // 给快照导出用的复用提示：当前生效快照目录，以及日志里改动过的会话键。
+  // 没在 changedSessions 里的会话，其调用块与旧快照完全一致，可直接搬运。
+  function getStorageExportHints() {
+    return {
+      snapshotDir: snapshotActive ? snapshotDir : null,
+      changedSessions: snapshotActive ? new Set(sessionFrameRefs.keys()) : null,
+    };
+  }
   // 导出日志帧里尚未进 SQLite 的账本原始行（用于迁移到快照或完整性核对）。
   function listLoggedLedgerRows() {
     const out = [];
@@ -1874,6 +1883,7 @@ export function openLogUsageStore({
     listLoggedLedgerRows,
     listEffectiveClaims,
     listEffectiveLedgerRows,
+    getStorageExportHints,
     getTransactionStats: () => ({ ...txStats }),
     claimEntry, claimExists, claimOwner, claimAllowsCatchup, releaseClaims, clearClaims,
     // 诊断/调试
