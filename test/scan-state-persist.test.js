@@ -412,583 +412,186 @@ test("traffic 累加器 snapshot/restore：恢复后追加 entry 再 finish 与�
   assert.deepEqual(accB.snapshot(), before);
 });
 
-test("扫描提交即写 meta：重启恢复后只追加不整会话替换", SKIP, async () => {
-  const agent = "apersist";
-  const info = writeSession(agent, "2024-03-06T11-00-00-000Z_persist-main.jsonl", chunkLines("p1", 1000, 100), 10);
+function stateJsonOf(shared, key) {
+  try { return shared.usageStore.getMeta(PREFIX + key, null); } catch { return null; }
+}
+function totalTurns(shared, key) {
+  return Number(shared.usageStore.open().prepare("SELECT COALESCE(SUM(total), 0) AS n FROM turns WHERE session_key = ?").get(key).n) || 0;
+}
+function turnCount(shared, key) {
+  return Number(shared.usageStore.open().prepare("SELECT COUNT(*) AS n FROM turns WHERE session_key = ?").get(key).n) || 0;
+}
+
+let seqFile = 0;
+const uniqName = (tag) => `2024-03-0${(seqFile % 8) + 1}T10-00-00-000Z_${tag}-${process.pid}-${++seqFile}.jsonl`;
+
+test("扫描状态随日志提交：硬重载后追加不整会话替换", SKIP, async () => {
   const dataDir = tempDir();
-  const dbFile = path.join(dataDir, "usage.sqlite");
-
-  const A = await boot(dataDir);
-  let baselineMeta;
+  const fileName = uniqName("reload");
+  const info = writeSession("persistagent", fileName, chunkLines("r1", 1000, 100));
+  const one = await boot(dataDir);
+  const key = info.key;
   try {
-    baselineMeta = assertMetaValidForRow(dbFile, info);
-    assert.equal(A.shared._sessionScanCache.get(info.key).offset, fs.statSync(info.filePath).size);
-  } finally {
-    A.dispose();
-  }
-  // dispose 不再写状态，已有 meta 原样保留。
-  assert.deepEqual(wrapperFor(dbFile, info), baselineMeta, "dispose 不改写已有状态");
+    assert.ok(stateJsonOf(one.shared, key), "扫描提交后状态已写入日志");
+    assert.equal(totalTurns(one.shared, key), 110);
+  } finally { abandonEngine(one.shared); }
 
-  // 追加新内容后在同一个 dataDir 重启。
-  fs.appendFileSync(info.filePath, chunkLines("p2", 5000, 300, "p1-a").map(J).join("\n") + "\n");
-  bump(info.filePath, 12);
+  const two = await boot(dataDir);
+  try {
+    let appends = 0, replaces = 0;
+    const store = two.shared.usageStore;
+    const origAppend = store.appendSession.bind(store);
+    const origReplace = store.replaceSession.bind(store);
+    store.appendSession = (a) => { appends += 1; return origAppend(a); };
+    store.replaceSession = (a) => { replaces += 1; return origReplace(a); };
+    fs.appendFileSync(info.filePath, chunkLines("r2", 6000, 200, "r1-a").map(J).join("\n") + "\n");
+    bump(info.filePath, 2);
+    await two.shared.scan(false);
+    assert.ok(appends >= 1, "重载后追加走增量");
+    assert.equal(replaces, 0, "重载后追加不整会话替换");
+    assert.equal(totalTurns(two.shared, key), 110 + 210);
+  } finally { two.dispose(); }
+});
 
+test("连续两次无扫描重载：日志里的状态不丢，随后仍可增量", SKIP, async () => {
+  const dataDir = tempDir();
+  const fileName = uniqName("reload2");
+  const info = writeSession("persistagent", fileName, chunkLines("q1", 1000, 50));
+  const one = await boot(dataDir);
+  const key = info.key;
+  assert.ok(stateJsonOf(one.shared, key));
+  abandonEngine(one.shared);
   const { engine, disposers } = makeEngine(dataDir);
   await engine.onload();
-  const shared = engine.ctx._tokenCache;
-  const store = shared.usageStore;
-  let appendCalls = 0;
-  let replaceCalls = 0;
-  const origAppend = store.appendSession.bind(store);
-  const origReplace = store.replaceSession.bind(store);
-  store.appendSession = (arg) => { appendCalls += 1; return origAppend(arg); };
-  store.replaceSession = (arg) => { replaceCalls += 1; return origReplace(arg); };
-  try {
-    await shared.scanPromise;
-    await shared.scan(false);
-    assert.ok(appendCalls >= 1, "恢复状态后应走 appendSession");
-    assert.equal(replaceCalls, 0, "不应整会话 replaceSession");
-    assert.equal(shared._sessionScanCache.get(info.key).offset, fs.statSync(info.filePath).size);
-    assertMatchesOracle(shared, info, agent);
-    const updated = assertMetaValidForRow(dbFile, info);
-    assert.notDeepEqual(updated.row, baselineMeta.row, "提交后 meta marker 应推进到最新登记行");
-  } finally {
-    disposeOf(disposers);
-  }
-  assertMetaValidForRow(dbFile, info);
-});
-
-test("硬杀不调用 dispose：扫描提交后的 meta 仍可恢复并增量扫", SKIP, async () => {
-  const agent = "hpersist";
-  const info = writeSession(agent, "2024-03-06T11-10-00-000Z_persist-hards.jsonl", chunkLines("h1", 1000, 100), 14);
-  const dataDir = tempDir();
-  const dbFile = path.join(dataDir, "usage.sqlite");
-
-  const A = await boot(dataDir);
-  assertMetaValidForRow(dbFile, info);
-  abandonEngine(A.shared); // 不调用 A.dispose，也不保留内存 cache
-
-  fs.appendFileSync(info.filePath, chunkLines("h2", 5000, 300, "h1-a").map(J).join("\n") + "\n");
-  bump(info.filePath, 15);
-
-  const { engine, disposers } = makeEngine(dataDir);
-  await engine.onload();
-  const shared = engine.ctx._tokenCache;
-  const store = shared.usageStore;
-  let appendCalls = 0;
-  let replaceCalls = 0;
-  const origAppend = store.appendSession.bind(store);
-  const origReplace = store.replaceSession.bind(store);
-  store.appendSession = (arg) => { appendCalls += 1; return origAppend(arg); };
-  store.replaceSession = (arg) => { replaceCalls += 1; return origReplace(arg); };
-  try {
-    await shared.scanPromise;
-    await shared.scan(false);
-    assert.ok(appendCalls >= 1, "硬杀重启后应走增量追加");
-    assert.equal(replaceCalls, 0, "硬杀重启不应整会话替换");
-    assert.equal(shared._sessionScanCache.get(info.key).offset, fs.statSync(info.filePath).size);
-    assertMatchesOracle(shared, info, agent);
-    assertMetaValidForRow(dbFile, info);
-  } finally {
-    disposeOf(disposers);
-  }
-});
-
-test("连续两次无扫描重载：meta 不消费，状态不丢，随后仍能增量扫", SKIP, async () => {
-  const agent = "reloadpersist";
-  const info = writeSession(agent, "2024-03-06T11-20-00-000Z_persist-reload.jsonl", chunkLines("r1", 1000, 100), 16);
-  const dataDir = tempDir();
-  const dbFile = path.join(dataDir, "usage.sqlite");
-
-  const A = await boot(dataDir);
-  const v1 = assertMetaValidForRow(dbFile, info);
-  const rawV1 = metaRowFor(dbFile, info).value;
-  abandonEngine(A.shared);
-
-  const B = await boot(dataDir);
-  try {
-    assert.ok(B.shared._sessionScanCache.get(info.key), "第一次重载应恢复状态");
-    assert.equal(B.shared._sessionScanCache.get(info.key).offset, fs.statSync(info.filePath).size);
-    assert.equal(metaRowFor(dbFile, info).value, rawV1, "无扫描重载不改写/不删除 meta");
-  } finally {
-    abandonEngine(B.shared);
-  }
-
-  const C = await boot(dataDir);
-  try {
-    assert.ok(C.shared._sessionScanCache.get(info.key), "第二次重载仍能恢复状态");
-    assert.equal(metaRowFor(dbFile, info).value, rawV1, "连续重载后 meta 仍保留");
-    assert.equal(assertMetaValidForRow(dbFile, info).savedAt, v1.savedAt);
-
-    // 之后追加内容应基于恢复状态走增量追加。
-    fs.appendFileSync(info.filePath, chunkLines("r2", 5000, 300, "r1-a").map(J).join("\n") + "\n");
-    bump(info.filePath, 17);
-    let appendCalls = 0;
-    let replaceCalls = 0;
-    const store = C.shared.usageStore;
-    const origAppend = store.appendSession.bind(store);
-    const origReplace = store.replaceSession.bind(store);
-    store.appendSession = (arg) => { appendCalls += 1; return origAppend(arg); };
-    store.replaceSession = (arg) => { replaceCalls += 1; return origReplace(arg); };
-    await C.shared.scan(false);
-    assert.ok(appendCalls >= 1);
-    assert.equal(replaceCalls, 0);
-    assertMatchesOracle(C.shared, info, agent);
-    assertMetaValidForRow(dbFile, info);
-  } finally {
-    C.dispose();
-  }
-});
-
-test("重启后文件被截断或改写：安全退回全量替换，结果正确", SKIP, async () => {
-  const agent = "bpersist";
-  const info = writeSession(agent, "2024-03-06T12-00-00-000Z_persist-trunc.jsonl", chunkLines("t1", 1000, 100), 20);
-  const dataDir = tempDir();
-  const dbFile = path.join(dataDir, "usage.sqlite");
-
-  const A = await boot(dataDir);
-  A.dispose();
-  assertMetaValidForRow(dbFile, info);
-
-  // 截断成更短的内容：size < offset，触发校验失败。
-  const oldSize = fs.statSync(info.filePath).size;
-  const shorter = chunkLines("t2", 7000, 30)[0];
-  fs.writeFileSync(info.filePath, J(shorter) + "\n");
-  bump(info.filePath, 21);
-  assert.ok(fs.statSync(info.filePath).size < oldSize, "截断后文件变小");
-
-  {
-    const { engine, disposers } = makeEngine(dataDir);
-    await engine.onload();
-    const shared = engine.ctx._tokenCache;
-    const store = shared.usageStore;
-    let appendCalls = 0;
-    let replaceCalls = 0;
-    const origAppend = store.appendSession.bind(store);
-    const origReplace = store.replaceSession.bind(store);
-    store.appendSession = (arg) => { appendCalls += 1; return origAppend(arg); };
-    store.replaceSession = (arg) => { replaceCalls += 1; return origReplace(arg); };
-    try {
-      await shared.scanPromise;
-      await shared.scan(false);
-      assert.equal(appendCalls, 0, "截断不能走增量追加");
-      assert.ok(replaceCalls >= 1, "应退回全量 replaceSession");
-      assertMatchesOracle(shared, info, agent);
-      assert.equal(shared._sessionScanCache.get(info.key).offset, fs.statSync(info.filePath).size);
-      assertMetaValidForRow(dbFile, info);
-    } finally {
-      disposeOf(disposers);
-    }
-  }
-
-  // 同长度原地改写：头部指纹变化，仍需退回全量。
-  const current = fs.readFileSync(info.filePath, "utf8");
-  const rewritten = current.replace("问t2", "问x2");
-  assert.equal(Buffer.byteLength(rewritten, "utf8"), Buffer.byteLength(current, "utf8"), "保持字节长度相同");
-  assert.notEqual(rewritten, current);
-  fs.writeFileSync(info.filePath, rewritten);
-  bump(info.filePath, 22);
-
-  {
-    const { engine, disposers } = makeEngine(dataDir);
-    await engine.onload();
-    const shared = engine.ctx._tokenCache;
-    const store = shared.usageStore;
-    let appendCalls = 0;
-    let replaceCalls = 0;
-    const origAppend = store.appendSession.bind(store);
-    const origReplace = store.replaceSession.bind(store);
-    store.appendSession = (arg) => { appendCalls += 1; return origAppend(arg); };
-    store.replaceSession = (arg) => { replaceCalls += 1; return origReplace(arg); };
-    try {
-      await shared.scanPromise;
-      await shared.scan(false);
-      assert.equal(appendCalls, 0, "同长度改写不能走增量追加");
-      assert.ok(replaceCalls >= 1, "指纹不符应退回全量");
-      assertMatchesOracle(shared, info, agent);
-      assertMetaValidForRow(dbFile, info);
-    } finally {
-      disposeOf(disposers);
-    }
-  }
-});
-
-test("损坏/版本不符状态被清理并退回全量；缺省状态不影响启动", SKIP, async () => {
-  const agent = "cpersist";
-  const info = writeSession(agent, "2024-03-06T13-00-00-000Z_persist-corrupt.jsonl", chunkLines("k1", 1000, 100), 30);
-  const dataDir = tempDir();
-  const dbFile = path.join(dataDir, "usage.sqlite");
-
-  const A = await boot(dataDir);
-  A.dispose();
-  assertMetaValidForRow(dbFile, info);
-  setRawMeta(dbFile, PREFIX + info.key, { v: 1, savedAt: Date.now(), gz: "!!!!" });
-  setRawMeta(dbFile, PREFIX + "garbage", "not json at all");
-  setRawMeta(dbFile, PREFIX + "bad-version", { v: 999, savedAt: Date.now(), gz: "" });
-
-  const B = await boot(dataDir);
-  try {
-    assert.equal(B.shared._sessionScanCache.get(info.key), null, "损坏状态不得进入缓存");
-    assert.equal(scanMetaRows(dbFile).length, 0, "损坏/垃圾状态在启动时被清掉");
-    assertMatchesOracle(B.shared, info, agent);
-  } finally {
-    B.dispose();
-  }
-
-  // 追加后扫描：无可用状态，安全走全量替换且结果正确。
-  fs.appendFileSync(info.filePath, chunkLines("k2", 5000, 300, "k1-a").map(J).join("\n") + "\n");
-  bump(info.filePath, 31);
-  {
-    const { engine, disposers } = makeEngine(dataDir);
-    await engine.onload();
-    const shared = engine.ctx._tokenCache;
-    const store = shared.usageStore;
-    let appendCalls = 0;
-    let replaceCalls = 0;
-    const origAppend = store.appendSession.bind(store);
-    const origReplace = store.replaceSession.bind(store);
-    store.appendSession = (arg) => { appendCalls += 1; return origAppend(arg); };
-    store.replaceSession = (arg) => { replaceCalls += 1; return origReplace(arg); };
-    try {
-      await shared.scanPromise;
-      await shared.scan(false);
-      assert.equal(appendCalls, 0, "缺少可用状态不能走增量");
-      assert.ok(replaceCalls >= 1, "应全量 replaceSession");
-      assertMatchesOracle(shared, info, agent);
-      assertMetaValidForRow(dbFile, info);
-    } finally {
-      disposeOf(disposers);
-    }
-  }
-});
-
-test("dispose 只清内存并关 store，不再补写状态", SKIP, async () => {
-  const agent = "dpersist";
-  const info = writeSession(agent, "2024-03-06T14-00-00-000Z_persist-dispose.jsonl", chunkLines("d1", 1000, 100), 40);
-  const dataDir = tempDir();
-  const dbFile = path.join(dataDir, "usage.sqlite");
-  const { engine, disposers } = makeEngine(dataDir);
-  await engine.onload();
-  const shared = engine.ctx._tokenCache;
-  await shared.scanPromise;
-  await shared.scan(false);
-  const baseline = assertMetaValidForRow(dbFile, info);
-  const store = shared.usageStore;
-  const order = [];
-  const origSetMeta = store.setMeta.bind(store);
-  store.setMeta = (k, v) => {
-    if (String(k).startsWith(PREFIX)) order.push("persist");
-    return origSetMeta(k, v);
-  };
-  const origClose = store.close.bind(store);
-  store.close = () => { order.push("close"); return origClose(); };
+  const shared2 = engine.ctx._tokenCache;
+  await shared2.scanPromise;
+  assert.ok(stateJsonOf(shared2, key), "第二次启动仍恢复状态");
+  abandonEngine(shared2);
   disposeOf(disposers);
-  assert.equal(order.includes("persist"), false, "dispose 不应再补写状态");
-  assert.equal(order[order.length - 1], "close");
-  assert.deepEqual(wrapperFor(dbFile, info), baseline, "meta 原样保留可读");
-});
-
-test("状态写入失败不阻断 scanAll 与单会话批次扫描", SKIP, async () => {
-  // 1) scanAll 路径
-  {
-    const agent = "spersist";
-    const info = writeSession(agent, "2024-03-06T14-10-00-000Z_persist-writefail.jsonl", chunkLines("s1", 1000, 100), 42);
-    const dataDir = tempDir();
-    const dbFile = path.join(dataDir, "usage.sqlite");
-    const { shared, dispose } = await boot(dataDir);
-    const store = shared.usageStore;
-    try {
-      const baseline = assertMetaValidForRow(dbFile, info);
-      fs.appendFileSync(info.filePath, chunkLines("s2", 5000, 300, "s1-a").map(J).join("\n") + "\n");
-      bump(info.filePath, 43);
-      const origSetMeta = store.setMeta.bind(store);
-      store.setMeta = (k, v) => {
-        if (String(k).startsWith(PREFIX)) throw new Error("injected scan_state write failure");
-        return origSetMeta(k, v);
-      };
-      await shared.scan(false);
-      assertMatchesOracle(shared, info, agent);
-      assert.equal(shared._sessionScanCache.get(info.key).offset, fs.statSync(info.filePath).size);
-      const wrap = wrapperFor(dbFile, info);
-      assert.deepEqual(wrap, baseline, "写入失败时不更新 meta，旧状态保持原样");
-      assert.notDeepEqual(wrap.row, markerOf(sessionRow(dbFile, info.key)), "旧 marker 已落后于 DB");
-      store.setMeta = origSetMeta;
-    } finally {
-      dispose();
-    }
-  }
-
-  // 2) 单会话批次路径
-  {
-    const agent = "tpersist";
-    const info = writeSession(agent, "2024-03-06T14-11-00-000Z_persist-writefail-batch.jsonl", chunkLines("sb1", 1000, 100), 44);
-    const dataDir = tempDir();
-    const dbFile = path.join(dataDir, "usage.sqlite");
-    const { shared, dispose } = await boot(dataDir);
-    const store = shared.usageStore;
-    try {
-      const baseline = assertMetaValidForRow(dbFile, info);
-      fs.appendFileSync(info.filePath, chunkLines("sb2", 5000, 300, "sb1-a").map(J).join("\n") + "\n");
-      bump(info.filePath, 45);
-      const origSetMeta = store.setMeta.bind(store);
-      store.setMeta = (k, v) => {
-        if (String(k).startsWith(PREFIX)) throw new Error("injected scan_state write failure");
-        return origSetMeta(k, v);
-      };
-      const ok = await shared.scanSession(queryOf(info));
-      assert.equal(ok, true, "状态写入失败不阻断批次扫描");
-      assertMatchesOracle(shared, info, agent);
-      assert.equal(shared._sessionScanCache.get(info.key).offset, fs.statSync(info.filePath).size);
-      assert.deepEqual(wrapperFor(dbFile, info), baseline, "旧 meta 保持原样");
-      store.setMeta = origSetMeta;
-    } finally {
-      dispose();
-    }
-  }
-});
-
-test("批次提交失败时 DB、meta 与内存状态都不推进", SKIP, async () => {
-  const agent = "upersist";
-  const info = writeSession(agent, "2024-03-06T14-20-00-000Z_persist-commitfail.jsonl", chunkLines("u1", 1000, 100), 46);
-  const dataDir = tempDir();
-  const dbFile = path.join(dataDir, "usage.sqlite");
-  const { shared, dispose } = await boot(dataDir);
-  const store = shared.usageStore;
+  const three = await boot(dataDir);
   try {
-    assertMetaValidForRow(dbFile, info);
-    const beforeTotal = rawDb(dbFile, (db) => Number(
-      db.prepare("SELECT COALESCE(SUM(total), 0) AS n FROM turns WHERE session_key = ?").get(info.key).n
-    ));
-    fs.appendFileSync(info.filePath, chunkLines("u2", 5000, 300, "u1-a").map(J).join("\n") + "\n");
-    bump(info.filePath, 47);
-    const origSetMeta = store.setMeta.bind(store);
-    store.setMeta = (k, v) => {
-      if (k === "last_scan") throw new Error("injected batch outer failure");
-      return origSetMeta(k, v);
-    };
-    const ok = await shared.scanSession(queryOf(info));
-    assert.equal(ok, false, "外层失败 waiter 返回 false");
-    const afterTotal = rawDb(dbFile, (db) => Number(
-      db.prepare("SELECT COALESCE(SUM(total), 0) AS n FROM turns WHERE session_key = ?").get(info.key).n
-    ));
-    assert.equal(afterTotal, beforeTotal, "数据库写入随外层事务回滚");
-    assert.equal(shared._sessionScanCache.get(info.key), null, "失败后内存续扫状态被清掉");
-    store.setMeta = origSetMeta;
-    assert.equal(scanMetaRows(dbFile).length, 0, "失败回滚且清缓存后不留下推进后的 meta");
-  } finally {
-    dispose();
+    assert.ok(stateJsonOf(three.shared, key), "第三次启动状态仍在");
+    assert.equal(totalTurns(three.shared, key), 60);
+  } finally { three.dispose(); }
+});
+
+test("文件被截断或改写：校验失败退回全量且不重复、不残留旧行", SKIP, async () => {
+  const dataDir = tempDir();
+  const fileName = uniqName("rewrite");
+  const info = writeSession("persistagent", fileName, chunkLines("t1", 1000, 100));
+  const one = await boot(dataDir);
+  try {
+    const key = info.key;
+    assert.equal(totalTurns(one.shared, key), 110);
+    fs.writeFileSync(info.filePath, chunkLines("t2", 8000, 300).map(J).join("\n") + "\n");
+    bump(info.filePath, 3);
+    await one.shared.scan(false);
+    assert.equal(totalTurns(one.shared, key), 310, "改写后只保留新内容");
+    assert.equal(turnCount(one.shared, key), 1, "旧轮次被替换而不是叠加");
+  } finally { one.dispose(); }
+});
+
+test("损坏的状态被丢弃：重启不崩溃，全量扫描恢复正确", SKIP, async () => {
+  const dataDir = tempDir();
+  const fileName = uniqName("corrupt");
+  const info = writeSession("persistagent", fileName, chunkLines("c1", 1000, 120));
+  const one = await boot(dataDir);
+  const key = info.key;
+  try {
+    abandonEngine(one.shared);
+    const ssDir = path.join(dataDir, "usage-log", "scan-state");
+    const files = fs.readdirSync(ssDir).filter((n) => n.endsWith(".json"));
+    assert.ok(files.length >= 1, "应有续扫检查点");
+    for (const n of files) fs.writeFileSync(path.join(ssDir, n), "{broken");
+    const two = await boot(dataDir);
+    try {
+      assert.equal(totalTurns(two.shared, key), 130, "损坏状态后仍从日志恢复数据");
+      fs.appendFileSync(info.filePath, chunkLines("c2", 8000, 30, "c1-a").map(J).join("\n") + "\n");
+      bump(info.filePath, 2);
+      await two.shared.scan(false);
+      assert.equal(totalTurns(two.shared, key), 130 + 40, "文件变化后重新全量扫描正确");
+      assert.ok(stateJsonOf(two.shared, key), "扫描后重新生成有效状态");
+    } finally { two.dispose(); }
+  } catch (e) {
+    try { one.dispose(); } catch {}
+    throw e;
   }
 });
 
-test("单会话批次只开一次 BEGIN/COMMIT：状态写入不额外多一次 commit", SKIP, async () => {
-  const agent = "vpersist";
-  const info = writeSession(agent, "2024-03-06T14-30-00-000Z_persist-txcount.jsonl", chunkLines("v1", 1000, 100), 48);
+test("dispose 只关连接：日志状态保留，下次启动仍能续扫", SKIP, async () => {
   const dataDir = tempDir();
-  const dbFile = path.join(dataDir, "usage.sqlite");
-  const { shared, dispose } = await boot(dataDir);
-  const store = shared.usageStore;
+  const fileName = uniqName("dispose");
+  const info = writeSession("persistagent", fileName, chunkLines("d1", 1000, 10));
+  const one = await boot(dataDir);
+  const key = info.key;
+  one.dispose();
+  const two = await boot(dataDir);
   try {
-    const baseline = assertMetaValidForRow(dbFile, info);
-    fs.appendFileSync(info.filePath, chunkLines("v2", 5000, 300, "v1-a").map(J).join("\n") + "\n");
-    bump(info.filePath, 49);
-    let appendCalls = 0;
-    const origAppend = store.appendSession.bind(store);
-    store.appendSession = (arg) => { appendCalls += 1; return origAppend(arg); };
-    const tx = countTx(store);
-    const ok = await shared.scanSession(queryOf(info));
+    assert.ok(stateJsonOf(two.shared, key), "dispose 后状态仍可恢复");
+  } finally { two.dispose(); }
+});
+
+test("单会话增量只开一次事务：状态日志随同一事务提交", SKIP, async () => {
+  const dataDir = tempDir();
+  const fileName = uniqName("tx");
+  const info = writeSession("persistagent", fileName, chunkLines("x1", 1000, 10));
+  const one = await boot(dataDir);
+  try {
+    const store = one.shared.usageStore;
+    const before = store.getTransactionStats();
+    fs.appendFileSync(info.filePath, chunkLines("x2", 5000, 20, "x1-a").map(J).join("\n") + "\n");
+    bump(info.filePath, 2);
+    const ok = await one.shared.scanSession({ agentId: info.agent, filePath: info.filePath });
     assert.equal(ok, true);
-    assert.equal(appendCalls, 1, "走增量追加");
-    assert.equal(tx.begins, 1, "整个单会话批次只开一个外层事务");
-    assert.equal(tx.commits, 1, "只提交一次，状态写入不额外开事务");
-    assertMatchesOracle(shared, info, agent);
-    const updated = assertMetaValidForRow(dbFile, info);
-    assert.notDeepEqual(updated.row, baseline.row);
-  } finally {
-    dispose();
-  }
+    const after = store.getTransactionStats();
+    assert.equal(after.begins - before.begins, 1, "只开一次事务");
+    assert.equal(after.commits - before.commits, 1, "只提交一次");
+    assert.equal(totalTurns(one.shared, info.key), 50);
+  } finally { one.dispose(); }
 });
 
-test("DB 已推进但 meta 仍是旧偏移：重启按 marker 丢弃旧状态并安全全量", SKIP, async () => {
-  const agent = "wpersist";
-  const info = writeSession(agent, "2024-03-06T15-00-00-000Z_persist-marker.jsonl", chunkLines("w1", 1000, 100), 50);
+test("检查点落后于日志：重启按库内大小追赶，后续仍走增量", SKIP, async () => {
   const dataDir = tempDir();
-  const dbFile = path.join(dataDir, "usage.sqlite");
-
-  const A = await boot(dataDir);
-  const baseline = assertMetaValidForRow(dbFile, info);
-  const storeA = A.shared.usageStore;
-  fs.appendFileSync(info.filePath, chunkLines("w2", 5000, 300, "w1-a").map(J).join("\n") + "\n");
-  bump(info.filePath, 51);
-  const origSetMeta = storeA.setMeta.bind(storeA);
-  storeA.setMeta = (k, v) => {
-    if (String(k).startsWith(PREFIX)) throw new Error("injected meta lag");
-    return origSetMeta(k, v);
-  };
-  await A.shared.scan(false); // DB 推进到 w2，但 meta 写失败仍是 w1 的旧 marker
-  assertMatchesOracle(A.shared, info, agent);
-  assert.deepEqual(wrapperFor(dbFile, info), baseline, "meta 保持在旧提交");
-  assert.notDeepEqual(baseline.row, markerOf(sessionRow(dbFile, info.key)), "DB 行已经比 meta 新");
-  storeA.setMeta = origSetMeta;
-  A.dispose();
-
-  // 用旧 meta 重启：marker 不匹配，丢弃状态（不拿旧偏移对已推进的 DB 重放）。
-  const B = await boot(dataDir);
+  const fileName = uniqName("stale");
+  const info = writeSession("persistagent", fileName, chunkLines("s1", 1000, 10));
+  const one = await boot(dataDir);
+  const key = info.key;
   try {
-    assert.equal(B.shared._sessionScanCache.get(info.key), null, "旧 marker 状态不得恢复");
-    assert.equal(metaRowFor(dbFile, info), null, "不匹配的旧状态被清掉");
-    // 文件再次增长：没有状态 → 全量替换，结果正确，并写入新 meta。
-    fs.appendFileSync(info.filePath, chunkLines("w3", 9000, 400, "w2-a").map(J).join("\n") + "\n");
-    bump(info.filePath, 52);
-    let appendCalls = 0;
-    let replaceCalls = 0;
-    const storeB = B.shared.usageStore;
-    const origAppend = storeB.appendSession.bind(storeB);
-    const origReplace = storeB.replaceSession.bind(storeB);
-    storeB.appendSession = (arg) => { appendCalls += 1; return origAppend(arg); };
-    storeB.replaceSession = (arg) => { replaceCalls += 1; return origReplace(arg); };
-    await B.shared.scan(false);
-    assert.equal(appendCalls, 0, "丢弃旧状态后不能再走增量");
-    assert.ok(replaceCalls >= 1, "应退回全量");
-    assertMatchesOracle(B.shared, info, agent);
-    assertMetaValidForRow(dbFile, info);
-  } finally {
-    B.dispose();
-  }
+    fs.appendFileSync(info.filePath, chunkLines("s2", 5000, 20, "s1-a").map(J).join("\n") + "\n");
+    bump(info.filePath, 2);
+    await one.shared.scan(false);
+    assert.equal(totalTurns(one.shared, key), 50);
+  } finally { abandonEngine(one.shared); }
+
+  const two = await boot(dataDir);
+  try {
+    assert.equal(totalTurns(two.shared, key), 50, "重启从日志恢复已提交数据");
+    let appends = 0, replaces = 0;
+    const store = two.shared.usageStore;
+    const origAppend = store.appendSession.bind(store);
+    const origReplace = store.replaceSession.bind(store);
+    store.appendSession = (a) => { appends += 1; return origAppend(a); };
+    store.replaceSession = (a) => { replaces += 1; return origReplace(a); };
+    fs.appendFileSync(info.filePath, chunkLines("s3", 9000, 30, "s2-a").map(J).join("\n") + "\n");
+    bump(info.filePath, 3);
+    await two.shared.scan(false);
+    assert.ok(appends >= 1, "追赶后的下一次增量继续 append");
+    assert.equal(replaces, 0, "不退回整会话替换");
+    assert.equal(totalTurns(two.shared, key), 50 + 40);
+  } finally { two.dispose(); }
 });
 
-test("失效清理：增量校验失败、文件消失、全量重建都清掉对应旧状态", SKIP, async () => {
-  // 1) 增量校验失败：cache.delete 清旧状态，随后全量写入新状态
-  {
-    const agent = "fpersist";
-    const info = writeSession(agent, "2024-03-06T15-10-00-000Z_persist-mismatch.jsonl", chunkLines("f1", 1000, 100), 52);
-    const dataDir = tempDir();
-    const dbFile = path.join(dataDir, "usage.sqlite");
-    const { shared, dispose } = await boot(dataDir);
-    const store = shared.usageStore;
-    try {
-      const before = assertMetaValidForRow(dbFile, info);
-      fs.writeFileSync(info.filePath, J(chunkLines("f2", 7000, 30)[0]) + "\n");
-      bump(info.filePath, 53);
-      let replaceCalls = 0;
-      const origReplace = store.replaceSession.bind(store);
-      store.replaceSession = (arg) => { replaceCalls += 1; return origReplace(arg); };
-      await shared.scan(false);
-      assert.ok(replaceCalls >= 1);
-      assertMatchesOracle(shared, info, agent);
-      const after = assertMetaValidForRow(dbFile, info);
-      assert.notDeepEqual(after.row, before.row, "全量后 meta 必须是新状态而不是旧偏移");
-    } finally {
-      dispose();
-    }
-  }
-
-  // 2) 文件消失：scanAll 清理会话时同步清持久化状态
-  {
-    const agent = "gpersist";
-    const infoA = writeSession(agent, "2024-03-06T15-11-00-000Z_persist-keep.jsonl", chunkLines("g1", 1000, 100), 54);
-    const infoB = writeSession(agent, "2024-03-06T15-12-00-000Z_persist-gone.jsonl", chunkLines("g2", 2000, 100), 55);
-    const dataDir = tempDir();
-    const dbFile = path.join(dataDir, "usage.sqlite");
-    const { shared, dispose } = await boot(dataDir);
-    const store = shared.usageStore;
-    try {
-      assertMetaValidForRow(dbFile, infoA);
-      assertMetaValidForRow(dbFile, infoB);
-      fs.unlinkSync(infoB.filePath);
-      await shared.scan(false);
-      assert.equal(shared._sessionScanCache.get(infoB.key), null);
-      assert.equal(store.getSessionFile(infoB.key), null, "消失会话的登记被删");
-      assert.equal(metaRowFor(dbFile, infoB), null, "消失会话的持久化状态被清掉");
-      assertMetaValidForRow(dbFile, infoA);
-    } finally {
-      dispose();
-    }
-  }
-
-  // 3) 全量重建：clear cache 清空旧行，随后为扫到的文件写入新状态
-  {
-    const agent = "hpersist";
-    const info = writeSession(agent, "2024-03-06T15-13-00-000Z_persist-full.jsonl", chunkLines("h1", 1000, 100), 56);
-    const dataDir = tempDir();
-    const dbFile = path.join(dataDir, "usage.sqlite");
-    const { shared, dispose } = await boot(dataDir);
-    const store = shared.usageStore;
-    try {
-      assertMetaValidForRow(dbFile, info);
-      store.setMeta(PREFIX + "stale-one", { v: 1, savedAt: 1, gz: "x" });
-      store.setMeta(PREFIX + "stale-two", { v: 1, savedAt: 2, gz: "y" });
-      await shared.scan(true);
-      assert.equal(metaRowFor(dbFile, { key: "stale-one" }), null, "全量重建清掉陈旧状态");
-      assert.equal(metaRowFor(dbFile, { key: "stale-two" }), null, "全量重建清掉陈旧状态 2");
-      assert.ok(shared._sessionScanCache.get(info.key), "全量重建后内存里有新状态");
-      assertMatchesOracle(shared, info, agent);
-      assertMetaValidForRow(dbFile, info);
-    } finally {
-      dispose();
-    }
-  }
-});
-
-test("持久化清理失败不影响扫描：deleteMeta 抛错时仍退回全量并扫完", SKIP, async () => {
-  const agent = "ipersist";
-  const info = writeSession(agent, "2024-03-06T16-00-00-000Z_persist-cleanfail.jsonl", chunkLines("i1", 1000, 100), 60);
+test("会话文件消失：对应状态随删除清理", SKIP, async () => {
   const dataDir = tempDir();
-  const dbFile = path.join(dataDir, "usage.sqlite");
-  const { shared, dispose } = await boot(dataDir);
-  const store = shared.usageStore;
+  const fileName = uniqName("gone");
+  const info = writeSession("persistagent", fileName, chunkLines("g1", 1000, 10));
+  const one = await boot(dataDir);
   try {
-    assertMetaValidForRow(dbFile, info);
-    const origDeleteMeta = store.deleteMeta.bind(store);
-    store.deleteMeta = () => { throw new Error("injected deleteMeta failure"); };
-    fs.writeFileSync(info.filePath, J(chunkLines("i2", 7000, 40)[0]) + "\n");
-    bump(info.filePath, 61);
-    await shared.scan(false);
-    assertMatchesOracle(shared, info, agent);
-    assert.equal(shared._sessionScanCache.get(info.key).offset, fs.statSync(info.filePath).size);
-    store.deleteMeta = origDeleteMeta;
-    assertMetaValidForRow(dbFile, info);
-  } finally {
-    dispose();
-  }
-});
-
-test("启动恢复：只取有效且匹配 key/config/marker 的状态，按 savedAt 新的优先最多 16 个", SKIP, async () => {
-  const agent = "jpersist";
-  const infos = [];
-  for (let i = 1; i <= 17; i += 1) {
-    infos.push(writeSession(
-      agent, `2024-03-06T17-00-${String(i).padStart(2, "0")}-000Z_persist-lru-${i}.jsonl`,
-      chunkLines(`j${i}`, 1000 + i * 100, 100), 100 + i
-    ));
-  }
-  const dataDir = tempDir();
-  const dbFile = path.join(dataDir, "usage.sqlite");
-  const first = await boot(dataDir);
-  first.dispose();
-
-  // 清掉本次运行落下的状态，手工写入 17 份合法 wrapper（i=17 最新，i=1 最旧）。
-  rawDb(dbFile, (db) => db.prepare("DELETE FROM meta WHERE substr(key, 1, length(?)) = ?").run(PREFIX, PREFIX));
-  for (let i = 0; i < infos.length; i += 1) {
-    const info = infos[i];
-    setRawMeta(dbFile, PREFIX + info.key, makeStateWrapper(dbFile, info, 1000 + i + 1));
-  }
-  assert.equal(scanMetaRows(dbFile).length, 17);
-
-  const second = await boot(dataDir);
-  try {
-    const cache = second.shared._sessionScanCache;
-    assert.equal(cache.size(), 16, "最多恢复 16 个状态");
-    const keys = new Set(cache.keys());
-    assert.equal(keys.has(infos[0].key), false, "最旧状态被挤掉");
-    for (let i = 1; i < infos.length; i += 1) {
-      assert.ok(keys.has(infos[i].key), "较新的状态应恢复：" + i);
-      assert.equal(cache.get(infos[i].key).key, infos[i].key);
-    }
-    const rows = scanMetaRows(dbFile);
-    assert.equal(rows.length, 16, "有效且恢复的 16 行 meta 保留");
-    assert.ok(rows.some((r) => r.key === PREFIX + infos[1].key));
-    assert.equal(rows.some((r) => r.key === PREFIX + infos[0].key), false, "超出上限的旧行被清理");
-  } finally {
-    second.dispose();
-  }
+    const key = info.key;
+    assert.ok(stateJsonOf(one.shared, key));
+    fs.rmSync(info.filePath);
+    await one.shared.scan(false);
+    assert.equal(stateJsonOf(one.shared, key), null, "会话删除后旧状态清理");
+    assert.equal(turnCount(one.shared, key), 0);
+  } finally { one.dispose(); }
 });

@@ -338,6 +338,126 @@ export function createSqliteScanLogStore({
   return { open, record, flush, prune, query, count, pendingCount, close };
 }
 
+// 日志存储模式下的 scan_log：只追加 JSONL，不碰归档库，查询时在内存过滤。
+// 记录量很小（默认只记慢扫描），保留窗口按写入时裁剪；文件过大时由 prune 重写筛选结果。
+export function createJsonlScanLogStore({ file, log = () => {}, now = Date.now, flushRows = SCAN_LOG_FLUSH_ROWS, flushMs = SCAN_LOG_FLUSH_MS } = {}) {
+  let rows = [];
+  let buf = [];
+  let timer = null;
+  let closed = false;
+
+  function load() {
+    try {
+      const text = fs.readFileSync(file, "utf8");
+      for (const line of text.split(/\r?\n/)) {
+        if (!line) continue;
+        try {
+          const v = JSON.parse(line);
+          const r = normalize(v, now);
+          if (r) rows.push(r);
+        } catch {}
+      }
+    } catch (e) {
+      if (e && e.code !== "ENOENT") log?.warn?.("[token-tracker] scan_log 日志读取失败：", e?.message || e);
+    }
+    // 文件里的行总是老到新；把超期行先筛掉
+    const kept = rows.filter((r) => r.at >= now() - SCAN_LOG_RETAIN_DAYS * DAY_MS);
+    if (kept.length !== rows.length) rows = kept;
+  }
+  load();
+
+  const clearTimer = () => { if (timer) { clearTimeout(timer); timer = null; } };
+  function arm() {
+    if (closed || timer) return;
+    timer = setTimeout(() => { timer = null; flush(); }, flushMs);
+    timer.unref?.();
+  }
+
+  function flush() {
+    clearTimer();
+    if (!buf.length) return 0;
+    const out = buf;
+    buf = [];
+    try {
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      const text = out.map((r) => JSON.stringify(r)).join("\n") + "\n";
+      fs.appendFileSync(file, text, "utf8");
+      for (const r of out) rows.push(r);
+      const before = now() - SCAN_LOG_RETAIN_DAYS * DAY_MS;
+      if (rows.some((r) => r.at < before)) rows = rows.filter((r) => r.at >= before);
+      return out.length;
+    } catch (e) {
+      buf = out.concat(buf);
+      log?.warn?.("[token-tracker] scan_log 日志追加失败（" + out.length + " 行留待重试）：", e?.message || e);
+      return 0;
+    }
+  }
+
+  function record(row, opts) {
+    if (closed) return false;
+    const r = normalize(row, now);
+    if (!r) return false;
+    if (opts?.logAll !== true && r.ms < SLOW_SCAN_MS) return false;
+    buf.push(r);
+    if (buf.length >= flushRows) { flush(); return true; }
+    arm();
+    return true;
+  }
+
+  function prune(before) {
+    const t = Number(before);
+    if (!Number.isFinite(t)) return 0;
+    const prior = rows.length;
+    rows = rows.filter((r) => r.at >= t);
+    return prior - rows.length;
+  }
+
+  function count() { return rows.length + buf.length; }
+  function pendingCount() { return buf.length; }
+
+  function query(opts) {
+    const o = opts && typeof opts === "object" ? opts : {};
+    const limit = clampInt(o.limit, DEFAULT_QUERY_LIMIT, MAX_QUERY_LIMIT);
+    const days = clampInt(o.days, SCAN_LOG_RETAIN_DAYS, MAX_QUERY_DAYS);
+    const until = now();
+    const since = until - days * DAY_MS;
+    const window = rows.filter((r) => r.at >= since).sort((a, b) => b.at - a.at);
+    const recent = window.slice(0, limit).map((r) => ({ ...r }));
+    const msList = window.map((r) => Number(r.ms) || 0);
+    const byKind = { full: { count: 0, avgMs: 0 }, incr: { count: 0, avgMs: 0 }, session: { count: 0, avgMs: 0 } };
+    const sums = { full: 0, incr: 0, session: 0 };
+    let sum = 0, max = 0;
+    for (const r of window) {
+      const ms = Number(r.ms) || 0;
+      sum += ms;
+      if (ms > max) max = ms;
+      const kind = KINDS.includes(r.kind) ? r.kind : "incr";
+      byKind[kind].count += 1;
+      sums[kind] += ms;
+    }
+    const n = msList.length;
+    for (const k of KINDS) byKind[k].avgMs = byKind[k].count ? round1(sums[k] / byKind[k].count) : 0;
+    const summary = n
+      ? { count: n, avgMs: round1(sum / n), p95Ms: percentile(msList, 0.95), maxMs: max, byKind }
+      : { count: 0, avgMs: 0, p95Ms: 0, maxMs: 0, byKind };
+    return {
+      recent,
+      summary,
+      window: { days, since, until },
+      settings: { slowScanMs: SLOW_SCAN_MS, logAll: o.logAll === true, retainDays: SCAN_LOG_RETAIN_DAYS },
+    };
+  }
+
+  function close() {
+    try { flush(); } catch {}
+    closed = true;
+    clearTimer();
+    buf = [];
+  }
+
+  return { record, flush, prune, query, count, pendingCount, close };
+}
+
 // 驱动拿不到时返回 null：记账是锦上添花，不能因为它挡住 App 启动。
 export function openScanLogStore({ file, log = () => {}, DatabaseSync = null, now, flushRows, flushMs } = {}) {
   const Driver = DatabaseSync || loadSqliteDriver();
@@ -351,6 +471,6 @@ export function openScanLogStore({ file, log = () => {}, DatabaseSync = null, no
 }
 
 export default {
-  createSqliteScanLogStore, openScanLogStore, percentile, summarizeTouched, isLedgerKey,
+  createSqliteScanLogStore, createJsonlScanLogStore, openScanLogStore, percentile, summarizeTouched, isLedgerKey,
   SLOW_SCAN_MS, SCAN_LOG_RETAIN_DAYS, SCAN_LOG_FLUSH_ROWS, SCAN_LOG_FLUSH_MS,
 };

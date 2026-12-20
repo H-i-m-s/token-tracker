@@ -69,41 +69,42 @@ test("账本写 ledger_entries：内容没变不新增，新记录只插新增�
   const shared = engine.ctx._tokenCache;
   await shared.scanPromise;
   const db = shared.usageStore.open();
-  const rowsOf = () => db.prepare("SELECT * FROM ledger_entries ORDER BY rid").all();
+  const count = () => shared.usageStore.countLedgerEntries();
+  const daily = () => db.prepare("SELECT * FROM ledger_daily WHERE kind IN ('memory','utility') ORDER BY day, agent, kind, model, provider").all();
+  const sumOfDay = (d) => daily().filter((r) => r.day === d).reduce((s, r) => s + Number(r.total || 0), 0);
 
   await shared.scan(false);
-  assert.equal(rowsOf().length, 2, "首扫写入账本两条");
+  assert.equal(count(), 2, "首扫写入账本两条");
 
-  // 账本文件动了但内容没变：不新增、不重算（INSERT OR IGNORE 去重）
+  // 账本文件动了但内容没变：不新增、不重算
   touchLedgerFile();
   await shared.scan(false);
-  assert.equal(rowsOf().length, 2, "账本内容没变不该新增行");
-  const day = rowsOf()[0].day;
+  assert.equal(count(), 2, "账本内容没变不该新增行");
+  const day = daily()[0].day;
   assert.equal(day, localDay("2026-09-09T06:00:00.000Z"), "day 由 at 按本地时区算");
-  assert.equal(Number(rowsOf().reduce((s, r) => s + r.total, 0)), 300, "两条 × 150");
+  assert.equal(sumOfDay(day), 300, "两条 × 150");
 
   // 真多了一条记录、落在另一天：只新增这一条
   append([entry("r3", "2026-09-10")]);
   await shared.scan(false);
-  assert.equal(rowsOf().length, 3, "新增一条记录");
-  const r3 = db.prepare("SELECT * FROM ledger_entries WHERE rid = 'r3'").get();
+  assert.equal(count(), 3, "新增一条记录");
+  const r3 = daily().find((r) => r.day === localDay("2026-09-10T06:00:00.000Z"));
   assert.equal(r3.kind, "memory");
   assert.equal(r3.agent, "hanako");
   assert.equal(r3.model, "deepseek-flash");
   assert.equal(r3.provider, "deepseek");
   assert.equal(r3.total, 150);
-  assert.equal(r3.duration_ms, 3000);
 
   // 同一天再来一条：只新增那一条
   append([entry("r4", "2026-09-10")]);
   await shared.scan(false);
-  assert.equal(rowsOf().length, 4, "同一天的新记录仍然只新增一条");
-  const sumOfDay = (d) => Number(db.prepare("SELECT COALESCE(SUM(total), 0) AS n FROM ledger_entries WHERE day = ?").get(d).n) || 0;
+  assert.equal(count(), 4, "同一天的新记录仍然只新增一条");
   assert.equal(sumOfDay(localDay("2026-09-09T06:00:00.000Z")), 300, "09-09 仍是两笔");
   assert.equal(sumOfDay(localDay("2026-09-10T06:00:00.000Z")), 300, "09-10 也是两笔");
 
   // 全量重扫也不翻倍
   await shared.scan(true);
-  assert.equal(rowsOf().length, 4, "全量重扫后账本条目数不变");
-  assert.equal(Number(rowsOf().reduce((s, r) => s + r.total, 0)), 600);
+  assert.equal(count(), 4, "全量重扫后账本条目数不变");
+  assert.equal(daily().reduce((s, r) => s + Number(r.total || 0), 0), 600);
+
 });

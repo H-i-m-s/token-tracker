@@ -64,17 +64,11 @@ const totalOf = (shared, p) => Number(
 ) || 0;
 
 function countBegins(store) {
-  const db = store.open();
-  const rawExec = db.exec.bind(db);
-  let begins = 0;
-  let commits = 0;
-  db.exec = (sql) => {
-    const s = String(sql).trim().toUpperCase();
-    if (s === "BEGIN") begins += 1;
-    else if (s === "COMMIT") commits += 1;
-    return rawExec(sql);
+  const start = store.getTransactionStats();
+  return {
+    get begins() { return store.getTransactionStats().begins - start.begins; },
+    get commits() { return store.getTransactionStats().commits - start.commits; },
   };
-  return { get begins() { return begins; }, get commits() { return commits; } };
 }
 
 test("批次：同窗口两个会话在同一个外层事务提交，last_scan 每批一次", async () => {
@@ -244,20 +238,23 @@ test("批次：外层提交失败时清掉续扫缓存，下次从头补回", as
   const file = writeNew(p, 100, 1);
   const { shared, store, dispose } = await boot(50);
   try {
-    const db = store.open();
-    const rawExec = db.exec.bind(db);
-    let failOnce = true;
-    db.exec = (sql) => {
-      if (failOnce && String(sql).trim().toUpperCase() === "COMMIT") {
-        failOnce = false;
-        throw new Error("injected batch commit failure");
-      }
-      return rawExec(sql);
+    // 让日志目录暂时不可写：追加帧失败，外层事务整体回滚。
+    const logDir = store.getPath().logDir;
+    const backup = logDir + "-bak";
+    fs.renameSync(logDir, backup);
+    fs.writeFileSync(logDir, "blocked");
+    let restored = false;
+    const restoreDir = () => {
+      if (restored) return;
+      restored = true;
+      try { fs.rmSync(logDir, { force: true }); } catch {}
+      fs.renameSync(backup, logDir);
     };
     fs.appendFileSync(file, appendedTurn(p, 250));
     bump(file, 70);
 
     const first = await shared.scanSession({ agentId: "hanako", sessionId: p });
+    restoreDir();
     assert.equal(first, false, "整批提交失败时 waiter 返回 false");
     assert.equal(totalOf(shared, p), 110, "失败的批次整体回滚");
     assert.equal(shared._sessionScanCache.get(keyOf(p)), null, "提交失败后清掉进程内续扫状态");
@@ -269,7 +266,6 @@ test("批次：外层提交失败时清掉续扫缓存，下次从头补回", as
     dispose();
   }
 });
-
 test("批次：非法 scanBatchMs 回落 30000ms，不会按短窗口提前触发", async () => {
   const p = "batch-invalid-window";
   const file = writeNew(p, 100, 1);

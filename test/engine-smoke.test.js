@@ -112,22 +112,15 @@ test("启动迁移：旧 cache.sqlite + usage-archive.jsonl 并入 usage.sqlite�
     assert.equal(legacyRow.kind, "utility");
     assert.equal(legacyRow.total, 3);
 
-    // 账本当前条目写入 ledger_entries，memory / utility 都保留
-    const mem = db.prepare("SELECT * FROM ledger_entries WHERE rid = 'req-mem'").get();
-    const util = db.prepare("SELECT * FROM ledger_entries WHERE rid = 'req-util'").get();
-    assert.ok(mem && util, "memory 与 utility 都写入 ledger_entries");
-    assert.equal(mem.kind, "memory");
+    // 近期账本条目不落原始行表，按日汇总保留 memory / utility 两类
+    assert.equal(shared.usageStore.countLedgerEntries(), 3, "三条账本条目");
+    const ld = db.prepare("SELECT * FROM ledger_daily ORDER BY kind, total DESC").all();
+    const mem = ld.find((r) => r.kind === "memory" && r.total === 150);
+    const util = ld.find((r) => r.kind === "utility" && r.total === 15);
+    assert.ok(mem && util, "memory 与 utility 都进账本汇总");
     assert.equal(mem.agent, "hanako");
     assert.equal(mem.model, "deepseek-chat");
     assert.equal(mem.provider, "deepseek");
-    assert.equal(mem.subsystem, "memory");
-    assert.equal(mem.input, 100);
-    assert.equal(mem.output, 50);
-    assert.equal(mem.total, 150);
-    assert.equal(mem.duration_ms, 2000);
-    assert.equal(util.kind, "utility");
-    assert.equal(util.total, 15);
-    assert.equal(db.prepare("SELECT COUNT(*) AS n FROM ledger_entries").get().n, 3, "三条账本条目");
 
     // 缺失文件的 legacy 会话统计保留（legacy 行不被 sweep 清掉）
     const gone = shared.usageStore.getSessionFile(GONE_KEY);
@@ -140,9 +133,9 @@ test("启动迁移：旧 cache.sqlite + usage-archive.jsonl 并入 usage.sqlite�
 
     // 再次全量扫描：不重复统计
     await shared.scan(true);
-    assert.equal(db.prepare("SELECT COUNT(*) AS n FROM ledger_entries").get().n, 3, "重复扫描不重复写账本");
+    assert.equal(shared.usageStore.countLedgerEntries(), 3, "重复扫描不重复写账本");
     assert.equal(Number(db.prepare("SELECT SUM(total) AS n FROM turns WHERE session_key = ?").get(KEY_A).n), 120, "重复扫描不翻倍");
-    assert.equal(Number(db.prepare("SELECT COUNT(*) AS n FROM calls WHERE session_key = ?").get(KEY_A).n), 1, "重复扫描不重复写调用");
+    assert.equal(shared.usageStore.listSessionCalls(KEY_A).length, 1, "重复扫描不重复写调用");
     assert.ok(shared.usageStore.getSessionFile(GONE_KEY), "重复扫描后 legacy 行仍在");
   } finally {
     for (const fn of disposers.reverse()) { try { fn(); } catch {} }

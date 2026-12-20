@@ -424,7 +424,7 @@ export function buildUsageReport({
       (typeof store.hasPendingSummary !== "function" || store.hasPendingSummary())) {
     store.flushPendingSummary();
   }
-  const db = store.open();
+  const db = typeof store.reader === "function" ? store.reader() : store.open();
   const F = normalizeReportFilters(filters);
   const rangeKey = range || "all";
   const { from: dayFrom, to: dayTo } = resolveDateRange(rangeKey, F);
@@ -796,7 +796,7 @@ export function buildUsageReport({
 
 export function buildUsageDetails({ store, agentNames = {}, params = {}, allRows = false } = {}) {
   if (!store || typeof store.open !== "function") throw new Error("buildUsageDetails 需要 usage store");
-  const db = store.open();
+  const db = typeof store.reader === "function" ? store.reader() : store.open();
   const p = params && typeof params === "object" ? params : {};
   const F = normalizeReportFilters(p);
   const { from: dayFrom, to: dayTo } = resolveDateRange(p.range || "all", F);
@@ -845,9 +845,12 @@ function callRowToCall(c) {
 export function readTurnCallsFromStore({ store, sessionKey, seq, log = () => {} } = {}) {
   try {
     if (!store || typeof store.open !== "function") return { ok: false, code: "NO_SESSION_FILE", message: "会话不存在" };
-    const db = store.open();
+    const db = typeof store.reader === "function" ? store.reader() : store.open();
     const key = sessionKey == null ? "" : String(sessionKey);
     if (!key) return { ok: false, code: "NO_SESSION_FILE", message: "会话不存在" };
+    if (typeof store.ensureSessionCallsLoaded === "function") {
+      try { store.ensureSessionCallsLoaded(key); } catch {}
+    }
 
     const sf = one(db,
       "SELECT key, agent, type, channel, file_path AS filePath, file_name AS fileName, mtime, size, " +

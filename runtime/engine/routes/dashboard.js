@@ -655,7 +655,7 @@ export default function (app, ctx) {
     if (hasStore) {
       // 新库（usage.sqlite）：表行数、库文件、账本条目都从这一个库数。
       let db = null;
-      try { db = cache.usageStore.open?.() || null; } catch { db = null; }
+      try { db = (typeof cache.usageStore.reader === "function" ? cache.usageStore.reader() : cache.usageStore.open?.()) || null; } catch { db = null; }
       const countOf = (sql) => {
         try { const row = db.prepare(sql).get(); return row ? Number(Object.values(row)[0]) : null; } catch { return null; }
       };
@@ -664,11 +664,15 @@ export default function (app, ctx) {
         out.tables.turns = countOf("SELECT COUNT(*) FROM turns");
         // 旧「账本行」= 按 (agent, kind, day) 聚合的一天一类一行，新库用同一口径的分组数近似。
         out.tables.ledger = countOf(
-          "SELECT COUNT(*) FROM (SELECT 1 FROM ledger_entries WHERE kind IN ('memory','utility') GROUP BY agent, kind, day)"
+          "SELECT COUNT(*) FROM (SELECT 1 FROM ledger_daily WHERE kind IN ('memory','utility') GROUP BY agent, kind, day)"
         );
         out.ledger.rows = out.tables.ledger;
-        out.ledger.entries = countOf("SELECT COUNT(*) FROM ledger_entries");
-        out.scanLog.count = countOf("SELECT COUNT(*) FROM scan_log");
+        out.ledger.entries = typeof cache.usageStore.countLedgerEntries === "function"
+          ? Number(cache.usageStore.countLedgerEntries()) || 0
+          : countOf("SELECT COUNT(*) FROM ledger_entries");
+        out.scanLog.count = typeof cache.scanLogStore?.count === "function"
+          ? cache.scanLogStore.count()
+          : countOf("SELECT COUNT(*) FROM scan_log");
       }
       // 账本本身仍是宿主那份文件（新库里只有它的条目副本），能找到旧宿主账本就报路径，否则报文件名。
       const hostLedger = path.join(HOME, "usage-ledger.sqlite");
@@ -2124,7 +2128,7 @@ function todayUsageFromStore(store, today) {
   try {
     if (typeof store.hasPendingSummary === "function" && store.hasPendingSummary()) store.flushPendingSummary();
   } catch {}
-  const db = store.open();
+  const db = typeof store.reader === "function" ? store.reader() : store.open();
   const n = (v) => Number(v) || 0;
   const row = db.prepare(
     "SELECT COALESCE(SUM(input), 0) AS input, COALESCE(SUM(output), 0) AS output, " +

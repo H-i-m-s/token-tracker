@@ -93,10 +93,10 @@ const CLAIM_CLEAR_SQL = "DELETE FROM entry_claims";
  * 打开（不存在则建库建表）并返回读写句柄。驱动缺失或文件打不开时抛错，由调用方决定怎么退化。
  * @param {{DatabaseSync?: Function, file: string, log?: object}} deps
  */
-export function openUsageStore({ DatabaseSync = null, file, log = () => {} } = {}) {
+export function openUsageStore({ DatabaseSync = null, file, log = () => {}, connection = null } = {}) {
   const Driver = DatabaseSync || loadSqliteDriver();
   if (!Driver) throw new Error("node:sqlite 驱动不可用");
-  if (!file) throw new Error("openUsageStore 需要 file");
+  if (!file && !connection) throw new Error("openUsageStore 需要 file");
 
   let db = null;
   const stmts = new Map();
@@ -105,7 +105,7 @@ export function openUsageStore({ DatabaseSync = null, file, log = () => {} } = {
 
   function open() {
     if (db) return db;
-    db = openDatabase(Driver, file, log);
+    db = connection || openDatabase(Driver, file, log);
     stmts.clear();
     return db;
   }
@@ -525,8 +525,13 @@ export function openUsageStore({ DatabaseSync = null, file, log = () => {} } = {
     db = null;
   }
 
+  // 供日志存储等外部调用方拿到底层连接（事务与语句缓存仍由本对象维护）。
+  function connectionHandle() {
+    return open();
+  }
+
   return {
-    open, close,
+    open, close, connectionHandle,
     getSchemaVersion, getMeta, setMeta, listMetaByPrefix, deleteMeta,
     getSessionFile, listSessionFiles, replaceSession, appendSession, deleteSession,
     getSpeedStatsState, setSpeedStatsState, markSpeedStatsDirty,

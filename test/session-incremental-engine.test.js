@@ -55,8 +55,14 @@ function futureMtime(file, n = 1) {
   return t.getTime();
 }
 
-function rows(file, sql, ...params) {
-  const db = new Driver(file, { readOnly: true });
+function rows(source, sql, ...params) {
+  if (source && typeof source.open === "function") {
+    if (/\bFROM calls\b/i.test(sql) && typeof source.ensureSessionCallsLoaded === "function") {
+      for (const v of params) if (typeof v === "string" && v.includes("::")) source.ensureSessionCallsLoaded(v);
+    }
+    return source.open().prepare(sql).all(...params).map((r) => ({ ...r }));
+  }
+  const db = new Driver(source, { readOnly: true });
   try {
     return db.prepare(sql).all(...params).map((r) => ({ ...r }));
   } finally {
@@ -89,7 +95,7 @@ function freshOracle(fileInfo) {
   return { store, file };
 }
 
-function assertStoreEquals(engineStoreFile, oracleFile) {
+function assertStoreEquals(engineStore, oracleFile) {
   const tables = [
     ["session_files", "SELECT * FROM session_files ORDER BY key"],
     ["turns", "SELECT * FROM turns ORDER BY session_key, seq"],
@@ -100,7 +106,8 @@ function assertStoreEquals(engineStoreFile, oracleFile) {
     ["summary_pending", "SELECT * FROM summary_pending ORDER BY day"],
   ];
   for (const [name, sql] of tables) {
-    let a = rows(engineStoreFile, sql);
+    if (/\bFROM calls\b/i.test(sql) && engineStore && typeof engineStore.ensureSessionCallsLoaded === "function") engineStore.ensureSessionCallsLoaded(INC_KEY);
+    let a = rows(engineStore, sql);
     let b = rows(oracleFile, sql);
     if (name === "session_files") {
       a = a.map(({ updated_at, ...rest }) => rest);
@@ -177,7 +184,7 @@ test("引擎增量：追加扫描只走 appendSession，落库与全量逐字段
     // 与全新库全量扫描逐表对比
     const oracle = freshOracle({ filePath: INC_PATH, fileName: INC_FILE, key: INC_KEY, agent: INC_AGENT, type: "desktop", channel: null });
     try {
-      assertStoreEquals(shared.usageFile, oracle.file);
+      assertStoreEquals(shared.usageStore, oracle.file);
       const got = reportOf(store, INC_KEY, INC_AGENT);
       const exp = reportOf(oracle.store, INC_KEY, INC_AGENT);
       assert.deepEqual(got, exp, "看板报告逐字段一致");
@@ -345,9 +352,9 @@ test("失败回滚：append 抛错时 DB 不变、状态被丢弃；下一次自
   const store = shared.usageStore;
   try {
     const beforeReport = reportOf(store, INC_KEY, INC_AGENT);
-    const beforeTurns = rows(shared.usageFile, "SELECT * FROM turns WHERE session_key = ? ORDER BY seq", INC_KEY);
-    const beforeCalls = rows(shared.usageFile, "SELECT * FROM calls WHERE session_key = ? ORDER BY call_no", INC_KEY);
-    const beforeClaims = rows(shared.usageFile, "SELECT * FROM entry_claims WHERE owner = ? ORDER BY entry_id", hashSessionKey(INC_KEY));
+    const beforeTurns = rows(shared.usageStore, "SELECT * FROM turns WHERE session_key = ? ORDER BY seq", INC_KEY);
+    const beforeCalls = rows(shared.usageStore, "SELECT * FROM calls WHERE session_key = ? ORDER BY call_no", INC_KEY);
+    const beforeClaims = rows(shared.usageStore, "SELECT * FROM entry_claims WHERE owner = ? ORDER BY entry_id", hashSessionKey(INC_KEY));
 
     // 追加一条新调用，注入 appendSession 抛错
     fs.appendFileSync(INC_PATH, J({
@@ -360,9 +367,9 @@ test("失败回滚：append 抛错时 DB 不变、状态被丢弃；下一次自
     await assert.rejects(() => shared.scan(false), /injected append fail/);
     assert.equal(shared._sessionScanCache.get(INC_KEY), null, "失败后状态缓存必须清掉");
 
-    assert.deepEqual(rows(shared.usageFile, "SELECT * FROM turns WHERE session_key = ? ORDER BY seq", INC_KEY), beforeTurns, "turns 回滚原样");
-    assert.deepEqual(rows(shared.usageFile, "SELECT * FROM calls WHERE session_key = ? ORDER BY call_no", INC_KEY), beforeCalls, "calls 回滚原样");
-    assert.deepEqual(rows(shared.usageFile, "SELECT * FROM entry_claims WHERE owner = ? ORDER BY entry_id", hashSessionKey(INC_KEY)), beforeClaims, "claims 回滚原样");
+    assert.deepEqual(rows(shared.usageStore, "SELECT * FROM turns WHERE session_key = ? ORDER BY seq", INC_KEY), beforeTurns, "turns 回滚原样");
+    assert.deepEqual(rows(shared.usageStore, "SELECT * FROM calls WHERE session_key = ? ORDER BY call_no", INC_KEY), beforeCalls, "calls 回滚原样");
+    assert.deepEqual(rows(shared.usageStore, "SELECT * FROM entry_claims WHERE owner = ? ORDER BY entry_id", hashSessionKey(INC_KEY)), beforeClaims, "claims 回滚原样");
     assert.deepEqual(reportOf(store, INC_KEY, INC_AGENT), beforeReport, "汇总与看板不变");
 
     // 恢复正常：状态 miss 自动走全量，结果与全新全量一致
@@ -375,7 +382,7 @@ test("失败回滚：append 抛错时 DB 不变、状态被丢弃；下一次自
     const oracle = freshOracle({ filePath: INC_PATH, fileName: INC_FILE, key: INC_KEY, agent: INC_AGENT, type: "desktop", channel: null });
     try {
       assert.deepEqual(
-        rows(shared.usageFile, "SELECT * FROM calls WHERE session_key = ? ORDER BY call_no", INC_KEY),
+        rows(shared.usageStore, "SELECT * FROM calls WHERE session_key = ? ORDER BY call_no", INC_KEY),
         rows(oracle.file, "SELECT * FROM calls ORDER BY call_no"),
       );
       assert.deepEqual(reportOf(store, INC_KEY, INC_AGENT), reportOf(oracle.store, INC_KEY, INC_AGENT));
@@ -391,8 +398,8 @@ test("touch 只变 mtime：不写行、不推进 lastScan；强制全量会重�
   try {
     const beforeMeta = store.getMeta("last_scan", null);
     const beforeRow = store.getSessionFile(INC_KEY);
-    const beforeTurns = rows(shared.usageFile, "SELECT COUNT(*) AS n FROM turns WHERE session_key = ?", INC_KEY)[0].n;
-    const beforeCalls = rows(shared.usageFile, "SELECT COUNT(*) AS n FROM calls WHERE session_key = ?", INC_KEY)[0].n;
+    const beforeTurns = rows(shared.usageStore, "SELECT COUNT(*) AS n FROM turns WHERE session_key = ?", INC_KEY)[0].n;
+    const beforeCalls = rows(shared.usageStore, "SELECT COUNT(*) AS n FROM calls WHERE session_key = ?", INC_KEY)[0].n;
     const beforeState = shared._sessionScanCache.get(INC_KEY);
     assert.ok(beforeState, "全量/增量后应缓存状态");
 
@@ -402,8 +409,8 @@ test("touch 只变 mtime：不写行、不推进 lastScan；强制全量会重�
     const afterRow = store.getSessionFile(INC_KEY);
     assert.equal(afterRow.mtime, beforeRow.mtime, "touch 不写 mtime");
     assert.equal(afterRow.updatedAt, beforeRow.updatedAt, "touch 不写 session_files");
-    assert.equal(rows(shared.usageFile, "SELECT COUNT(*) AS n FROM turns WHERE session_key = ?", INC_KEY)[0].n, beforeTurns);
-    assert.equal(rows(shared.usageFile, "SELECT COUNT(*) AS n FROM calls WHERE session_key = ?", INC_KEY)[0].n, beforeCalls);
+    assert.equal(rows(shared.usageStore, "SELECT COUNT(*) AS n FROM turns WHERE session_key = ?", INC_KEY)[0].n, beforeTurns);
+    assert.equal(rows(shared.usageStore, "SELECT COUNT(*) AS n FROM calls WHERE session_key = ?", INC_KEY)[0].n, beforeCalls);
 
     // 强制全量：清空状态并全部 replaceSession 重建，状态对象换新但结果一致
     const beforeReport = reportOf(store, INC_KEY, INC_AGENT);

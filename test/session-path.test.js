@@ -382,7 +382,8 @@ test("路径分隔符：自检的本意不能丢 —— 登记行指向别的目
     // 直接把登记行改指向 archived 那份，然后用 live 的路径请求。
     // 分隔符归一之后两边仍然不同目 —— 自检必须拦住，不能因为“都是 desktop + 同名”就放过去。
     const db = shared.usageStore.open();
-    db.prepare("UPDATE session_files SET file_path = ? WHERE key = ?").run(path.normalize(archFile), key);
+    const current = shared.usageStore.getSessionFile(key);
+    shared.usageStore.appendSession({ key, file: { ...current, filePath: path.normalize(archFile) }, turns: [], calls: [] });
     const liveTotal = Number(db.prepare("SELECT COALESCE(SUM(total), 0) AS n FROM turns WHERE session_key = ?").get(key).n) || 0;
 
     // 先确认 resolveSessionTarget 拿到的是路径对应得上的目标（它本身不负责做这层比对）

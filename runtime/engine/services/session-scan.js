@@ -707,10 +707,11 @@ function buildFileRow(state, config, stat) {
  * incremental 模式：只消费完整 `\n` 行；尾部无换行的完整 JSON 行也消费（与全量一致），
  * 解析不了的尾巴留给下一次。
  */
-function readAndFeed({ fd, state, parser, mode, chunkSize }) {
+function readAndFeed({ fd, state, parser, mode, chunkSize, limit = Infinity }) {
   const start = state.offset;
   const size = Number.isFinite(chunkSize) && chunkSize > 0 ? Math.floor(chunkSize) : DEFAULT_CHUNK_SIZE;
   const buf = Buffer.allocUnsafe(size);
+  const hardLimit = Number.isFinite(limit) && limit >= 0 ? Math.floor(limit) : Infinity;
 
   let readPos = start;
   let lastCompleteOffset = start;
@@ -730,8 +731,10 @@ function readAndFeed({ fd, state, parser, mode, chunkSize }) {
     parser.handleLine(lineBuf.toString("utf8"));
   };
 
-  while (true) {
-    const n = fs.readSync(fd, buf, 0, size, readPos);
+  while (readPos < hardLimit) {
+    const want = Math.min(size, hardLimit - readPos);
+    if (want <= 0) break;
+    const n = fs.readSync(fd, buf, 0, want, readPos);
     if (n <= 0) break;
     const chunkBase = readPos;
     readPos += n;
@@ -967,6 +970,61 @@ export function scanSessionIncremental({
 }
 
 /**
+ * 把旧检查点的解析状态推进到 targetSize（通常取数据库里 session_files.size），只重建状态、
+ * 不产出不写入行。用于检查点落后于数据库时：崩溃前日志已提交的调用由日志保留，
+ * 这里只补上解析器在内存里的续扫位置，下一次增量从检查点之后继续。
+ * 校验不通过（截断/替换/指纹变化）返回 INCREMENTAL_MISMATCH，由调用方丢弃状态全量重整。
+ */
+export function catchUpScanState({
+  state, targetSize, filePath, fileName, key, agent, type, channel, claim, chunkSize, log = null,
+} = {}) {
+  if (!state || typeof state !== "object" || !state.traffic) {
+    return { ok: false, code: "INCREMENTAL_MISMATCH", message: "缺少可续扫状态" };
+  }
+  const config = normalizeConfig({ filePath, fileName, key, agent, type, channel });
+  for (const k of ["key", "filePath", "fileName", "agent", "type", "channel"]) {
+    if (state[k] !== config[k]) return { ok: false, code: "INCREMENTAL_MISMATCH", message: "续扫状态与文件不匹配：" + k };
+  }
+  let stat;
+  try { stat = fs.statSync(filePath); } catch (e) { return { ok: false, code: "STAT_FAILED", message: e?.message || String(e) }; }
+  if (!stat.isFile()) return { ok: false, code: "READ_FAILED", message: "不是普通文件" };
+  const target = Number.isFinite(Number(targetSize)) ? Math.max(0, Math.min(Number(targetSize), stat.size)) : stat.size;
+  if (target < state.offset) return { ok: false, code: "INCREMENTAL_MISMATCH", message: "检查点偏移超过目标大小" };
+  let fd = null;
+  try {
+    fd = fs.openSync(filePath, "r");
+    if (stat.size < state.offset) return { ok: false, code: "INCREMENTAL_MISMATCH", message: "文件变小/被截断" };
+    if (state.dev != null && (stat.dev !== state.dev || stat.ino !== state.ino || stat.birthtimeMs !== state.birthtimeMs)) {
+      return { ok: false, code: "INCREMENTAL_MISMATCH", message: "文件身份变化（替换）" };
+    }
+    const fp = fileFingerprint(fd, state.offset);
+    if (fp.headHash !== state.headHash || fp.tailHash !== state.tailHash) {
+      return { ok: false, code: "INCREMENTAL_MISMATCH", message: "已读前缀/尾部指纹不一致" };
+    }
+    if (state.tailNoNewline && target > state.offset) {
+      if (readByte(fd, state.offset) !== NEWLINE) return { ok: false, code: "INCREMENTAL_MISMATCH", message: "上轮无换行尾行被续写，退回全量" };
+    }
+    if (target === state.offset) return { ok: true, state, unchanged: true };
+    const parser = createParser(state, config, { claim, mode: "incremental" });
+    const read = readAndFeed({ fd, state, parser, mode: "incremental", chunkSize, limit: target });
+    if (!read.consumedAny || read.lastCompleteOffset === state.offset) return { ok: true, state, unchanged: true };
+    const out = parser.finish();
+    if (!out.ok) return out;
+    state.offset = read.lastCompleteOffset;
+    state.tailNoNewline = read.tailNoNewline;
+    state.dev = stat.dev; state.ino = stat.ino; state.birthtimeMs = stat.birthtimeMs;
+    const nextFp = fileFingerprint(fd, state.offset);
+    state.headHash = nextFp.headHash; state.tailHash = nextFp.tailHash;
+    return { ok: true, state, unchanged: false };
+  } catch (e) {
+    try { log?.warn?.(`[token-tracker] catchUpScanState 失败：${fileName || filePath} — ${e?.message || e}`); } catch {}
+    return { ok: false, code: "READ_FAILED", message: e?.message || String(e) };
+  } finally {
+    if (fd != null) { try { fs.closeSync(fd); } catch {} }
+  }
+}
+
+/**
  * 进程内会话续扫状态 LRU：按 key 存取，超过 limit 淘汰最久未用；销毁/全量重建时 clear。
  */
 export function createSessionScanCache(limit = SCAN_STATE_LIMIT, options = {}) {
@@ -1004,4 +1062,4 @@ export function createSessionScanCache(limit = SCAN_STATE_LIMIT, options = {}) {
   };
 }
 
-export default { scanSessionStream, scanSessionIncremental, createSessionScanCache, serializeScanState, restoreScanState };
+export default { scanSessionStream, scanSessionIncremental, catchUpScanState, createSessionScanCache, serializeScanState, restoreScanState };

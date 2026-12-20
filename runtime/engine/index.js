@@ -7,9 +7,10 @@ import { createSettingsService } from "./services/settings.js";
 import { loadSqliteDriver } from "./services/cache-store.js";
 // 新单库 usage.sqlite：会话登记 / 轮次 / 逐次调用 / 账本条目 / 去重归属全在这一个库里。
 import { openUsageStore, migrateLegacyStore } from "./services/usage-store.js";
+import { openLogUsageStore } from "./services/usage-log-store.js";
 // 同步逐行流式扫描单个会话文件（不把整份文件读进内存），产出登记、轮次与逐次调用。
 import {
-  scanSessionStream, scanSessionIncremental, createSessionScanCache,
+  scanSessionStream, scanSessionIncremental, catchUpScanState, createSessionScanCache,
   serializeScanState, restoreScanState,
 } from "./services/session-scan.js";
 // 「Hana 里配了哪些模型」只能由引擎读（App 进程被限制在自己的 dataDir 内）。
@@ -19,7 +20,7 @@ import { openDsUsageStore } from "./services/ds-usage-store.js";
 import { createDsUsageService } from "./services/ds-usage-service.js";
 import { diagnosePartitions } from "./services/ds-token-source.js";
 import { ledgerSourceInfo, forEachLedgerEntry } from "./services/ledger-source.js";
-import { openScanLogStore, summarizeTouched, SLOW_SCAN_MS, SCAN_LOG_RETAIN_DAYS } from "./services/scan-log-store.js";
+import { openScanLogStore, createJsonlScanLogStore, summarizeTouched, SLOW_SCAN_MS, SCAN_LOG_RETAIN_DAYS } from "./services/scan-log-store.js";
 import { hitRatePercentText } from "./services/hit-rate.js";
 import { cachedFxRate } from "./services/fx-rate.js";
 
@@ -188,7 +189,7 @@ function restorePersistedScanStates(store, cache, log) {
     let valid = false;
     try {
       const decoded = key ? decodeScanStateMeta(row?.value) : null;
-      const state = decoded?.state;
+      let state = decoded?.state;
       if (state && state.key === key
         && `${state.agent}::${state.type}::${state.channel || ""}::${state.fileName}` === key
         && path.basename(state.filePath) === state.fileName) {
@@ -196,11 +197,28 @@ function restorePersistedScanStates(store, cache, log) {
         try { fileOk = fs.statSync(state.filePath).isFile(); } catch { fileOk = false; }
         if (fileOk) {
           const rowFile = store.getSessionFile(key);
-          if (rowFile && rowFile.filePath
-            && path.normalize(rowFile.filePath) === path.normalize(state.filePath)
-            && scanStateMarkerMatches(rowFile, decoded.marker)) {
-            restored.push({ key, state, savedAt: decoded.savedAt });
-            valid = true;
+          if (rowFile && rowFile.filePath && path.normalize(rowFile.filePath) === path.normalize(state.filePath)) {
+            let stateOk = scanStateMarkerMatches(rowFile, decoded.marker);
+            if (!stateOk && typeof catchUpScanState === "function") {
+              // 检查点按文件增长节流写盘，数据库可能已由日志推进到更靠后的位置。
+              // 只重建解析器状态到数据库记录的大小，不写行；校验失败才退回全量。
+              const claim = typeof store.claimAllowsCatchup === "function"
+                ? (id) => store.claimAllowsCatchup(id, key)
+                : null;
+              if (claim) {
+                const up = catchUpScanState({
+                  state, targetSize: Number(rowFile.size) || 0,
+                  filePath: state.filePath, fileName: state.fileName, key,
+                  agent: state.agent, type: state.type, channel: state.channel,
+                  claim, log,
+                });
+                if (up && up.ok && up.state) { state = up.state; stateOk = true; }
+              }
+            }
+            if (stateOk) {
+              restored.push({ key, state, savedAt: decoded.savedAt });
+              valid = true;
+            }
           }
         }
       }
@@ -260,7 +278,17 @@ export default class TokenTrackerPlugin {
       log.error("[token-tracker] " + err.message);
       throw err;
     }
-    const store = openUsageStore({ DatabaseSync, file: usageFile, log });
+    const cfgNum = (key, fallback) => {
+      try {
+        const v = Number(config?.get?.(key));
+        return Number.isFinite(v) && v > 0 ? Math.floor(v) : fallback;
+      } catch { return fallback; }
+    };
+    const store = openLogUsageStore({
+      DatabaseSync, dataDir, file: usageFile, log,
+      scanStateGrowthBytes: cfgNum("scanStateGrowthBytes", undefined),
+      scanStateMinCompressedBytes: cfgNum("scanStateMinCompressedBytes", undefined),
+    });
     const shared = {
       // data 只是个小对象：会话数据全在新库里，不再把历史铺成 sessions 加载进内存。
       data: { agentNames: {}, lastScan: store.getMeta("last_scan", null), _speedStats: speedStatsViewFromStore(store) },
@@ -300,7 +328,9 @@ export default class TokenTrackerPlugin {
     // 扫描诊断账本：往同一个 usage.sqlite 里加一张 scan_log 表（独立连接，不动已有表）。
     // 打开失败就彻底关掉——记不上只是少了可观测性，不能因此挡扫描。
     // 卸载时必须先 flush：缓冲区里可能还攒着几十条慢扫描，一个攒批窗口就这么丢掉不划算。
-    const scanLogStore = openScanLogStore({ file: usageFile, log, DatabaseSync });
+    const scanLogStore = typeof store.getPath === "function"
+      ? createJsonlScanLogStore({ file: path.join(store.getPath().logDir, "scan-log.jsonl"), log })
+      : openScanLogStore({ file: usageFile, log, DatabaseSync });
     shared.scanLogStore = scanLogStore;
     // 扫描路径上只读一个内存布尔：settings.read() 每次要 stat + parse 两份 JSON，
     // 放进每一轮扫描里只为取一个开关不合算。onload 播一次，settings.write 后刷新。
@@ -1053,7 +1083,8 @@ export default class TokenTrackerPlugin {
       // 一）用过的：turns 表聚合。
       if (shared.usageStore && typeof shared.usageStore.open === "function") {
         try {
-          const rows = shared.usageStore.open().prepare(
+          const readDb = typeof shared.usageStore.reader === "function" ? shared.usageStore.reader() : shared.usageStore.open();
+          const rows = readDb.prepare(
             "SELECT provider, model, SUM(total) AS tokens, COUNT(*) AS turns, MIN(day) AS firstDay, MAX(day) AS lastDay " +
             "FROM turns WHERE provider <> '' AND model <> '' GROUP BY provider, model",
           ).all();
@@ -1319,6 +1350,10 @@ function sessionDirsForAgent(agent) {
 // ─── 单文件扫描（整轮扫描与单会话扫描共用这一处）───
 
 function rebuildStore(store) {
+  if (typeof store.resetForFullScan === "function") {
+    store.resetForFullScan();
+    return;
+  }
   store.transaction(() => {
     const db = store.open();
     db.exec("DELETE FROM calls");
@@ -1954,7 +1989,9 @@ function speedStatsViewFromStore(store) {
 
 // 全表口径的唯一实现（与旧 computeSpeedStats 的 SQL 完全一致），只给 refresh 在 dirty/miss 时调用。
 function computeSpeedStatsState(store) {
-  if (!store || typeof store.open !== "function") return null;
+  if (!store) return null;
+  if (typeof store.computeSpeedStatsState === "function") return store.computeSpeedStatsState();
+  if (typeof store.open !== "function") return null;
   const db = store.open();
   const where = "FROM calls WHERE failed = 0 AND has_usage = 1 AND duration_ms BETWEEN 100 AND 599999";
   const lastRow = db.prepare("SELECT at, model, provider, output AS out, reasoning, duration_ms AS durMs " + where + " ORDER BY at DESC LIMIT 1").get();
@@ -2119,9 +2156,12 @@ function loadSpeedSamples(shared, wantFile, log) {
   if (!store || typeof store.open !== "function") return [];
   const samples = [];
   try {
-    const db = store.open();
+    const db = typeof store.reader === "function" ? store.reader() : store.open();
     const keys = db.prepare("SELECT key FROM session_files WHERE file_name = ?").all(wantFile).map((r) => r.key);
     for (const key of keys) {
+      if (typeof store.ensureSessionCallsLoaded === "function") {
+        try { store.ensureSessionCallsLoaded(key); } catch {}
+      }
       const rows = db.prepare(
         "SELECT entry_id, at, duration_ms, output, reasoning, model, provider FROM calls " +
         "WHERE session_key = ? AND failed = 0 AND has_usage = 1 AND duration_ms IS NOT NULL ORDER BY at ASC"

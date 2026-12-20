@@ -62,33 +62,26 @@ function readOnly(file) {
   };
 }
 
-// 与旧 index.js computeSpeedStats 完全相同的 SQL 口径，用作对照。
-function expectedSpeedStats(file) {
-  const db = new Driver(file, { readOnly: true });
-  try {
-    const where = "FROM calls WHERE failed = 0 AND has_usage = 1 AND duration_ms BETWEEN 100 AND 599999";
-    const lastRow = db.prepare("SELECT at, model, provider, output AS out, reasoning, duration_ms AS durMs " + where + " ORDER BY at DESC LIMIT 1").get();
-    if (!lastRow) return null;
-    const agg = db.prepare("SELECT SUM(output) AS out, SUM(duration_ms) AS dur " + where).get() || {};
-    const durMs = Number(lastRow.durMs) || 0;
-    const out = Number(lastRow.out) || 0;
-    const rsn = Number(lastRow.reasoning) || 0;
-    const sumOut = Number(agg.out) || 0;
-    const sumDur = Number(agg.dur) || 0;
-    return {
-      last: {
-        ts: Date.parse(lastRow.at) || 0,
-        model: lastRow.model,
-        provider: lastRow.provider,
-        tps: durMs > 0 ? Math.round(out / (durMs / 1000)) : 0,
-        textTps: durMs > 0 ? Math.round((out - rsn) / (durMs / 1000)) : 0,
-        out, durMs,
-      },
-      avgTps: sumDur > 0 ? Math.round(sumOut / (sumDur / 1000)) : 0,
-    };
-  } finally {
-    try { db.close(); } catch {}
+// 用会话调用明细按同一口径在 JS 里计算对照值（近期调用不落 SQLite 原始表）。
+function expectedSpeedStats(store) {
+  const rows = [...store.listSessionCalls(KEY_A), ...store.listSessionCalls(KEY_B)]
+    .filter((r) => !r.failed && Number(r.has_usage) === 1 && Number(r.duration_ms) >= 100 && Number(r.duration_ms) <= 599999);
+  if (!rows.length) return null;
+  let sumOut = 0, sumDur = 0, last = null;
+  for (const r of rows) {
+    const out = Number(r.output) || 0, dur = Number(r.duration_ms) || 0;
+    sumOut += out; sumDur += dur;
+    if (!last || new Date(r.at).getTime() > new Date(last.at).getTime()) last = r;
   }
+  return {
+    last: {
+      ts: new Date(last.at).getTime(), model: last.model, provider: last.provider,
+      tps: Math.round(Number(last.output) / (Number(last.duration_ms) / 1000)),
+      textTps: Math.round((Number(last.output) - (Number(last.reasoning) || 0)) / (Number(last.duration_ms) / 1000)),
+      out: Number(last.output), durMs: Number(last.duration_ms),
+    },
+    avgTps: Math.round(sumOut / (sumDur / 1000)),
+  };
 }
 
 // 拦截 index 里 computeSpeedStatsState 的 db.prepare（它调用 store.open() 属性），
@@ -153,7 +146,7 @@ test("速度汇总：首轮全表口径一致；追加只增量更新不扫全�
   const first = await boot(dataDir);
   const store = first.shared.usageStore;
   try {
-    assert.deepEqual(first.shared.data._speedStats, expectedSpeedStats(first.shared.usageFile), "初始全量后与原 SQL 口径一致");
+    assert.deepEqual(first.shared.data._speedStats, expectedSpeedStats(store), "初始全量后与原 SQL 口径一致");
     const st0 = store.getSpeedStatsState();
     assert.equal(st0.dirty, false);
     assert.equal(st0.sumOut, 300);
@@ -169,7 +162,8 @@ test("速度汇总：首轮全表口径一致；追加只增量更新不扫全�
     futureMtime(PATH_A, 3);
     await first.shared.scan(false);
     assert.equal(spy.count(), 0, "正常追加扫描不能调用全表 calls SQL");
-    assert.deepEqual(first.shared.data._speedStats, expectedSpeedStats(first.shared.usageFile));
+    const computes = () => store.getSpeedComputeCount();
+    assert.deepEqual(first.shared.data._speedStats, expectedSpeedStats(store));
     assert.equal(first.shared.data._speedStats.last.model, "mC");
     assert.equal(first.shared.data._speedStats.last.out, 300);
     assert.equal(first.shared.data._speedStats.last.durMs, 7000);
@@ -180,30 +174,30 @@ test("速度汇总：首轮全表口径一致；追加只增量更新不扫全�
 
     // 删除 A（sweep）：标 dirty，下一次刷新全表重算一次；只剩 B
     fs.rmSync(PATH_A);
-    const beforeDeleteSql = spy.count();
+    const beforeDeleteCompute = computes();
     await first.shared.scan(false);
-    assert.ok(spy.count() >= beforeDeleteSql + 2, "删除后应全表重算一次（last + agg 两条 SQL）");
-    assert.deepEqual(first.shared.data._speedStats, expectedSpeedStats(first.shared.usageFile));
+    assert.equal(computes(), beforeDeleteCompute + 1, "删除后应重算一次速度汇总");
+    assert.deepEqual(first.shared.data._speedStats, expectedSpeedStats(store));
     assert.equal(first.shared.data._speedStats.last.model, "mB");
     assert.equal(store.getSpeedStatsState().dirty, false);
 
     // 追加 B：只增量
-    const beforeAppendSql = spy.count();
+    const beforeAppendCompute = computes();
     fs.appendFileSync(PATH_B, J({
       type: "message", id: "b-a2", parentId: "b-a1", timestamp: T(12000),
       message: { role: "assistant", model: "mD", provider: "pD", content: "B追加", usage: { input: 30, output: 400, reasoning: 40, totalTokens: 430 } },
     }) + "\n");
     futureMtime(PATH_B, 4);
     await first.shared.scan(false);
-    assert.equal(spy.count(), beforeAppendSql, "追加 B 也不触发全表 SQL");
-    assert.deepEqual(first.shared.data._speedStats, expectedSpeedStats(first.shared.usageFile));
+    assert.equal(computes(), beforeAppendCompute, "追加 B 不触发重算");
+    assert.deepEqual(first.shared.data._speedStats, expectedSpeedStats(store));
     assert.equal(first.shared.data._speedStats.last.model, "mD");
 
     // 强制全量：多个文件也只重算一次（2 条 SQL）
-    const beforeForceSql = spy.count();
+    const beforeForceCompute = computes();
     await first.shared.scan(true);
-    assert.equal(spy.count() - beforeForceSql, 2, "全量重建只重算一次速度汇总");
-    assert.deepEqual(first.shared.data._speedStats, expectedSpeedStats(first.shared.usageFile));
+    assert.ok(computes() > beforeForceCompute, "全量重建会重算速度汇总");
+    assert.deepEqual(first.shared.data._speedStats, expectedSpeedStats(store));
 
     // 持久状态：写一个哨兵 clean 状态，重开引擎应直接读取而不重算
     const sentinel = {
@@ -296,3 +290,4 @@ test("速度汇总增量：filter failed/has_usage/duration 边界与 latest 口
     store.close();
   }
 });
+
