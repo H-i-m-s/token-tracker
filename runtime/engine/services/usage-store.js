@@ -12,12 +12,13 @@ import {
   META_GET_SQL, META_SET_SQL,
   openDatabase, hashSessionKey,
   SESSION_FILE_INSERT_SQL, sessionFileValues,
-  TURN_COLS, TURN_INSERT_SQL, turnValues,
+  TURN_COLS, TURN_INSERT_SQL, TURN_UPSERT_SQL, turnValues,
   CALL_COLS, CALL_INSERT_SQL, callValues,
   LEDGER_COLS, LEDGER_INSERT_SQL, ledgerValues,
 } from "./usage-schema.js";
 import {
   rebuildSummaryAllTx, rebuildSummaryDaysTx, markAllSummaryPendingTx,
+  applyFactDeltasTx, applyTrafficDeltasTx, bucketOfType,
 } from "./usage-summary.js";
 
 export { migrateLegacyStore } from "./usage-migrate.js";
@@ -35,6 +36,10 @@ const COUNT_LEDGER_SQL = "SELECT COUNT(*) AS n FROM ledger_entries";
 const SESSION_TURN_DAYS_SQL = "SELECT DISTINCT day FROM turns WHERE session_key = ?";
 const SESSION_CALL_DAYS_SQL = "SELECT DISTINCT day FROM calls WHERE session_key = ?";
 const SUMMARY_PENDING_INSERT_SQL = "INSERT OR IGNORE INTO summary_pending (day) VALUES (?)";
+const SESSION_CALL_COUNT_SQL = "SELECT COUNT(*) AS n FROM calls WHERE session_key = ?";
+const TURN_OLD_ROW_SQL =
+  "SELECT day, agent, type, model, provider, up_text AS upText, up_image AS upImage, " +
+  "down_text AS downText, down_media AS downMedia FROM turns WHERE session_key = ? AND seq = ?";
 const SUMMARY_PENDING_HAS_SQL = "SELECT 1 AS hit FROM summary_pending LIMIT 1";
 const SUMMARY_PENDING_LIST_SQL = "SELECT day FROM summary_pending ORDER BY day";
 const SUMMARY_PENDING_DELETE_SQL = "DELETE FROM summary_pending WHERE day = ?";
@@ -42,8 +47,38 @@ const SUMMARY_CLEAR_FACTS_SQL = "DELETE FROM usage_facts";
 const SUMMARY_CLEAR_TRAFFIC_SQL = "DELETE FROM traffic_daily";
 const SUMMARY_CLEAR_PENDING_SQL = "DELETE FROM summary_pending";
 const TURN_DAY_IDX = TURN_COLS.indexOf("day");
+const TURN_SEQ_IDX = TURN_COLS.indexOf("seq");
+const TURN_AGENT_IDX = TURN_COLS.indexOf("agent");
+const TURN_TYPE_IDX = TURN_COLS.indexOf("type");
+const TURN_MODEL_IDX = TURN_COLS.indexOf("model");
+const TURN_PROVIDER_IDX = TURN_COLS.indexOf("provider");
+const TURN_UP_TEXT_IDX = TURN_COLS.indexOf("up_text");
+const TURN_UP_IMAGE_IDX = TURN_COLS.indexOf("up_image");
+const TURN_DOWN_TEXT_IDX = TURN_COLS.indexOf("down_text");
+const TURN_DOWN_MEDIA_IDX = TURN_COLS.indexOf("down_media");
 const CALL_DAY_IDX = CALL_COLS.indexOf("day");
+const CALL_HOUR_IDX = CALL_COLS.indexOf("hour");
+const CALL_AT_IDX = CALL_COLS.indexOf("at");
+const CALL_AGENT_IDX = CALL_COLS.indexOf("agent");
+const CALL_TYPE_IDX = CALL_COLS.indexOf("type");
+const CALL_MODEL_IDX = CALL_COLS.indexOf("model");
+const CALL_PROVIDER_IDX = CALL_COLS.indexOf("provider");
+const CALL_FAILED_IDX = CALL_COLS.indexOf("failed");
+const CALL_HAS_USAGE_IDX = CALL_COLS.indexOf("has_usage");
+const CALL_INPUT_IDX = CALL_COLS.indexOf("input");
+const CALL_OUTPUT_IDX = CALL_COLS.indexOf("output");
+const CALL_CACHE_READ_IDX = CALL_COLS.indexOf("cache_read");
+const CALL_CACHE_WRITE_IDX = CALL_COLS.indexOf("cache_write");
+const CALL_REASONING_IDX = CALL_COLS.indexOf("reasoning");
+const CALL_TOTAL_IDX = CALL_COLS.indexOf("total");
+const CALL_DURATION_IDX = CALL_COLS.indexOf("duration_ms");
 const LEDGER_DAY_IDX = LEDGER_COLS.indexOf("day");
+const SPEED_STATE_KEY = "speed_stats_v1";
+const SPEED_STATE_VERSION = 1;
+const numVal = (v) => {
+  const n = Number(v);
+  return Number.isFinite(n) ? n : 0;
+};
 
 // 归属表：entry_id 为合并主键，owner 是 session_key 的 53 位指纹；重复 claim 靠 INSERT OR IGNORE 的 changes 判「是不是我抢到的」。
 const CLAIM_INSERT_SQL = "INSERT OR IGNORE INTO entry_claims (entry_id, owner) VALUES (?, ?)";
@@ -102,6 +137,83 @@ export function openUsageStore({ DatabaseSync = null, file, log = () => {} } = {
   function getSchemaVersion() {
     const v = Number(getMeta("schema_version", 0));
     return Number.isFinite(v) ? v : 0;
+  }
+
+  // ── 全机速度汇总状态（tiny meta，仅用于避免每次扫描重扫 calls 全表）──
+  function readSpeedState() {
+    const row = stmt(META_GET_SQL).get(SPEED_STATE_KEY);
+    if (!row) return null;
+    try {
+      const s = JSON.parse(row.value);
+      return s && typeof s === "object" && s.version === SPEED_STATE_VERSION ? s : null;
+    } catch {
+      return null;
+    }
+  }
+
+  function writeSpeedState(state) {
+    stmt(META_SET_SQL).run(SPEED_STATE_KEY, JSON.stringify(state));
+  }
+
+  function speedStateClean(state) {
+    return !!state && state.version === SPEED_STATE_VERSION && state.dirty !== true;
+  }
+
+  // 只能在事务内调用：保留旧值但标 dirty，等 refresh 时一次性全表重算。
+  function markSpeedDirtyTx() {
+    const cur = readSpeedState();
+    if (cur && cur.dirty === true) return;
+    const base = cur && cur.version === SPEED_STATE_VERSION
+      ? { ...cur, dirty: true }
+      : { version: SPEED_STATE_VERSION, dirty: true, last: null, sumOut: 0, sumDur: 0 };
+    writeSpeedState(base);
+  }
+
+  // 正常增量追加：仅把本次新 calls 的合格行累进 meta，不读 calls 表。
+  function applySpeedAppendTx(callParams) {
+    const state = readSpeedState();
+    if (!speedStateClean(state)) return;
+    let sumOut = numVal(state.sumOut);
+    let sumDur = numVal(state.sumDur);
+    let last = state.last || null;
+    let changed = false;
+    for (const v of callParams) {
+      if (Number(v[CALL_FAILED_IDX]) !== 0 || Number(v[CALL_HAS_USAGE_IDX]) !== 1) continue;
+      const durRaw = v[CALL_DURATION_IDX];
+      if (durRaw == null) continue;
+      const durMs = Number(durRaw);
+      if (!Number.isFinite(durMs) || durMs < 100 || durMs > 599999) continue;
+      const out = numVal(v[CALL_OUTPUT_IDX]);
+      const reasoning = numVal(v[CALL_REASONING_IDX]);
+      const at = String(v[CALL_AT_IDX] ?? "");
+      sumOut += out;
+      sumDur += durMs;
+      if (!last || at > String(last.at ?? "")) {
+        last = {
+          at,
+          model: String(v[CALL_MODEL_IDX] ?? ""),
+          provider: String(v[CALL_PROVIDER_IDX] ?? ""),
+          out,
+          reasoning,
+          durMs,
+        };
+      }
+      changed = true;
+    }
+    if (!changed) return;
+    writeSpeedState({ ...state, last, sumOut, sumDur, dirty: false });
+  }
+
+  function getSpeedStatsState() {
+    return readSpeedState();
+  }
+
+  function setSpeedStatsState(state) {
+    return transaction(() => writeSpeedState(state));
+  }
+
+  function markSpeedStatsDirty() {
+    return transaction(() => markSpeedDirtyTx());
   }
 
   // ── 事务 ──
@@ -168,6 +280,104 @@ export function openUsageStore({ DatabaseSync = null, file, log = () => {} } = {
       for (const v of turnParams) insTurn.run(...v);
       const insCall = stmt(CALL_INSERT_SQL);
       for (const v of callParams) insCall.run(...v);
+      markSpeedDirtyTx();
+      return { turns: turnList.length, calls: callList.length };
+    });
+  }
+
+  /**
+   * 增量追加：不删旧行。
+   *   · turns 按主键 (session_key, seq) upsert（已存在的最后一轮可被追加内容改写）
+   *   · calls 只 INSERT 新调用（call_no 由解析状态延续，重复主键直接抛错回滚）
+   *   · session_files upsert 新元数据
+   *   · 汇总层：会话已有 calls 时直接对 usage_facts / traffic_daily 做 UPSERT 加减；
+   *     会话之前一行 calls 都没有（legacy 兜底口径）时，变动可能改变 legacy/calls 归属，
+   *     把涉及的日期标 pending 让下一次 flush 按日重建。
+   * @returns {{turns: number, calls: number}}
+   */
+  function appendSession({ key, file: fileRow, turns, calls } = {}) {
+    if (key == null || key === "") throw new Error("appendSession 需要 key");
+    const sessionKey = String(key);
+    const f = fileRow && typeof fileRow === "object" ? fileRow : {};
+    const turnList = Array.isArray(turns) ? turns : [];
+    const callList = Array.isArray(calls) ? calls : [];
+    const turnParams = [];
+    for (let i = 0; i < turnList.length; i += 1) turnParams.push(turnValues(turnList[i], sessionKey, i));
+    const callParams = [];
+    for (let i = 0; i < callList.length; i += 1) callParams.push(callValues(callList[i], sessionKey, i));
+
+    return transaction(() => {
+      const db = open();
+      const mark = stmt(SUMMARY_PENDING_INSERT_SQL);
+      const markDay = (d) => { if (d != null && d !== "") mark.run(String(d)); };
+      const prevCalls = Number(stmt(SESSION_CALL_COUNT_SQL).get(sessionKey)?.n) || 0;
+      const rowTouched = turnParams.length > 0 || callParams.length > 0;
+      const legacyScope = prevCalls === 0 && rowTouched;
+
+      // 先把旧轮次流量读出来（做 delta 减法），再写新行。
+      const oldTurns = new Map();
+      if (prevCalls > 0) {
+        for (const v of turnParams) {
+          const seq = v[TURN_SEQ_IDX];
+          if (!oldTurns.has(seq)) {
+            oldTurns.set(seq, stmt(TURN_OLD_ROW_SQL).get(sessionKey, seq) || null);
+          }
+        }
+      }
+
+      if (legacyScope) {
+        for (const r of stmt(SESSION_TURN_DAYS_SQL).all(sessionKey)) markDay(r.day);
+        for (const v of turnParams) markDay(v[TURN_DAY_IDX]);
+        for (const v of callParams) markDay(v[CALL_DAY_IDX]);
+      }
+
+      const updatedAt = f.updatedAt == null || f.updatedAt === "" ? new Date().toISOString() : f.updatedAt;
+      stmt(SESSION_FILE_INSERT_SQL).run(...sessionFileValues(sessionKey, { ...f, updatedAt }));
+
+      const upTurn = stmt(TURN_UPSERT_SQL);
+      for (const v of turnParams) upTurn.run(...v);
+      const insCall = stmt(CALL_INSERT_SQL);
+      for (const v of callParams) insCall.run(...v);
+
+      if (prevCalls > 0) {
+        const factRows = [];
+        for (const v of callParams) {
+          if (Number(v[CALL_FAILED_IDX]) !== 0 || Number(v[CALL_HAS_USAGE_IDX]) !== 1) continue;
+          const hour = v[CALL_HOUR_IDX] == null ? -1 : numVal(v[CALL_HOUR_IDX]);
+          factRows.push({
+            day: v[CALL_DAY_IDX], hour: Math.floor(hour), agent: v[CALL_AGENT_IDX],
+            bucket: bucketOfType(v[CALL_TYPE_IDX]), model: v[CALL_MODEL_IDX], provider: v[CALL_PROVIDER_IDX],
+            total: v[CALL_TOTAL_IDX], input: v[CALL_INPUT_IDX], output: v[CALL_OUTPUT_IDX],
+            cacheRead: v[CALL_CACHE_READ_IDX], cacheWrite: v[CALL_CACHE_WRITE_IDX], assistant: 1,
+          });
+        }
+        applyFactDeltasTx(db, factRows);
+
+        const trafficRows = [];
+        for (const v of turnParams) {
+          const old = oldTurns.get(v[TURN_SEQ_IDX]);
+          if (old) {
+            const o = {
+              day: old.day, agent: old.agent, bucket: bucketOfType(old.type), model: old.model, provider: old.provider,
+              upText: numVal(old.upText), upImage: numVal(old.upImage),
+              downText: numVal(old.downText), downMedia: numVal(old.downMedia),
+            };
+            if (o.upText || o.upImage || o.downText || o.downMedia) {
+              trafficRows.push({ ...o, upText: -o.upText, upImage: -o.upImage, downText: -o.downText, downMedia: -o.downMedia });
+            }
+          }
+          const n = {
+            day: v[TURN_DAY_IDX], agent: v[TURN_AGENT_IDX], bucket: bucketOfType(v[TURN_TYPE_IDX]),
+            model: v[TURN_MODEL_IDX], provider: v[TURN_PROVIDER_IDX],
+            upText: numVal(v[TURN_UP_TEXT_IDX]), upImage: numVal(v[TURN_UP_IMAGE_IDX]),
+            downText: numVal(v[TURN_DOWN_TEXT_IDX]), downMedia: numVal(v[TURN_DOWN_MEDIA_IDX]),
+          };
+          if (n.upText || n.upImage || n.downText || n.downMedia) trafficRows.push(n);
+        }
+        applyTrafficDeltasTx(db, trafficRows);
+      }
+
+      applySpeedAppendTx(callParams);
       return { turns: turnList.length, calls: callList.length };
     });
   }
@@ -184,6 +394,7 @@ export function openUsageStore({ DatabaseSync = null, file, log = () => {} } = {
       const turns = Number(stmt(DELETE_TURNS_SQL).run(sessionKey).changes) || 0;
       const calls = Number(stmt(DELETE_CALLS_SQL).run(sessionKey).changes) || 0;
       const sessionFiles = Number(stmt(DELETE_SESSION_FILE_SQL).run(sessionKey).changes) || 0;
+      markSpeedDirtyTx();
       return { sessionFiles, turns, calls };
     });
   }
@@ -286,7 +497,8 @@ export function openUsageStore({ DatabaseSync = null, file, log = () => {} } = {
   return {
     open, close,
     getSchemaVersion, getMeta, setMeta,
-    getSessionFile, listSessionFiles, replaceSession, deleteSession,
+    getSessionFile, listSessionFiles, replaceSession, appendSession, deleteSession,
+    getSpeedStatsState, setSpeedStatsState, markSpeedStatsDirty,
     insertLedgerEntries, countLedgerEntries,
     hasPendingSummary, flushPendingSummary, rebuildSummaryAll, clearSummary, markAllSummaryPending,
     claimEntry, claimExists, releaseClaims, clearClaims,

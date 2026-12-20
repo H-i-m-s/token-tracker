@@ -381,6 +381,10 @@ export const TURN_COLS = [
   "up_text", "up_image", "down_text", "down_media", "elapsed_ms", "origin",
 ];
 export const TURN_INSERT_SQL = insertSql("turns", TURN_COLS);
+// 增量续扫：按主键 (session_key, seq) upsert 新增/变的轮次，旧轮次不动。
+const TURN_PK = ["session_key", "seq"];
+export const TURN_UPSERT_SQL = TURN_INSERT_SQL + " ON CONFLICT(session_key, seq) DO UPDATE SET " +
+  TURN_COLS.filter((c) => !TURN_PK.includes(c)).map((c) => `${c} = excluded.${c}`).join(", ");
 
 export const CALL_COLS = [
   "session_key", "turn_no", "call_no", "entry_id", "at", "day", "hour", "agent", "type",
@@ -529,7 +533,7 @@ export default {
   hashSessionKey, migrateSchemaV1ToV2, migrateSchemaV2ToV3,
   localDay, localHour,
   SESSION_FILE_COLS, SESSION_FILE_INSERT_SQL, sessionFileValues,
-  TURN_COLS, TURN_INSERT_SQL, turnValues,
+  TURN_COLS, TURN_INSERT_SQL, TURN_UPSERT_SQL, turnValues,
   CALL_COLS, CALL_INSERT_SQL, callValues,
   LEDGER_COLS, LEDGER_INSERT_SQL, ledgerValues,
 };

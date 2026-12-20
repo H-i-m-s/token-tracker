@@ -22,6 +22,37 @@ const TRAFFIC_INSERT_SQL =
   "INSERT INTO traffic_daily (day, agent, bucket, model, provider, up_text, up_image, down_text, down_media) " +
   "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)";
 
+const FACT_UPSERT_SQL =
+  "INSERT INTO usage_facts (day, hour, agent, bucket, model, provider, total, input, output, cache_read, cache_write, assistant) " +
+  "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) " +
+  "ON CONFLICT(day, hour, agent, bucket, model, provider) DO UPDATE SET " +
+  "total = total + excluded.total, input = input + excluded.input, output = output + excluded.output, " +
+  "cache_read = cache_read + excluded.cache_read, cache_write = cache_write + excluded.cache_write, " +
+  "assistant = assistant + excluded.assistant";
+
+const TRAFFIC_UPSERT_SQL =
+  "INSERT INTO traffic_daily (day, agent, bucket, model, provider, up_text, up_image, down_text, down_media) " +
+  "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) " +
+  "ON CONFLICT(day, agent, bucket, model, provider) DO UPDATE SET " +
+  "up_text = up_text + excluded.up_text, up_image = up_image + excluded.up_image, " +
+  "down_text = down_text + excluded.down_text, down_media = down_media + excluded.down_media";
+
+const TRAFFIC_DELETE_IF_ZERO_SQL =
+  "DELETE FROM traffic_daily WHERE day = ? AND agent = ? AND bucket = ? AND model = ? AND provider = ? " +
+  "AND up_text = 0 AND up_image = 0 AND down_text = 0 AND down_media = 0";
+
+// 类型 → 事实/流量桶；与 BUCKET_EXPR 同映射。
+export function bucketOfType(type) {
+  switch (type) {
+    case "desktop": return "desktop";
+    case "bridge": return "bridge";
+    case "background": return "background";
+    case "sub": return "sub";
+    case "ledger": return "ledger";
+    default: return "channel";
+  }
+}
+
 const DELETE_FACT_DAY_SQL = "DELETE FROM usage_facts WHERE day = ?";
 const DELETE_TRAFFIC_DAY_SQL = "DELETE FROM traffic_daily WHERE day = ?";
 const MARK_ALL_PENDING_SQL = [
@@ -186,11 +217,51 @@ function insertMaps(db, facts, traffic) {
   const insT = db.prepare(TRAFFIC_INSERT_SQL);
   let trafficRows = 0;
   for (const e of traffic.values()) {
+    // 全零流量组不落行（看板按缺省 0 展示）；增量加减后归零也会删行，保证两边表形态一致。
+    if (!e.up_text && !e.up_image && !e.down_text && !e.down_media) continue;
     insT.run(e.day, e.agent, e.bucket, e.model, e.provider,
       e.up_text, e.up_image, e.down_text, e.down_media);
     trafficRows += 1;
   }
   return { facts: factRows, traffic: trafficRows };
+}
+
+/**
+ * 事务内把若干条事实增量按主键 UPSERT 累加（只加不重建）。
+ * rows: {day,hour,agent,bucket,model,provider,total,input,output,cacheRead,cacheWrite,assistant}
+ */
+export function applyFactDeltasTx(db, rows) {
+  if (!Array.isArray(rows) || !rows.length) return 0;
+  const up = db.prepare(FACT_UPSERT_SQL);
+  let n = 0;
+  for (const r of rows) {
+    up.run(
+      text(r.day), r.hour == null ? -1 : num(r.hour), text(r.agent), text(r.bucket), text(r.model), text(r.provider),
+      num(r.total), num(r.input), num(r.output), num(r.cacheRead), num(r.cacheWrite), num(r.assistant),
+    );
+    n += 1;
+  }
+  return n;
+}
+
+/**
+ * 事务内把流量增减量按主键 UPSERT 累加；任何键四列归零就删行（与全量重建跳过全零组一致）。
+ * rows: {day,agent,bucket,model,provider,upText,upImage,downText,downMedia}（值可负）
+ */
+export function applyTrafficDeltasTx(db, rows) {
+  if (!Array.isArray(rows) || !rows.length) return 0;
+  const up = db.prepare(TRAFFIC_UPSERT_SQL);
+  const del = db.prepare(TRAFFIC_DELETE_IF_ZERO_SQL);
+  let n = 0;
+  for (const r of rows) {
+    const upText = num(r.upText), upImage = num(r.upImage), downText = num(r.downText), downMedia = num(r.downMedia);
+    if (!upText && !upImage && !downText && !downMedia) continue;
+    const day = text(r.day), agent = text(r.agent), bucket = text(r.bucket), model = text(r.model), provider = text(r.provider);
+    up.run(day, agent, bucket, model, provider, upText, upImage, downText, downMedia);
+    del.run(day, agent, bucket, model, provider);
+    n += 1;
+  }
+  return n;
 }
 
 /**
@@ -260,4 +331,4 @@ export function rebuildSummaryDays(store, days) {
   });
 }
 
-export default { rebuildSummaryAll, rebuildSummaryDays, rebuildSummaryAllTx, rebuildSummaryDaysTx, markAllSummaryPendingTx };
+export default { rebuildSummaryAll, rebuildSummaryDays, rebuildSummaryAllTx, rebuildSummaryDaysTx, markAllSummaryPendingTx, applyFactDeltasTx, applyTrafficDeltasTx, bucketOfType };

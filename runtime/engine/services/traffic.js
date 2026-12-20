@@ -224,6 +224,8 @@ export function createSessionTrafficAccumulator(options = {}) {
 
   function add(e) {
     if (!e || typeof e !== "object") return;
+    // 续扫：追加 entry 后旧 finish() 结果失效，下次 finish 从轻量元数据重算。
+    finished = null;
 
     // system 消息的 sections + toolsAdded 按文件合计一次，加到每次调用上传里。
     if (e.type === "message" && e.message && e.message.role === "system") {

@@ -55,11 +55,11 @@ test("scanSession：同一目标 5 秒内不立刻入队，重复请求合并成
   let writes = 0;
   store.replaceSession = (args) => { writes += 1; return origReplace(args); };
   try {
-    // 首次窗口外：立即扫
-    fs.writeFileSync(fp, content(100));
+    // 首次窗口外：立即扫（内容必须真有变化，纯 touch/同内容按新语义走 unchanged）
+    fs.writeFileSync(fp, content(101));
     await shared.scanSession({ agentId: "hanako", sessionId: SID });
     assert.equal(writes, 1, "首次请求应立刻扫描");
-    assert.equal(totalOf(shared), 110);
+    assert.equal(totalOf(shared), 111);
 
     // 5 秒内连发三次：都不该立刻扫，只留一个 trailing timer
     fs.writeFileSync(fp, content(300));
@@ -68,7 +68,7 @@ test("scanSession：同一目标 5 秒内不立刻入队，重复请求合并成
     const p3 = shared.scanSession({ agentId: "hanako", sessionId: SID });
     await new Promise((r) => setTimeout(r, 120));
     assert.equal(writes, 1, "窗口内不立即入队");
-    assert.equal(totalOf(shared), 110, "窗口内内容还没被扫");
+    assert.equal(totalOf(shared), 111, "窗口内内容还没被扫");
 
     await Promise.all([p1, p2, p3]);
     assert.equal(writes, 2, "三次请求只合并成一次 trailing 补扫");

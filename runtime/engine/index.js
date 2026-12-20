@@ -7,7 +7,7 @@ import { loadSqliteDriver } from "./services/cache-store.js";
 // 新单库 usage.sqlite：会话登记 / 轮次 / 逐次调用 / 账本条目 / 去重归属全在这一个库里。
 import { openUsageStore, migrateLegacyStore } from "./services/usage-store.js";
 // 同步逐行流式扫描单个会话文件（不把整份文件读进内存），产出登记、轮次与逐次调用。
-import { scanSessionStream } from "./services/session-scan.js";
+import { scanSessionStream, scanSessionIncremental, createSessionScanCache } from "./services/session-scan.js";
 // 「Hana 里配了哪些模型」只能由引擎读（App 进程被限制在自己的 dataDir 内）。
 import { readShownModels } from "./services/shown-models.js";
 import { buildDetailsCSV } from "./services/details-csv.js";
@@ -68,7 +68,7 @@ export default class TokenTrackerPlugin {
     this.register(() => { try { store.close(); } catch {} });
     const shared = {
       // data 只是个小对象：会话数据全在新库里，不再把历史铺成 sessions 加载进内存。
-      data: { agentNames: {}, lastScan: store.getMeta("last_scan", null), _speedStats: null },
+      data: { agentNames: {}, lastScan: store.getMeta("last_scan", null), _speedStats: speedStatsViewFromStore(store) },
       ready: false,
       usageStore: store,
       usageFile,
@@ -79,6 +79,9 @@ export default class TokenTrackerPlugin {
       realtimeSnapshot,
     };
     this.ctx._tokenCache = shared;
+    // 可续扫解析状态：只留最近 16 个会话的轻量元数据（进程内 LRU）。
+    shared._sessionScanCache = createSessionScanCache(16);
+    this.register(() => { try { shared._sessionScanCache.clear(); } catch {} });
 
     // 通过 agent:list 获取 agentId → name 映射
     try {
@@ -878,6 +881,7 @@ function rebuildStore(store) {
     db.exec("DELETE FROM session_files WHERE origin <> 'legacy'");
     store.clearClaims();
     store.clearSummary();
+    store.markSpeedStatsDirty();
   });
 }
 
@@ -895,29 +899,81 @@ function flushPendingSummaryQuietly(store, log) {
 /**
  * 单事务扫一个会话文件：先退回该 key 的认领，再流式解析并整会话替换。
  * READ_FAILED：事务已回滚，摘掉这一行（下轮重试）；STAT_FAILED：当作没变化。
+ * 有可续扫状态时优先走增量追加；校验/解析失败或状态 miss 才回退全量。
  */
 function scanOneFile(shared, log, { filePath, fileName, key, agent, type, channel }) {
   const store = shared.usageStore;
+  const cache = shared._sessionScanCache;
+  const claim = (id) => store.claimEntry(id, key);
+  const cached = cache && typeof cache.get === "function" ? cache.get(key) : null;
+
+  if (cached) {
+    let incResult = null;
+    try {
+      incResult = store.transaction(() => {
+        let r;
+        try {
+          r = scanSessionIncremental({ state: cached, filePath, fileName, key, agent, type, channel, claim, log });
+        } catch (e) {
+          const x = new Error(e?.message || String(e));
+          x.incrementalControl = true;
+          x.scanCode = "INCREMENTAL_FAILED";
+          throw x;
+        }
+        if (!r.ok) {
+          // 增量的 claim 可能已写进本事务；回退控制错误让事务回滚，再走全量。
+          const x = new Error(r.message || r.code);
+          x.incrementalControl = true;
+          x.scanCode = r.code;
+          throw x;
+        }
+        if (r.unchanged) return r;
+        // 新 id 的 claim 与 turns/calls/汇总 delta 必须在同一个事务里提交。
+        store.appendSession({ key, file: r.file, turns: r.turns, calls: r.calls });
+        return r;
+      });
+    } catch (e) {
+      cache.delete(key);
+      // 增量校验/解析失败：事务已回滚，下面回退全量；数据库写错则上抛，下次缓存 miss 也会全量。
+      if (!e || !e.incrementalControl) throw e;
+      incResult = null;
+    }
+    if (incResult) {
+      if (incResult.unchanged) {
+        cache.set(key, incResult.state || cached);
+        return { status: "unchanged" };
+      }
+      cache.set(key, incResult.state || cached);
+      return { status: "scanned", size: incResult.file.size };
+    }
+  }
+
   try {
     const res = store.transaction(() => {
       store.releaseClaims(key);
       const out = scanSessionStream({
         filePath, fileName, key, agent, type, channel,
-        claim: (id) => store.claimEntry(id, key),
+        claim,
         log,
       });
       if (!out.ok) throw Object.assign(new Error(out.message), { code: out.code });
       store.replaceSession({ key, file: out.file, turns: out.turns, calls: out.calls });
       return out;
     });
+    if (cache && res.state) cache.set(key, res.state);
     return { status: "scanned", size: res.file.size };
   } catch (e) {
     if (e.code === "READ_FAILED") {
+      if (cache) cache.delete(key);
       store.releaseClaims(key);
       store.deleteSession(key);
       return { status: "read_failed" };
     }
-    if (e.code === "STAT_FAILED") return { status: "stat_failed" };
+    if (e.code === "STAT_FAILED") {
+      if (cache) cache.delete(key);
+      return { status: "stat_failed" };
+    }
+    if (cache) cache.delete(key);
     throw e;
   }
 }
@@ -1000,7 +1056,10 @@ async function scanAll(shared, log, force) {
 
   // 全量重建：清掉扫描产出的行与认领，legacy 行保留（等每个文件重扫时被 replaceSession 逐 key 覆盖；
   // 缺失文件的 legacy 统计继续留着）。
-  if (full) rebuildStore(store);
+  if (full) {
+    if (shared._sessionScanCache) shared._sessionScanCache.clear();
+    rebuildStore(store);
+  }
 
   if (shared.agentNames) {
     for (const [id, name] of Object.entries(shared.agentNames)) {
@@ -1052,6 +1111,7 @@ async function scanAll(shared, log, force) {
   for (const row of store.listSessionFiles()) {
     if (row.origin !== "scan") continue;
     if (seen.has(row.key)) continue;
+    if (shared._sessionScanCache) shared._sessionScanCache.delete(row.key);
     store.releaseClaims(row.key);
     store.deleteSession(row.key);
     touched.set(row.key, null);
@@ -1077,7 +1137,7 @@ async function scanAll(shared, log, force) {
   }
   store.setMeta("last_scan", iso);
   shared.data.lastScan = iso;
-  shared.data._speedStats = computeSpeedStats(store);
+  refreshSpeedStats(store, shared, log);
   shared.ready = true;
   // 本轮动过的会话文件信息挂到 shared 上给 recordScan 用（读完就清）。
   shared._lastScanTouched = Object.fromEntries(touched);
@@ -1314,6 +1374,12 @@ function scanOneSession(shared, log, query) {
   }
   if (res.status === "scanned") touched.set(key, { size: res.size, type: target.type });
   else if (res.status === "read_failed") touched.set(key, null);
+  else if (res.status === "unchanged") {
+    // 只是 touch / mtime 变了或尾巴仍不完整：不写任何行，不推进 lastScan，也不记 touched。
+    shared.ready = true;
+    shared._lastScanTouched = null;
+    return true;
+  }
 
   // 原始行事务提交后刷新汇总；失败只记 warning，pending 留着下次再刷。
   if (res.status !== "stat_failed") flushPendingSummaryQuietly(store, log);
@@ -1322,7 +1388,7 @@ function scanOneSession(shared, log, query) {
     const iso = new Date().toISOString();
     store.setMeta("last_scan", iso);
     shared.data.lastScan = iso;
-    shared.data._speedStats = computeSpeedStats(store);
+    refreshSpeedStats(store, shared, log);
   }
   shared.ready = true;
   shared._lastScanTouched = Object.fromEntries(touched);
@@ -1399,29 +1465,76 @@ function estimateSpeed(picked) {
 
 // 全机速度汇总（给 snapshot / liveSnapshot / pushToSSE / dashboard 的 _speedStats 用）：
 // 只留界面真正读到的两个值 —— last（全机最新一条合格采样）与 avgTps（Σ输出 / Σ耗时 加权平均）。
-function computeSpeedStats(store) {
-  if (!store || typeof store.open !== "function") return null;
-  const db = store.open();
-  const where = "FROM calls WHERE failed = 0 AND has_usage = 1 AND duration_ms BETWEEN 100 AND 599999";
-  const lastRow = db.prepare("SELECT at, model, provider, output AS out, reasoning, duration_ms AS durMs " + where + " ORDER BY at DESC LIMIT 1").get();
-  if (!lastRow) return null;
-  const agg = db.prepare("SELECT SUM(output) AS out, SUM(duration_ms) AS dur " + where).get() || {};
-  const durMs = Number(lastRow.durMs) || 0;
-  const out = Number(lastRow.out) || 0;
-  const rsn = Number(lastRow.reasoning) || 0;
-  const sumOut = Number(agg.out) || 0;
-  const sumDur = Number(agg.dur) || 0;
+// 全表查询只在 meta 状态缺失 / dirty（删除、全量替换、重建、回退）或首次启动时做一次；
+// 正常增量扫描由 appendSession 在事务里把新 calls 累进 meta，读取时直接 view。
+function speedStateView(state) {
+  if (!state || !state.last) return null;
+  const last = state.last;
+  const durMs = Number(last.durMs) || 0;
+  const out = Number(last.out) || 0;
+  const rsn = Number(last.reasoning) || 0;
+  const sumOut = Number(state.sumOut) || 0;
+  const sumDur = Number(state.sumDur) || 0;
   return {
     last: {
-      ts: Date.parse(lastRow.at) || 0,
-      model: lastRow.model,
-      provider: lastRow.provider,
+      ts: Date.parse(last.at) || 0,
+      model: last.model,
+      provider: last.provider,
       tps: durMs > 0 ? Math.round(out / (durMs / 1000)) : 0,
       textTps: durMs > 0 ? Math.round((out - rsn) / (durMs / 1000)) : 0,
       out, durMs,
     },
     avgTps: sumDur > 0 ? Math.round(sumOut / (sumDur / 1000)) : 0,
   };
+}
+
+function speedStatsViewFromStore(store) {
+  try {
+    const state = store && typeof store.getSpeedStatsState === "function" ? store.getSpeedStatsState() : null;
+    if (state && state.version === 1 && state.dirty !== true) return speedStateView(state);
+  } catch {}
+  return null;
+}
+
+// 全表口径的唯一实现（与旧 computeSpeedStats 的 SQL 完全一致），只给 refresh 在 dirty/miss 时调用。
+function computeSpeedStatsState(store) {
+  if (!store || typeof store.open !== "function") return null;
+  const db = store.open();
+  const where = "FROM calls WHERE failed = 0 AND has_usage = 1 AND duration_ms BETWEEN 100 AND 599999";
+  const lastRow = db.prepare("SELECT at, model, provider, output AS out, reasoning, duration_ms AS durMs " + where + " ORDER BY at DESC LIMIT 1").get();
+  if (!lastRow) return { version: 1, dirty: false, last: null, sumOut: 0, sumDur: 0 };
+  const agg = db.prepare("SELECT SUM(output) AS out, SUM(duration_ms) AS dur " + where).get() || {};
+  return {
+    version: 1,
+    dirty: false,
+    last: {
+      at: lastRow.at,
+      model: lastRow.model,
+      provider: lastRow.provider,
+      out: Number(lastRow.out) || 0,
+      reasoning: Number(lastRow.reasoning) || 0,
+      durMs: Number(lastRow.durMs) || 0,
+    },
+    sumOut: Number(agg.out) || 0,
+    sumDur: Number(agg.dur) || 0,
+  };
+}
+
+// 增量扫描后刷新 view；只有状态缺失/dirty 才全表重算一次并写回 tiny meta。
+function refreshSpeedStats(store, shared, log) {
+  let state = null;
+  try {
+    state = store && typeof store.getSpeedStatsState === "function" ? store.getSpeedStatsState() : null;
+  } catch { state = null; }
+  if (!state || state.version !== 1 || state.dirty === true) {
+    state = computeSpeedStatsState(store);
+    try {
+      if (state && typeof store.setSpeedStatsState === "function") store.setSpeedStatsState(state);
+    } catch (e) {
+      log?.warn?.("[token-tracker] speed_stats 状态写入失败（下次会重算）：", e?.message || e);
+    }
+  }
+  if (shared && shared.data) shared.data._speedStats = speedStateView(state);
 }
 
 // 单会话速度采样：从 calls 表按文件名反查会话，再取这些会话的合格调用。

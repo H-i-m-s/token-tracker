@@ -467,7 +467,7 @@ test("buildUsageReport：汇总表与原始明细口径一致（筛选 × 事实
     assert.equal(scalar(file, "SELECT COUNT(*) AS n FROM calls"), 5);
     assert.ok(scalar(file, "SELECT COUNT(*) AS n FROM usage_facts") <= 12);
     assert.ok(scalar(file, "SELECT COUNT(*) AS n FROM usage_facts WHERE hour = -1") >= 2);
-    assert.equal(scalar(file, "SELECT COUNT(*) AS n FROM traffic_daily"), 4);
+    assert.equal(scalar(file, "SELECT COUNT(*) AS n FROM traffic_daily"), 2, "全零流量组不落行");
   } finally {
     store.close();
   }
