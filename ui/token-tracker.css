@@ -2233,31 +2233,31 @@ tr[data-turn-row] > td:first-child { white-space: nowrap; }
   min-width: 0;
 }
 .tt-up-hd { display: flex; align-items: baseline; justify-content: space-between; gap: 4px 10px; flex-wrap: wrap; }
-.tt-up-title { font-size: 11px; font-weight: 600; color: var(--tt-em); letter-spacing: 0.015em; }
-.tt-up-each { font-size: 10px; color: var(--tt-t3); font-variant-numeric: tabular-nums; }
-.tt-up-note { font-size: 10px; line-height: 1.45; color: var(--tt-t3); }
+.tt-up-title { font-size: 12px; font-weight: 600; color: var(--tt-em); letter-spacing: 0.015em; }
+.tt-up-each { font-size: 11px; color: var(--tt-t3); font-variant-numeric: tabular-nums; }
+.tt-up-note { font-size: 11px; line-height: 1.5; color: var(--tt-t3); }
 .tt-up-bar { display: flex; gap: 2px; height: 8px; border-radius: 4px; overflow: hidden; background: var(--tt-row); }
 /* 段宽按占总上传（upBytes）的比例给；flex-shrink 只用来让 2px 的间隙不把最后一段挤出条外。
   分段之和不足 100% 时剩下的部分露轨道底色 —— 分母始终是 upBytes，不是已测到的分项之和。 */
 .tt-up-seg { display: block; min-width: 2px; }
-.tt-up-legend { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 14px; font-size: 10px; color: var(--tt-t2); font-variant-numeric: tabular-nums; }
+.tt-up-legend { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 14px; font-size: 11px; color: var(--tt-t2); font-variant-numeric: tabular-nums; }
 .tt-up-leg { display: inline-flex; align-items: center; gap: 5px; white-space: nowrap; }
 .tt-up-dot { display: inline-block; width: 8px; height: 8px; border-radius: 2px; flex: 0 0 auto; }
 .tt-up-leg-bytes { font-weight: 600; color: var(--tt-t1); }
 .tt-up-leg-pct { color: var(--tt-t3); }
 .tt-up-lists { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px 20px; min-width: 0; }
 .tt-up-list { min-width: 0; display: flex; flex-direction: column; gap: 4px; }
-.tt-up-list-title { font-size: 10px; font-weight: 600; color: var(--tt-t2); letter-spacing: 0.02em; }
-.tt-up-list-empty { font-size: 10px; color: var(--tt-t3); padding: 2px 0; }
-.tt-up-table { width: 100%; border-collapse: collapse; table-layout: fixed; font-size: 10px; }
-.tt-up-table th { font-weight: 500; color: var(--tt-t3); text-align: left; padding: 3px 0 4px; border-bottom: 1px solid var(--tt-b1); white-space: nowrap; }
-.tt-up-table td { padding: 4px 0; border-bottom: 1px solid var(--tt-row); vertical-align: top; color: var(--tt-t1); }
+.tt-up-list-title { font-size: 11px; font-weight: 600; color: var(--tt-t2); letter-spacing: 0.02em; }
+.tt-up-list-empty { font-size: 11px; color: var(--tt-t3); padding: 2px 0; }
+.tt-up-table { width: 100%; border-collapse: collapse; table-layout: fixed; font-size: 12px; line-height: 1.35; }
+.tt-up-table th { font-size: 11px; font-weight: 500; color: var(--tt-t3); text-align: left; padding: 4px 0 5px; border-bottom: 1px solid var(--tt-b1); white-space: nowrap; }
+.tt-up-table td { padding: 5px 0 6px; border-bottom: 1px solid var(--tt-row); vertical-align: top; color: var(--tt-t1); }
 .tt-up-table tr:last-child td { border-bottom: 0; }
-.tt-up-table th.num { width: 56px; text-align: right; }
+.tt-up-table th.num { width: 68px; text-align: right; }
 .tt-up-table td.num { text-align: right; white-space: nowrap; font-variant-numeric: tabular-nums; color: var(--tt-num); }
 .tt-up-table td.nm { padding-right: 10px; min-width: 0; }
 .tt-up-name { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.tt-up-meter { display: block; height: 2px; margin-top: 3px; border-radius: 1px; background: var(--tt-blue); opacity: .55; }
+.tt-up-meter { display: block; height: 3px; margin-top: 4px; border-radius: 1.5px; background: var(--tt-blue); opacity: .6; }
 @media (max-width: 650px) {
   .tt-traffic-cards { grid-template-columns: minmax(0, 1fr); }
   .tt-traffic-chart { height: 200px; }
