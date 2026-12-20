@@ -1,13 +1,17 @@
 import { resolveHanaHome, readTextFile } from "./services/platform.js";
 import fs from "node:fs";
 import path from "node:path";
+import zlib from "node:zlib";
 import { collectBalances } from "./services/balance.js";
 import { createSettingsService } from "./services/settings.js";
 import { loadSqliteDriver } from "./services/cache-store.js";
 // 新单库 usage.sqlite：会话登记 / 轮次 / 逐次调用 / 账本条目 / 去重归属全在这一个库里。
 import { openUsageStore, migrateLegacyStore } from "./services/usage-store.js";
 // 同步逐行流式扫描单个会话文件（不把整份文件读进内存），产出登记、轮次与逐次调用。
-import { scanSessionStream, scanSessionIncremental, createSessionScanCache } from "./services/session-scan.js";
+import {
+  scanSessionStream, scanSessionIncremental, createSessionScanCache,
+  serializeScanState, restoreScanState,
+} from "./services/session-scan.js";
 // 「Hana 里配了哪些模型」只能由引擎读（App 进程被限制在自己的 dataDir 内）。
 import { readShownModels } from "./services/shown-models.js";
 import { buildDetailsCSV } from "./services/details-csv.js";
@@ -41,6 +45,166 @@ const RECENT_SESSION_WINDOW_MS = 5 * 60 * 1000;
 const RECENT_SESSION_TYPES = new Set(["desktop", "channel", "bridge", "background", "sub"]);
 // 旧存储文件：全量重扫成功后整体移进 legacy-storage-* 留底（存在才移，绝不删除）。
 const LEGACY_FILES = ["cache.sqlite", "cache.sqlite-wal", "cache.sqlite-shm", "usage-archive.jsonl"];
+
+// ─── 单会话续扫状态持久化（usage.sqlite meta）───
+// 只在正常卸载时写入；启动加载后立即从 meta 消费掉：进程异常崩溃时没有状态就退回全量，
+// 不会拿旧偏移对着已提交的新行重放。键固定前缀，值 gzip+base64 压缩后的 JSON。
+const SCAN_STATE_META_PREFIX = "scan_state:";
+const SCAN_STATE_META_VERSION = 1;
+const SCAN_STATE_GUNZIP_LIMIT = 64 * 1024 * 1024;
+
+function encodeScanStateMeta(state) {
+  const json = JSON.stringify(serializeScanState(state));
+  const gz = zlib.gzipSync(Buffer.from(json, "utf8"), { level: 6 });
+  return {
+    v: SCAN_STATE_META_VERSION,
+    savedAt: Date.now(),
+    gz: gz.toString("base64"),
+  };
+}
+
+function decodeScanStateMeta(rawValue) {
+  try {
+    const wrap = JSON.parse(rawValue);
+    if (!wrap || typeof wrap !== "object" || wrap.v !== SCAN_STATE_META_VERSION) return null;
+    if (typeof wrap.gz !== "string" || !Number.isFinite(Number(wrap.savedAt))) return null;
+    const json = zlib.gunzipSync(Buffer.from(wrap.gz, "base64"), { maxOutputLength: SCAN_STATE_GUNZIP_LIMIT }).toString("utf8");
+    const state = restoreScanState(JSON.parse(json));
+    if (!state) return null;
+    return { state, savedAt: Number(wrap.savedAt) };
+  } catch {
+    return null;
+  }
+}
+
+function deletePersistedScanState(store, key, log) {
+  if (!store || typeof store.deleteMeta !== "function") return;
+  try {
+    store.deleteMeta(SCAN_STATE_META_PREFIX + key);
+  } catch (e) {
+    log?.warn?.("[token-tracker] 续扫状态清理失败（" + key + "）：", e?.message || e);
+  }
+}
+
+function clearPersistedScanStates(store, log) {
+  if (!store || typeof store.listMetaByPrefix !== "function" || typeof store.deleteMeta !== "function") return;
+  try {
+    for (const row of store.listMetaByPrefix(SCAN_STATE_META_PREFIX)) {
+      try {
+        store.deleteMeta(row.key);
+      } catch (e) {
+        log?.warn?.("[token-tracker] 续扫状态清理失败（" + row.key + "）：", e?.message || e);
+      }
+    }
+  } catch (e) {
+    log?.warn?.("[token-tracker] 续扫状态列表读取失败：", e?.message || e);
+  }
+}
+
+function createPersistentScanStateCache(base, store, log) {
+  return {
+    limit: base.limit,
+    get(key) { return base.get(key); },
+    set(key, state) { return base.set(key, state); },
+    delete(key) {
+      const removed = base.delete(key);
+      deletePersistedScanState(store, key, log);
+      return removed;
+    },
+    clear() {
+      base.clear();
+      clearPersistedScanStates(store, log);
+    },
+    clearMemory() { base.clear(); },
+    size() { return base.size(); },
+    keys() { return base.keys(); },
+  };
+}
+
+function restorePersistedScanStates(store, cache, log) {
+  if (!store || !cache || typeof store.listMetaByPrefix !== "function" || typeof store.deleteMeta !== "function") return;
+  let rows = [];
+  try {
+    rows = store.listMetaByPrefix(SCAN_STATE_META_PREFIX);
+  } catch (e) {
+    log?.warn?.("[token-tracker] 续扫状态读取失败（退回全量）：", e?.message || e);
+    return;
+  }
+  const restored = [];
+  for (const row of rows) {
+    const metaKey = String(row?.key ?? "");
+    const key = metaKey.slice(SCAN_STATE_META_PREFIX.length);
+    try {
+      const decoded = key ? decodeScanStateMeta(row?.value) : null;
+      const state = decoded?.state;
+      if (!state || state.key !== key) continue;
+      if (`${state.agent}::${state.type}::${state.channel || ""}::${state.fileName}` !== key) continue;
+      if (path.basename(state.filePath) !== state.fileName) continue;
+      let fileOk = false;
+      try { fileOk = fs.statSync(state.filePath).isFile(); } catch { fileOk = false; }
+      if (!fileOk) continue;
+      const rowFile = store.getSessionFile(key);
+      if (!rowFile || !rowFile.filePath) continue;
+      if (path.normalize(rowFile.filePath) !== path.normalize(state.filePath)) continue;
+      restored.push({ key, state, savedAt: decoded.savedAt });
+    } catch (e) {
+      log?.warn?.("[token-tracker] 续扫状态校验失败（" + key + "）：", e?.message || e);
+    }
+  }
+  restored.sort((a, b) => b.savedAt - a.savedAt);
+  // 恢复前先把状态从 meta 消费掉：消费失败的不拿来续扫（避免 DB 推进后崩溃又重放旧偏移），
+  // 清理失败只 warn，不影响启动；下一次启动没有可用状态就退回全量。
+  const consumed = new Set();
+  for (const row of rows) {
+    try {
+      store.deleteMeta(row.key);
+      consumed.add(row.key);
+    } catch (e) {
+      log?.warn?.("[token-tracker] 续扫状态消费失败（" + row.key + "）：", e?.message || e);
+    }
+  }
+  const limit = Number(cache.limit) > 0 ? Math.floor(Number(cache.limit)) : 16;
+  for (let i = 0; i < restored.length && i < limit; i += 1) {
+    if (!consumed.has(SCAN_STATE_META_PREFIX + restored[i].key)) continue;
+    cache.set(restored[i].key, restored[i].state);
+  }
+}
+
+function persistScanStates(store, cache, log) {
+  if (!store || !cache) return;
+  let keys = [];
+  try {
+    keys = cache.keys();
+  } catch (e) {
+    log?.warn?.("[token-tracker] 续扫状态列表读取失败：", e?.message || e);
+    return;
+  }
+  const written = new Set();
+  for (const key of keys) {
+    const state = cache.get(key);
+    if (!state) continue;
+    const metaKey = SCAN_STATE_META_PREFIX + key;
+    try {
+      store.setMeta(metaKey, encodeScanStateMeta(state));
+      written.add(metaKey);
+    } catch (e) {
+      log?.warn?.("[token-tracker] 续扫状态保存失败（" + key + "）：", e?.message || e);
+    }
+  }
+  if (typeof store.listMetaByPrefix !== "function" || typeof store.deleteMeta !== "function") return;
+  try {
+    for (const row of store.listMetaByPrefix(SCAN_STATE_META_PREFIX)) {
+      if (written.has(row.key)) continue;
+      try {
+        store.deleteMeta(row.key);
+      } catch (e) {
+        log?.warn?.("[token-tracker] 续扫状态清理失败（" + row.key + "）：", e?.message || e);
+      }
+    }
+  } catch (e) {
+    log?.warn?.("[token-tracker] 续扫状态列表读取失败：", e?.message || e);
+  }
+}
 
 export default class TokenTrackerPlugin {
   async onload() {
@@ -76,7 +240,6 @@ export default class TokenTrackerPlugin {
       throw err;
     }
     const store = openUsageStore({ DatabaseSync, file: usageFile, log });
-    this.register(() => { try { store.close(); } catch {} });
     const shared = {
       // data 只是个小对象：会话数据全在新库里，不再把历史铺成 sessions 加载进内存。
       data: { agentNames: {}, lastScan: store.getMeta("last_scan", null), _speedStats: speedStatsViewFromStore(store) },
@@ -90,9 +253,16 @@ export default class TokenTrackerPlugin {
       realtimeSnapshot,
     };
     this.ctx._tokenCache = shared;
-    // 可续扫解析状态：只留最近 16 个会话的轻量元数据（进程内 LRU）。
-    shared._sessionScanCache = createSessionScanCache(16);
-    this.register(() => { try { shared._sessionScanCache.clear(); } catch {} });
+    // 可续扫解析状态：只留最近 16 个会话的轻量元数据（进程内 LRU），正常卸载时落到 usage.sqlite meta。
+    const scanStateCache = createPersistentScanStateCache(createSessionScanCache(16), store, log);
+    shared._sessionScanCache = scanStateCache;
+    restorePersistedScanStates(store, scanStateCache, log);
+    // 保存必须在 store.close 之前；两者放在同一个清理回调里，不依赖注册顺序。
+    this.register(() => {
+      try { persistScanStates(store, scanStateCache, log); } catch (e) { log?.warn?.("[token-tracker] 续扫状态保存失败：", e?.message || e); }
+      try { scanStateCache.clearMemory(); } catch {}
+      try { store.close(); } catch {}
+    });
 
     // 通过 agent:list 获取 agentId → name 映射
     try {

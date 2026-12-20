@@ -42,6 +42,8 @@ const TURN_OLD_ROW_SQL =
   "down_text AS downText, down_media AS downMedia FROM turns WHERE session_key = ? AND seq = ?";
 const SUMMARY_PENDING_HAS_SQL = "SELECT 1 AS hit FROM summary_pending LIMIT 1";
 const SUMMARY_PENDING_LIST_SQL = "SELECT day FROM summary_pending ORDER BY day";
+const META_LIST_PREFIX_SQL = "SELECT key, value FROM meta WHERE substr(key, 1, length(?)) = ?";
+const META_DELETE_SQL = "DELETE FROM meta WHERE key = ?";
 const SUMMARY_PENDING_DELETE_SQL = "DELETE FROM summary_pending WHERE day = ?";
 const SUMMARY_CLEAR_FACTS_SQL = "DELETE FROM usage_facts";
 const SUMMARY_CLEAR_TRAFFIC_SQL = "DELETE FROM traffic_daily";
@@ -134,6 +136,16 @@ export function openUsageStore({ DatabaseSync = null, file, log = () => {} } = {
 
   function setMeta(key, value) {
     stmt(META_SET_SQL).run(String(key), JSON.stringify(value === undefined ? null : value));
+  }
+
+  // 按固定前缀列出 meta 原始值（用于压缩状态恢复）；只查匹配前缀的行，不扫全表。
+  function listMetaByPrefix(prefix) {
+    const p = String(prefix ?? "");
+    return stmt(META_LIST_PREFIX_SQL).all(p, p).map((r) => ({ key: r.key, value: r.value }));
+  }
+
+  function deleteMeta(key) {
+    return Number(stmt(META_DELETE_SQL).run(String(key))?.changes) || 0;
   }
 
   function getSchemaVersion() {
@@ -515,7 +527,7 @@ export function openUsageStore({ DatabaseSync = null, file, log = () => {} } = {
 
   return {
     open, close,
-    getSchemaVersion, getMeta, setMeta,
+    getSchemaVersion, getMeta, setMeta, listMetaByPrefix, deleteMeta,
     getSessionFile, listSessionFiles, replaceSession, appendSession, deleteSession,
     getSpeedStatsState, setSpeedStatsState, markSpeedStatsDirty,
     insertLedgerEntries, countLedgerEntries,

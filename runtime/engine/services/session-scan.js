@@ -24,6 +24,7 @@ import { createSessionTrafficAccumulator } from "./traffic.js";
 
 const DEFAULT_CHUNK_SIZE = 1024 * 1024;
 export const SCAN_STATE_LIMIT = 16;
+export const SCAN_STATE_VERSION = 1;
 const FINGERPRINT_WINDOW = 4096;
 const NEWLINE = 0x0a;
 
@@ -108,6 +109,275 @@ const TURN_ROW_KEYS = [
   "calls", "failedCalls", "upText", "upImage", "downText", "downMedia",
   "elapsedMs", "origin",
 ];
+
+const SCAN_STATE_KEYS = [
+  "version", "filePath", "fileName", "key", "agent", "type", "channel",
+  "skippedLines", "messageCount", "assistantCount",
+  "firstAt", "lastAt", "currentProvider", "lastModel",
+  "currentTurn", "pendingMediaIds", "turnCount", "lastTurnRow", "callNo", "prevMsgTs",
+  "traffic", "offset", "tailNoNewline", "headHash", "tailHash",
+  "dev", "ino", "birthtimeMs", "lastByCall", "lastMedia",
+];
+
+function scanIdKeyOrNull(v) {
+  return typeof v === "string" || (typeof v === "number" && Number.isFinite(v)) || typeof v === "boolean"
+    ? v
+    : null;
+}
+
+function cloneScanTurn(t) {
+  return {
+    seq: t.seq,
+    at: t.at,
+    day: t.day,
+    agent: t.agent,
+    type: t.type,
+    provider: t.provider,
+    model: t.model,
+    total: t.total,
+    input: t.input,
+    output: t.output,
+    cacheRead: t.cacheRead,
+    cacheWrite: t.cacheWrite,
+    reasoning: t.reasoning,
+    calls: t.calls,
+    failedCalls: t.failedCalls,
+    upText: t.upText,
+    upImage: t.upImage,
+    downText: t.downText,
+    downMedia: t.downMedia,
+    elapsedMs: Number.isFinite(t.elapsedMs) ? t.elapsedMs : null,
+    _firstTs: Number.isFinite(t._firstTs) ? t._firstTs : null,
+    _lastTs: Number.isFinite(t._lastTs) ? t._lastTs : null,
+    _mediaIds: (t._mediaIds || []).map(scanIdKeyOrNull),
+    _callIds: (t._callIds || []).map(scanIdKeyOrNull),
+  };
+}
+
+function cloneScanTurnRow(r) {
+  const out = {};
+  for (const k of TURN_ROW_KEYS) out[k] = r[k] === undefined ? null : r[k];
+  return out;
+}
+
+/**
+ * 把单会话续扫状态转成纯 JSON（Maps 转 [id, value] 对，保留 id 类型；关键字段不丢）。
+ * 输出可直接 JSON.stringify，交给 restoreScanState 还原。
+ */
+export function serializeScanState(state) {
+  if (!state || typeof state !== "object") throw new TypeError("serializeScanState 需要状态对象");
+  const traffic = state.traffic;
+  if (!traffic || typeof traffic.snapshot !== "function") throw new TypeError("状态缺少可序列化的流量累加器");
+  return {
+    version: SCAN_STATE_VERSION,
+    filePath: state.filePath,
+    fileName: state.fileName,
+    key: state.key,
+    agent: state.agent,
+    type: state.type,
+    channel: state.channel ?? null,
+    skippedLines: state.skippedLines,
+    messageCount: state.messageCount,
+    assistantCount: state.assistantCount,
+    firstAt: state.firstAt ?? null,
+    lastAt: state.lastAt ?? null,
+    currentProvider: state.currentProvider ?? null,
+    lastModel: state.lastModel ?? null,
+    currentTurn: state.currentTurn ? cloneScanTurn(state.currentTurn) : null,
+    pendingMediaIds: (state.pendingMediaIds || []).map(scanIdKeyOrNull),
+    turnCount: state.turnCount,
+    lastTurnRow: state.lastTurnRow ? cloneScanTurnRow(state.lastTurnRow) : null,
+    callNo: state.callNo,
+    prevMsgTs: Number.isFinite(state.prevMsgTs) ? state.prevMsgTs : null,
+    traffic: traffic.snapshot(),
+    offset: state.offset,
+    tailNoNewline: !!state.tailNoNewline,
+    headHash: state.headHash || "",
+    tailHash: state.tailHash || "",
+    dev: state.dev ?? null,
+    ino: state.ino ?? null,
+    birthtimeMs: state.birthtimeMs ?? null,
+    lastByCall: state.lastByCall
+      ? [...state.lastByCall].map(([id, v]) => [scanIdKeyOrNull(id), {
+        upText: v.upText,
+        upImage: v.upImage,
+        downText: v.downText,
+        ...(v.failed ? { failed: true } : {}),
+      }])
+      : null,
+    lastMedia: state.lastMedia
+      ? [...state.lastMedia].map(([id, n]) => [scanIdKeyOrNull(id), n])
+      : null,
+  };
+}
+
+/**
+ * 从 serializeScanState 的输出（通常再经 JSON 往返）恢复可续扫状态；任何坏数据返回 null，不抛。
+ */
+export function restoreScanState(saved) {
+  try {
+    const fail = () => { throw new Error("invalid scan state"); };
+    const isObj = (v) => v !== null && typeof v === "object" && !Array.isArray(v);
+    const isNum = (v) => typeof v === "number" && Number.isFinite(v);
+    const isInt = (v) => typeof v === "number" && Number.isInteger(v) && v >= 0;
+    const isStr = (v) => typeof v === "string";
+    const isKey = (v) => isStr(v) || isNum(v) || typeof v === "boolean";
+    const reqStr = (v) => { if (!isStr(v)) fail(); return v; };
+    const reqNonEmptyStr = (v) => { if (!isStr(v) || !v) fail(); return v; };
+    const reqNum = (v) => { if (!isNum(v)) fail(); return v; };
+    const reqInt = (v) => { if (!isInt(v)) fail(); return v; };
+    const optNum = (v) => (v === null ? null : reqNum(v));
+    const optStr = (v) => (v === null ? null : reqStr(v));
+    const reqBool = (v) => { if (typeof v !== "boolean") fail(); return v; };
+    const reqKeyArray = (v) => {
+      if (!Array.isArray(v)) fail();
+      return v.map((x) => {
+        if (x !== null && !isKey(x)) fail();
+        return x;
+      });
+    };
+
+    if (!isObj(saved)) return null;
+    if (saved.version !== SCAN_STATE_VERSION) return null;
+    for (const k of SCAN_STATE_KEYS) {
+      if (!Object.prototype.hasOwnProperty.call(saved, k)) return null;
+    }
+
+    let currentTurn = null;
+    if (saved.currentTurn !== null) {
+      const t = saved.currentTurn;
+      if (!isObj(t)) return null;
+      const seq = reqInt(t.seq);
+      if (seq < 1) return null;
+      currentTurn = {
+        seq,
+        at: reqStr(t.at),
+        day: reqStr(t.day),
+        agent: reqStr(t.agent),
+        type: reqStr(t.type),
+        provider: reqStr(t.provider),
+        model: reqStr(t.model),
+        total: reqNum(t.total),
+        input: reqNum(t.input),
+        output: reqNum(t.output),
+        cacheRead: reqNum(t.cacheRead),
+        cacheWrite: reqNum(t.cacheWrite),
+        reasoning: reqNum(t.reasoning),
+        calls: reqNum(t.calls),
+        failedCalls: reqNum(t.failedCalls),
+        upText: reqNum(t.upText),
+        upImage: reqNum(t.upImage),
+        downText: reqNum(t.downText),
+        downMedia: reqNum(t.downMedia),
+        elapsedMs: t.elapsedMs === null ? null : reqNum(t.elapsedMs),
+        _firstTs: t._firstTs === null ? NaN : reqNum(t._firstTs),
+        _lastTs: t._lastTs === null ? NaN : reqNum(t._lastTs),
+        _mediaIds: reqKeyArray(t._mediaIds),
+        _callIds: reqKeyArray(t._callIds),
+      };
+    }
+
+    let lastTurnRow = null;
+    if (saved.lastTurnRow !== null) {
+      const r = saved.lastTurnRow;
+      if (!isObj(r)) return null;
+      lastTurnRow = {
+        sessionKey: reqStr(r.sessionKey),
+        seq: reqInt(r.seq),
+        at: reqStr(r.at),
+        day: reqStr(r.day),
+        agent: reqStr(r.agent),
+        type: reqStr(r.type),
+        provider: reqStr(r.provider),
+        model: reqStr(r.model),
+        total: reqNum(r.total),
+        input: reqNum(r.input),
+        output: reqNum(r.output),
+        cacheRead: reqNum(r.cacheRead),
+        cacheWrite: reqNum(r.cacheWrite),
+        reasoning: reqNum(r.reasoning),
+        calls: reqNum(r.calls),
+        failedCalls: reqNum(r.failedCalls),
+        upText: reqNum(r.upText),
+        upImage: reqNum(r.upImage),
+        downText: reqNum(r.downText),
+        downMedia: reqNum(r.downMedia),
+        elapsedMs: r.elapsedMs === null ? null : reqNum(r.elapsedMs),
+        origin: reqStr(r.origin),
+      };
+    }
+
+    let lastByCall = null;
+    if (saved.lastByCall !== null) {
+      if (!Array.isArray(saved.lastByCall)) return null;
+      lastByCall = new Map();
+      for (const pair of saved.lastByCall) {
+        if (!Array.isArray(pair) || pair.length !== 2) return null;
+        const [id, v] = pair;
+        if (!isKey(id) || !isObj(v)) return null;
+        const value = {
+          upText: reqNum(v.upText),
+          upImage: reqNum(v.upImage),
+          downText: reqNum(v.downText),
+        };
+        if (v.failed !== undefined) {
+          if (typeof v.failed !== "boolean") return null;
+          if (v.failed) value.failed = true;
+        }
+        lastByCall.set(id, value);
+      }
+    }
+
+    let lastMedia = null;
+    if (saved.lastMedia !== null) {
+      if (!Array.isArray(saved.lastMedia)) return null;
+      lastMedia = new Map();
+      for (const pair of saved.lastMedia) {
+        if (!Array.isArray(pair) || pair.length !== 2) return null;
+        const [id, n] = pair;
+        if (!isKey(id) || !isNum(n)) return null;
+        lastMedia.set(id, n);
+      }
+    }
+
+    const traffic = createSessionTrafficAccumulator();
+    if (!traffic.restore(saved.traffic)) return null;
+
+    return {
+      filePath: reqNonEmptyStr(saved.filePath),
+      fileName: reqNonEmptyStr(saved.fileName),
+      key: reqNonEmptyStr(saved.key),
+      agent: reqNonEmptyStr(saved.agent),
+      type: reqNonEmptyStr(saved.type),
+      channel: saved.channel === null ? null : reqStr(saved.channel),
+      skippedLines: reqInt(saved.skippedLines),
+      messageCount: reqInt(saved.messageCount),
+      assistantCount: reqInt(saved.assistantCount),
+      firstAt: optStr(saved.firstAt),
+      lastAt: optStr(saved.lastAt),
+      currentProvider: optStr(saved.currentProvider),
+      lastModel: optStr(saved.lastModel),
+      currentTurn,
+      pendingMediaIds: reqKeyArray(saved.pendingMediaIds),
+      turnCount: reqInt(saved.turnCount),
+      lastTurnRow,
+      callNo: reqInt(saved.callNo),
+      prevMsgTs: saved.prevMsgTs === null ? NaN : reqNum(saved.prevMsgTs),
+      traffic,
+      offset: reqInt(saved.offset),
+      tailNoNewline: reqBool(saved.tailNoNewline),
+      headHash: reqStr(saved.headHash),
+      tailHash: reqStr(saved.tailHash),
+      dev: optNum(saved.dev),
+      ino: optNum(saved.ino),
+      birthtimeMs: optNum(saved.birthtimeMs),
+      lastByCall,
+      lastMedia,
+    };
+  } catch {
+    return null;
+  }
+}
 
 function turnRowsEqual(a, b) {
   if (!a || !b) return false;
@@ -727,4 +997,4 @@ export function createSessionScanCache(limit = SCAN_STATE_LIMIT) {
   };
 }
 
-export default { scanSessionStream, scanSessionIncremental, createSessionScanCache };
+export default { scanSessionStream, scanSessionIncremental, createSessionScanCache, serializeScanState, restoreScanState };

@@ -43,6 +43,23 @@ import fs from "node:fs";
 
 const MEDIA_TYPES = new Set(["image-generation", "video-generation", "audio-generation"]);
 const ZERO = { text: 0, image: 0 };
+export const TRAFFIC_STATE_VERSION = 1;
+
+function isFiniteNum(v) {
+  return typeof v === "number" && Number.isFinite(v);
+}
+
+function isIdKey(v) {
+  return typeof v === "string" || isFiniteNum(v) || typeof v === "boolean";
+}
+
+function idOrNull(v) {
+  return isIdKey(v) ? v : null;
+}
+
+function isParentId(v) {
+  return v === null || isIdKey(v);
+}
 
 // 会话文件不落完整系统提示与完整工具定义：线上每次还带一份不落盘的基线。
 // 按实测，每调用 system ≈ 65 KB、tools ≈ 43 KB，会话里能数到的约 23 KB，差额约 85 KB。
@@ -399,7 +416,111 @@ export function createSessionTrafficAccumulator(options = {}) {
     return finished;
   }
 
-  return { add, finish };
+  // 续扫状态落盘用：把所有私有 Map / 数组换成纯 JSON，id 保留类型（数组存对，不转成对象键）。
+  function snapshot() {
+    const nodes = [];
+    for (const [id, node] of byId) {
+      const out = {
+        type: typeof node.type === "string" ? node.type : null,
+        parentId: idOrNull(node.parentId),
+        text: isFiniteNum(node.text) ? node.text : 0,
+        image: isFiniteNum(node.image) ? node.image : 0,
+      };
+      if (node.type === "compaction") {
+        out.summaryBytes = isFiniteNum(node.summaryBytes) ? node.summaryBytes : 0;
+        out.firstKeptEntryId = idOrNull(node.firstKeptEntryId);
+      }
+      nodes.push([id, out]);
+    }
+    return {
+      version: TRAFFIC_STATE_VERSION,
+      sysBytes: isFiniteNum(sysBytes) ? sysBytes : 0,
+      byId: nodes,
+      calls: calls.map((c) => ({
+        id: c.id,
+        parentId: idOrNull(c.parentId),
+        contentBytes: isFiniteNum(c.contentBytes) ? c.contentBytes : 0,
+        output: isFiniteNum(c.output) ? c.output : 0,
+        failed: !!c.failed,
+      })),
+      mediaEntries: mediaEntries.map((m) => ({
+        id: m.id,
+        paths: m.paths.map((p) => (typeof p === "string" ? p : null)),
+      })),
+    };
+  }
+
+  // 校验通过后原子替换内部状态；坏数据返回 false 且不改动现有累加器。
+  function restore(saved) {
+    try {
+      if (!saved || typeof saved !== "object" || Array.isArray(saved)) return false;
+      if (saved.version !== TRAFFIC_STATE_VERSION) return false;
+      if (!isFiniteNum(saved.sysBytes)) return false;
+      if (!Array.isArray(saved.byId) || !Array.isArray(saved.calls) || !Array.isArray(saved.mediaEntries)) return false;
+
+      const nextById = new Map();
+      for (const item of saved.byId) {
+        if (!Array.isArray(item) || item.length !== 2) return false;
+        const [id, node] = item;
+        if (!isIdKey(id) || nextById.has(id)) return false;
+        if (!node || typeof node !== "object" || Array.isArray(node)) return false;
+        if (node.type !== null && typeof node.type !== "string") return false;
+        if (!isParentId(node.parentId)) return false;
+        if (!isFiniteNum(node.text) || !isFiniteNum(node.image)) return false;
+        const next = { type: node.type, parentId: node.parentId, text: node.text, image: node.image };
+        if (node.type === "compaction") {
+          if (!isFiniteNum(node.summaryBytes)) return false;
+          if (!isParentId(node.firstKeptEntryId)) return false;
+          next.summaryBytes = node.summaryBytes;
+          next.firstKeptEntryId = node.firstKeptEntryId;
+        }
+        nextById.set(id, next);
+      }
+
+      const nextCalls = [];
+      for (const c of saved.calls) {
+        if (!c || typeof c !== "object" || Array.isArray(c)) return false;
+        if (!isIdKey(c.id)) return false;
+        if (!isParentId(c.parentId)) return false;
+        if (!isFiniteNum(c.contentBytes) || !isFiniteNum(c.output)) return false;
+        if (typeof c.failed !== "boolean") return false;
+        nextCalls.push({
+          id: c.id,
+          parentId: c.parentId,
+          contentBytes: c.contentBytes,
+          output: c.output,
+          failed: c.failed,
+        });
+      }
+
+      const nextMediaEntries = [];
+      for (const rec of saved.mediaEntries) {
+        if (!rec || typeof rec !== "object" || Array.isArray(rec)) return false;
+        if (!isIdKey(rec.id) || !Array.isArray(rec.paths)) return false;
+        const paths = [];
+        for (const p of rec.paths) {
+          if (p !== null && typeof p !== "string") return false;
+          paths.push(p);
+        }
+        nextMediaEntries.push({ id: rec.id, paths });
+      }
+
+      sysBytes = saved.sysBytes;
+      byId.clear();
+      for (const [id, node] of nextById) byId.set(id, node);
+      calls.length = 0;
+      for (const c of nextCalls) calls.push(c);
+      mediaEntries.length = 0;
+      for (const m of nextMediaEntries) mediaEntries.push(m);
+      finished = null;
+      sizeCache = null;
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  return { add, finish, snapshot, restore };
 }
 
 /**
