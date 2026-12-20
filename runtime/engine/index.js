@@ -8,6 +8,7 @@ import { loadSqliteDriver } from "./services/cache-store.js";
 // 新单库 usage.sqlite：会话登记 / 轮次 / 逐次调用 / 账本条目 / 去重归属全在这一个库里。
 import { openUsageStore, migrateLegacyStore } from "./services/usage-store.js";
 import { openLogUsageStore } from "./services/usage-log-store.js";
+import { migrateDataDirToSnapshot } from "./services/usage-snapshot-migrate.js";
 // 同步逐行流式扫描单个会话文件（不把整份文件读进内存），产出登记、轮次与逐次调用。
 import {
   scanSessionStream, scanSessionIncremental, catchUpScanState, createSessionScanCache,
@@ -263,7 +264,9 @@ export default class TokenTrackerPlugin {
     const usageFile = path.join(dataDir, "usage.sqlite");
     const legacyCacheFile = path.join(dataDir, "cache.sqlite");
     const legacyArchiveFile = path.join(dataDir, "usage-archive.jsonl");
+    let createdFromLegacyThisBoot = false;
     if (!fs.existsSync(usageFile)) {
+      createdFromLegacyThisBoot = true;
       const migrated = await migrateLegacyStore({ legacyCacheFile, legacyArchiveFile, targetFile: usageFile, log });
       log.info(
         "[token-tracker] 旧数据迁移：migrated=" + migrated.migrated +
@@ -278,6 +281,21 @@ export default class TokenTrackerPlugin {
       log.error("[token-tracker] " + err.message);
       throw err;
     }
+    // 老用户自动升级：旧 usage.sqlite 还有会话历史、清单里尚无快照时，先导成只读快照并逐项校验，
+    // 校验通过才换入并删除旧库；失败则保持旧结构继续运行。
+    if (!createdFromLegacyThisBoot) {
+      try {
+        const mig = migrateDataDirToSnapshot({ DatabaseSync, dataDir, log });
+        if (mig?.migrated) {
+          log?.info?.("[token-tracker] 旧库已迁移为历史快照：" + JSON.stringify(mig.stats || mig.counts || {}));
+        } else if (mig && mig.ok === false) {
+          log?.warn?.("[token-tracker] 旧库快照迁移失败，继续使用原库：" + (mig.error || ""));
+        }
+      } catch (e) {
+        log?.warn?.("[token-tracker] 旧库快照迁移异常，继续使用原库：", e?.message || e);
+      }
+    }
+
     const cfgNum = (key, fallback) => {
       try {
         const v = Number(config?.get?.(key));

@@ -13,6 +13,7 @@ import path from "node:path";
 import crypto from "node:crypto";
 import zlib from "node:zlib";
 import { loadSqliteDriver } from "./cache-store.js";
+import { SnapshotReader, SUMMARY_COLUMNS } from "./usage-snapshot.js";
 import { openUsageStore } from "./usage-store.js";
 import {
   applySchema, openDatabase, hashSessionKey,
@@ -189,7 +190,8 @@ export function openLogUsageStore({
   }
   if (!archiveHasSchema) {
     // 旧版本/缺失：走旧 openDatabase 升级或建库，然后关闭；这一步只在升级时发生。
-    openDatabase(Driver, archiveFile, log);
+    const initDb = openDatabase(Driver, archiveFile, log);
+    try { initDb.close(); } catch {}
   }
 
   let manifest = readLogManifest(manifestPath);
@@ -202,6 +204,10 @@ export function openLogUsageStore({
   }
   let archiveIncluded = manifest.archiveIncluded === true;
   let archiveCoreIncluded = archiveIncluded;
+  const snapshotEntry = manifest.snapshot && typeof manifest.snapshot === "object" ? manifest.snapshot : null;
+  const snapshotDir = snapshotEntry ? path.resolve(logDir, String(snapshotEntry.path || "")) : null;
+  let snapshotReader = null;
+  let snapshotActive = false;
 
   const memName = "ttlog_" + process.pid + "_" + crypto.randomBytes(6).toString("hex");
   const memUri = "file:" + memName + "?mode=memory&cache=shared";
@@ -221,7 +227,7 @@ export function openLogUsageStore({
   // 但历史账本条目仍从归档只读保留（它们不按会话区分，也不随会话重扫消失）。
   let archiveAttached = false;
   let archiveOnWriter = false;
-  if (fs.existsSync(archiveFile)) {
+  if (!snapshotEntry && fs.existsSync(archiveFile)) {
     try {
       readerConn.exec("ATTACH DATABASE " + sqlString(sqliteReadOnlyUri(archiveFile)) + " AS arch");
       archiveAttached = true;
@@ -570,6 +576,7 @@ export function openLogUsageStore({
   }
 
   function ensurePromoted(key) {
+    if (snapshotActive) return false;
     const k = String(key);
     const hit = writer.prepare("SELECT 1 AS x FROM promoted WHERE key = ?").get(k);
     if (hit) return false;
@@ -920,7 +927,7 @@ export function openLogUsageStore({
     }
   }
 
-  // 按会话重建当前 calls：归档基线（若参与）+ 所有包含该会话的日志帧按序重放。
+  // 按会话重建当前 calls：快照基线（或归档提升后的基线）+ 所有包含该会话的日志帧按序重放。
   function ensureSessionCallsLoaded(sessionKey) {
     const k = String(sessionKey);
     if (loadedCallSessions.has(k)) {
@@ -928,14 +935,22 @@ export function openLogUsageStore({
       loadedCallSessions.set(k, ++loadedCallSeq);
       return true;
     }
-    const isProm = !!writer.prepare("SELECT 1 AS x FROM promoted WHERE key = ?").get(k);
     const refs = sessionFrameRefs.get(k) || [];
-    if (!isProm && !refs.length) return false;
     const callMap = new Map();
-    if (isProm && archiveAttached && archiveCoreIncluded) {
-      for (const r of archAll(`SELECT ${CALL_COLS.join(", ")} FROM arch.calls WHERE session_key = ? ORDER BY call_no`, k)) {
-        const vals = CALL_COLS.map((c) => r[c] ?? null);
-        callMap.set(String(vals[2]), vals);
+    if (snapshotActive) {
+      const hasSnap = snapshotReader.loadCallsIndex().has(k);
+      if (!hasSnap && !refs.length) return false;
+      if (hasSnap) {
+        for (const v of snapshotReader.readSessionCalls(k)) callMap.set(String(v[2]), v);
+      }
+    } else {
+      const isProm = !!writer.prepare("SELECT 1 AS x FROM promoted WHERE key = ?").get(k);
+      if (!isProm && !refs.length) return false;
+      if (isProm && archiveAttached && archiveCoreIncluded) {
+        for (const r of archAll(`SELECT ${CALL_COLS.join(", ")} FROM arch.calls WHERE session_key = ? ORDER BY call_no`, k)) {
+          const vals = CALL_COLS.map((c) => r[c] ?? null);
+          callMap.set(String(vals[2]), vals);
+        }
       }
     }
     for (const ref of refs) {
@@ -1039,7 +1054,32 @@ export function openLogUsageStore({
     return res;
   }
 
+  function loadSnapshotBaseIntoWriter() {
+    if (!snapshotReader) return;
+    const base = snapshotReader.readBase();
+    const insert = (table, cols, rows) => {
+      if (!Array.isArray(rows) || !rows.length) return;
+      const ins = writer.prepare(`INSERT OR REPLACE INTO ${table} (${cols.join(", ")}) VALUES (${cols.map(() => "?").join(",")})`);
+      for (const row of rows) ins.run(...row);
+    };
+    insert("session_files", SESSION_FILE_COLS, base.session_files);
+    insert("turns", TURN_COLS, base.turns);
+    for (const [table, cols] of Object.entries(SUMMARY_COLUMNS)) insert(table, cols, base[table]);
+    const upMeta = writer.prepare("INSERT OR REPLACE INTO meta (key,value) VALUES (?,?)");
+    for (const pair of base.meta || []) {
+      if (!Array.isArray(pair) || pair.length !== 2) continue;
+      const key = String(pair[0]);
+      if (scanStateKey(key)) continue;
+      upMeta.run(key, String(pair[1] == null ? "null" : pair[1]));
+    }
+  }
+
   function loadPersistedState() {
+    if (snapshotDir) {
+      snapshotReader = new SnapshotReader(snapshotDir, { log });
+      snapshotActive = true;
+      loadSnapshotBaseIntoWriter();
+    }
     const maxSeqRef = { value: 0 };
     manifest.segments = Array.isArray(manifest.segments) ? manifest.segments : [];
     for (let i = 0; i < manifest.segments.length; i += 1) {
@@ -1393,6 +1433,10 @@ export function openLogUsageStore({
       // 内存里已有（同事务/最近）
       const local = writer.prepare("SELECT 1 AS x FROM entry_claims WHERE entry_id = ?").get(id);
       if (local) return false;
+      if (snapshotActive) {
+        const owner = snapshotReader.findClaim(id);
+        if (owner != null && !writer.prepare("SELECT 1 AS x FROM hidden_owners WHERE owner = ?").get(owner)) return false;
+      }
       if (archiveAttached && archiveCoreIncluded) {
         const a = archOne("SELECT owner FROM arch.entry_claims WHERE entry_id = ?", id);
         if (a) {
@@ -1410,6 +1454,10 @@ export function openLogUsageStore({
     if (typeof entryId !== "string" || entryId === "") return false;
     const local = writer.prepare("SELECT 1 AS x FROM entry_claims WHERE entry_id = ?").get(entryId);
     if (local) return true;
+    if (snapshotActive) {
+      const owner = snapshotReader.findClaim(entryId);
+      if (owner != null && !writer.prepare("SELECT 1 AS x FROM hidden_owners WHERE owner = ?").get(owner)) return true;
+    }
     if (archiveAttached && archiveCoreIncluded) {
       const a = archOne("SELECT owner FROM arch.entry_claims WHERE entry_id = ?", entryId);
       if (a) {
@@ -1424,6 +1472,10 @@ export function openLogUsageStore({
     if (typeof entryId !== "string" || entryId === "") return null;
     const local = writer.prepare("SELECT owner FROM entry_claims WHERE entry_id = ?").get(entryId);
     if (local) return Number(local.owner);
+    if (snapshotActive) {
+      const owner = snapshotReader.findClaim(entryId);
+      if (owner != null && !writer.prepare("SELECT 1 AS x FROM hidden_owners WHERE owner = ?").get(owner)) return owner;
+    }
     if (archiveAttached && archiveCoreIncluded) {
       const a = archOne("SELECT owner FROM arch.entry_claims WHERE entry_id = ?", entryId);
       if (a) {
@@ -1478,6 +1530,7 @@ export function openLogUsageStore({
       for (const v of vals) {
         const rid = text(v[0]);
         if (seen.has(rid) || recentLedgerRids.has(rid)) continue;
+        if (snapshotActive && snapshotReader.hasLedgerRid(rid)) continue;
         if (archiveAttached && archOne("SELECT 1 AS x FROM arch.ledger_entries WHERE rid = ?", rid)) continue;
         seen.add(rid);
         insertedVals.push(v);
@@ -1494,7 +1547,8 @@ export function openLogUsageStore({
     if (archiveAttached) {
       try { archived = Number(archOne("SELECT COUNT(*) AS n FROM arch.ledger_entries")?.n) || 0; } catch { archived = 0; }
     }
-    return archived + recentLedgerCount;
+    const snapshotCount = snapshotActive ? (Number(snapshotReader.ledgerCount) || 0) : 0;
+    return archived + snapshotCount + recentLedgerCount;
   }
 
   // 汇总 pending 在日志模式下即时维护：保持接口但恒为无待处理。
@@ -1558,7 +1612,7 @@ export function openLogUsageStore({
         last = { at, model: text(v[10]), provider: text(v[9]), out, reasoning, durMs: dur };
       }
     };
-    if (archiveAttached && archiveCoreIncluded) {
+    if (!snapshotActive && archiveAttached && archiveCoreIncluded) {
       try {
         const stmt = writer.prepare(
           `SELECT ${CALL_COLS.map((c) => "c." + c).join(", ")} FROM arch.calls c ` +
@@ -1570,12 +1624,21 @@ export function openLogUsageStore({
     }
     const keys = new Set();
     for (const r of writer.prepare("SELECT key FROM session_files").all()) keys.add(r.key);
-    for (const r of writer.prepare("SELECT key FROM promoted").all()) keys.add(r.key);
+    if (!snapshotActive) for (const r of writer.prepare("SELECT key FROM promoted").all()) keys.add(r.key);
     for (const k of sessionFrameRefs.keys()) keys.add(k);
     const readCalls = writer.prepare("SELECT " + CALL_COLS.join(", ") + " FROM calls WHERE session_key = ? AND failed = 0 AND has_usage = 1 AND duration_ms BETWEEN 100 AND 599999 ORDER BY at ASC");
+    const snapCallIndex = snapshotActive ? snapshotReader.loadCallsIndex() : null;
     for (const key of keys) {
       try {
-        if (!ensureSessionCallsLoaded(key)) continue;
+        const refs = sessionFrameRefs.get(key) || [];
+        if (snapshotActive && !refs.length) {
+          if (snapCallIndex.has(key)) for (const v of snapshotReader.readSessionCalls(key)) consider(v);
+          continue;
+        }
+        if (!ensureSessionCallsLoaded(key)) {
+          if (snapCallIndex && snapCallIndex.has(key)) for (const v of snapshotReader.readSessionCalls(key)) consider(v);
+          continue;
+        }
         for (const r of readCalls.iterate(key)) consider(CALL_COLS.map((c) => r[c] ?? null));
       } catch {}
     }
@@ -1590,6 +1653,49 @@ export function openLogUsageStore({
   // 强制全量重扫：开一个新代际，归档不再参与查询；当前内存投影清空后由扫描重新灌入。
   // 旧代际的段目录保留在磁盘上不删，出问题还能人工回退。
   function resetForFullScan() {
+    if (snapshotActive) {
+      try { readerConn.exec("PRAGMA query_only = OFF"); } catch {}
+      for (const v of ["usage_facts", "traffic_daily", "ledger_daily", "turns", "calls", "session_files", "entry_claims", "ledger_entries", "meta", "summary_pending"]) {
+        try { readerConn.exec("DROP VIEW IF EXISTS temp." + v); } catch {}
+      }
+      writer.exec("BEGIN");
+      try {
+        for (const t of ["usage_facts", "traffic_daily", "ledger_daily", "summary_pending", "turns", "calls", "session_files", "entry_claims", "ledger_entries", "promoted", "hidden_owners", "deleted_meta", "meta"]) writer.exec("DELETE FROM " + t);
+        recentLedgerRids.clear();
+        recentLedgerCount = 0;
+        writer.exec("COMMIT");
+      } catch (e) {
+        try { writer.exec("ROLLBACK"); } catch {}
+        throw e;
+      }
+      clearWriterStmts();
+      applySchema(writerConn);
+      loadSnapshotBaseIntoWriter();
+      writer.prepare("INSERT OR REPLACE INTO meta (key,value) VALUES (?,?)").run(SPEED_STATE_KEY, JSON.stringify({ version: SPEED_STATE_VERSION, dirty: true, last: null, sumOut: 0, sumDur: 0 }));
+      manifest = createEmptyLogManifest({ generation: "gen-" + now(), archiveFile: path.basename(archiveFile), archiveIncluded: false, now });
+      manifest.snapshot = snapshotEntry;
+      writeLogManifestAtomic(manifestPath, manifest);
+      lastSeq = 0;
+      currentSegment = null;
+      currentSegmentFrames = 0;
+      sessionFrameRefs.clear();
+      loadedCallSessions.clear();
+      currentSegmentLightOps = [];
+      currentSegmentIndex = new Map();
+      currentSegmentMetaRows = [];
+      currentSegmentMetaDeleted = [];
+      scanStateValues.clear();
+      scanStateSaved.clear();
+      scanStatePending.clear();
+      scanStateDeletes.clear();
+      try {
+        for (const n of fs.readdirSync(scanStateDir)) {
+          if (n.endsWith(".json") || n.includes(".tmp-")) fs.rmSync(path.join(scanStateDir, n), { force: true });
+        }
+      } catch {}
+      installReaderViews();
+      return;
+    }
     // 先采集归档里不随会话文件重扫消失的旧记录：缺失文件的 legacy 会话行、历史账本汇总的 ledger 部分。
     let legacyFiles = [];
     let legacyTurns = [];
@@ -1675,9 +1781,31 @@ export function openLogUsageStore({
     try { if (!loadedCallSessions.has(key)) ensureSessionCallsLoaded(key); } catch {}
     try { return writer.prepare("SELECT * FROM calls WHERE session_key = ? ORDER BY at ASC, call_no ASC").all(key); } catch { return []; }
   }
+  // 导出日志帧里尚未进 SQLite 的账本原始行（用于迁移到快照或完整性核对）。
+  function listLoggedLedgerRows() {
+    const out = [];
+    const rows = Array.isArray(manifest.segments) ? manifest.segments : [];
+    for (let i = 0; i < rows.length; i += 1) {
+      const entry = rows[i];
+      const fp = segmentFilePath(logDir, entry);
+      if (!fp || !fs.existsSync(fp)) continue;
+      const sidecar = entry.sealed === true ? readLightSidecar(entry) : null;
+      if (sidecar) {
+        for (const op of sidecar.ops || []) if (op && op.o === "ledger" && Array.isArray(op.rows)) out.push(...op.rows);
+        continue;
+      }
+      const res = readLogSegment(fp);
+      for (const fr of res.frames) {
+        for (const op of fr.ops || []) if (op && op.o === "ledger" && Array.isArray(op.rows)) out.push(...op.rows);
+      }
+    }
+    return out;
+  }
+
   function reader() { return readerConn; }
   function close() {
     try { flushScanStateCheckpoints(); } catch {}
+    try { snapshotReader?.close?.(); } catch {}
     try { readerConn.close(); } catch {}
     try { base.close(); } catch {}
     clearWriterStmts();
@@ -1698,6 +1826,7 @@ export function openLogUsageStore({
     resetForFullScan,
     ensureSessionCallsLoaded,
     listSessionCalls,
+    listLoggedLedgerRows,
     getTransactionStats: () => ({ ...txStats }),
     claimEntry, claimExists, claimOwner, claimAllowsCatchup, releaseClaims, clearClaims,
     // 诊断/调试
