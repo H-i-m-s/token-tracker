@@ -711,7 +711,12 @@ export default class TokenTrackerPlugin {
     regHandler("token-tracker.speed", async (payload) => {
       const cacheData = shared.data;
       const wantFile = payload?.sessionPath ? path.basename(String(payload.sessionPath)) : "";
-      const samples = wantFile ? mergeSpeedSamples(loadSpeedSamples(shared, wantFile, log), liveSpeedSamples.get(wantFile) || []) : [];
+      const dbSamples = wantFile ? loadSpeedSamples(shared, wantFile, log) : [];
+      const live = wantFile ? (liveSpeedSamples.get(wantFile) || []) : [];
+      // 桌面会话的宿主条目常缺请求耗时，live 样本可能进不来；直接看当前会话文件末尾几轮，
+      // 口径与 session-scan 的同轮 gap 一致，只读不写库，速度卡不必等后台扫描。
+      const tail = payload?.sessionPath ? readTailSpeedSamples(String(payload.sessionPath)) : [];
+      const samples = mergeSpeedSamples(mergeSpeedSamples(dbSamples, live), tail);
       if (!samples.length) {
         // 兜底：会话还没采到（例如应用重载后当前会话不会重发 session_created），给全机最近的一条采样，
         // 并把 scope 说清。兜底值不做校正，由调用方标的。
@@ -1814,16 +1819,85 @@ function recordLiveSpeedSample(map, sessionPath, ev, tokens) {
   if (list.length > LIVE_SPEED_KEEP) list.splice(0, list.length - LIVE_SPEED_KEEP);
 }
 
-// DB 样本 + live 样本按 entry_id/requestId 去重合并；DB 已扫到的同一条不重复计。
+// 当前会话文件末尾直接取最近几轮的速度（只读，不写库）：桌面会话的宿主用量条目常常
+// 没有 startedAt/durationMs，不能只靠 live token_usage；这里按 session-scan 的同一口径
+//（本条消息时间 − 上一条消息时间）算样本。只读末尾 512KB，首行不完整就跳到下一个换行。
+function readTailSpeedSamples(sessionPath, maxBytes = 512 * 1024) {
+  let fd = null;
+  try {
+    const st = fs.statSync(sessionPath);
+    if (!st.isFile() || st.size <= 0) return [];
+    const bytes = Math.min(st.size, maxBytes);
+    const start = st.size - bytes;
+    const buf = Buffer.alloc(bytes);
+    fd = fs.openSync(sessionPath, "r");
+    const got = fs.readSync(fd, buf, 0, bytes, start);
+    let text = buf.subarray(0, got).toString("utf8");
+    if (start > 0) {
+      const nl = text.indexOf("\n");
+      if (nl < 0) return [];
+      text = text.slice(nl + 1);
+    }
+    const samples = [];
+    let currentProvider = "";
+    let prevTs = NaN;
+    const tok = (v) => {
+      if (v == null) return 0;
+      if (typeof v === "number") return v;
+      if (typeof v === "object") return Number(v.totalTokens) || 0;
+      return 0;
+    };
+    for (const line of text.split("\n")) {
+      if (!line) continue;
+      let p;
+      try { p = JSON.parse(line); } catch { continue; }
+      if (p?.type === "model_change" && p.provider) { currentProvider = p.provider; continue; }
+      if (p?.type !== "message" || !p.message) continue;
+      const m = p.message;
+      const ts = Date.parse(p.timestamp || m.timestamp || "");
+      if (!Number.isFinite(ts)) continue;
+      const gap = ts - prevTs;
+      prevTs = ts;
+      if (m.role !== "assistant" || !m.usage) continue;
+      if (m.stopReason === "error" || m.isError === true || m.errorMessage) continue;
+      if (!(gap >= 100 && gap < 600000)) continue;
+      const out = tok(m.usage.output);
+      const reasoning = tok(m.usage.reasoning);
+      const model = m.model || "unknown";
+      const provider = m.provider || currentProvider || "";
+      samples.push({
+        ts, durMs: gap, out, reasoning, model, provider,
+        tps: Math.round(out / (gap / 1000)),
+        textTps: Math.round((out - reasoning) / (gap / 1000)),
+      });
+    }
+    return samples.slice(-LIVE_SPEED_KEEP);
+  } catch {
+    return [];
+  } finally {
+    if (fd != null) { try { fs.closeSync(fd); } catch {} }
+  }
+}
+
+// DB 样本 + live 样本合并。DB 的 entry_id 是会话消息 id，live 的 id 是宿主 requestId，两者不保证相同；
+// 除了同 id 去重，还要按「同模型、同输出、同推理量、时间相差几秒」认出扫描前后的同一次调用，避免重复计数。
 function mergeSpeedSamples(dbSamples, liveSamples) {
   if (!liveSamples || !liveSamples.length) return dbSamples;
   const seen = new Set();
   for (const s of dbSamples) if (s?.id) seen.add(String(s.id));
   const out = [...dbSamples];
+  const sameCall = (a, b) => {
+    if (Number(a.out) !== Number(b.out)) return false;
+    if (Number(a.reasoning || 0) !== Number(b.reasoning || 0)) return false;
+    if ((a.model || "") !== (b.model || "")) return false;
+    const at = Number(a.ts), bt = Number(b.ts);
+    return Number.isFinite(at) && Number.isFinite(bt) && Math.abs(at - bt) <= 5000;
+  };
   for (const s of liveSamples) {
     if (!s) continue;
     const id = s.id != null ? String(s.id) : "";
     if (id && seen.has(id)) continue;
+    if (out.some((d) => sameCall(d, s))) continue;
     if (id) seen.add(id);
     out.push(s);
   }

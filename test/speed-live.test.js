@@ -78,17 +78,18 @@ test("仅靠 live token_usage（calls 表还没写）就能返回当前会话速
   }
 });
 
-test("扫描写入相同 entry_id 后不重复计数；模型切换与过滤口径保持原语义", async () => {
+test("扫描写入同一次调用后不重复计数（真实 ID 不同也认得出）；模型切换与过滤口径保持原语义", async () => {
   const { shared, speed, emitUsage, dispose } = await boot();
   try {
     const fileName = "live-then-scan.jsonl";
     const filePath = path.join(sessDir, fileName);
-    // 两条足够长窗口的调用，requestId 与 jsonl message id 相同（req-1 / req-2）。
+    // 真实数据里宿主 requestId 与会话 JSONL 的 message id 并不相同（req-* vs msg-*），
+    // 扫描落库后要靠时间、模型、输出和推理量认出同一次调用。
     fs.writeFileSync(filePath, [
       J({ type: "message", id: "u-1", timestamp: T(0), message: { role: "user", content: "问1" } }),
-      J({ type: "message", id: "req-1", parentId: "u-1", timestamp: T(6000), message: { role: "assistant", model: "m", provider: "p", content: "答1", usage: { input: 10, output: 400, reasoning: 40, totalTokens: 410 } } }),
-      J({ type: "message", id: "u-2", parentId: "req-1", timestamp: T(7000), message: { role: "user", content: "问2" } }),
-      J({ type: "message", id: "req-2", parentId: "u-2", timestamp: T(16000), message: { role: "assistant", model: "m", provider: "p", content: "答2", usage: { input: 10, output: 600, reasoning: 60, totalTokens: 610 } } }),
+      J({ type: "message", id: "msg-1", parentId: "u-1", timestamp: T(6000), message: { role: "assistant", model: "m", provider: "p", content: "答1", usage: { input: 10, output: 400, reasoning: 40, totalTokens: 410 } } }),
+      J({ type: "message", id: "u-2", parentId: "msg-1", timestamp: T(7000), message: { role: "user", content: "问2" } }),
+      J({ type: "message", id: "msg-2", parentId: "u-2", timestamp: T(16000), message: { role: "assistant", model: "m", provider: "p", content: "答2", usage: { input: 10, output: 600, reasoning: 60, totalTokens: 610 } } }),
     ].join("\n") + "\n");
 
     emitUsage(usageEvent({ requestId: "req-1", model: "m", provider: "p", out: 400, reasoning: 40, durMs: 6000, startMs: 0 }), filePath);
@@ -98,11 +99,11 @@ test("扫描写入相同 entry_id 后不重复计数；模型切换与过滤口�
     assert.equal(before.n, 2, "扫描前只有两条 live 样本");
     assert.equal(before.model, "m");
 
-    // 扫入库：DB 里出现同 entry_id 的两条 calls，合并后仍只有 2 条样本
+    // 扫入库：DB 里出现同两次调用的 calls（message id 与 requestId 不同），合并后仍只有 2 条样本
     await shared.scan(false);
     const after = await speed(filePath);
     assert.equal(after.scope, "session");
-    assert.equal(after.n, 2, "DB 已扫到的同 entry_id 不重复计");
+    assert.equal(after.n, 2, "DB 已扫到的同一次调用不重复计");
     assert.equal(after.model, "m");
 
     // 模型切换：新模型样本成为当前模型，只用新模型那段
@@ -117,6 +118,28 @@ test("扫描写入相同 entry_id 后不重复计数；模型切换与过滤口�
     emitUsage(usageEvent({ requestId: "f-1", model: "mx", provider: "px", out: 400, durMs: 1000, startMs: 0 }), filterPath);
     emitUsage(usageEvent({ requestId: "f-2", model: "mx", provider: "px", out: 100, durMs: 8000, startMs: 2000 }), filterPath);
     assert.equal(await speed(filterPath), null, "不满足过滤条件的 live 样本不产生速度");
+  } finally {
+    dispose();
+  }
+});
+
+test("桌面会话宿主条目缺 durationMs 时，直接读会话文件末尾也能算出速度（不依赖扫描写库）", async () => {
+  const { shared, speed, emitUsage, dispose } = await boot();
+  try {
+    const fileName = "live-tail-only.jsonl";
+    const filePath = path.join(sessDir, fileName);
+    fs.writeFileSync(filePath, [
+      J({ type: "message", id: "u-1", timestamp: T(0), message: { role: "user", content: "问1" } }),
+      J({ type: "message", id: "m-1", parentId: "u-1", timestamp: T(6000), message: { role: "assistant", model: "m", provider: "p", content: "答1", usage: { input: 10, output: 400, reasoning: 40, totalTokens: 410 } } }),
+    ].join("\n") + "\n");
+    // 宿主 llm_usage 没有耗时，live 采样进不来；calls 也尚未扫描。
+    emitUsage(usageEvent({ requestId: "req-tail", model: "m", provider: "p", out: 400, reasoning: 40, durMs: 0, startMs: 0 }), filePath);
+    assert.equal(shared._liveSpeedSamples.has(fileName), false, "无耗时的 live 样本不入内存表");
+    const res = await speed(filePath);
+    assert.ok(res, "文件末尾能兜住当前速度");
+    assert.equal(res.scope, "session");
+    assert.equal(res.n, 1);
+    assert.equal(res.tps, 80, "400 输出 / (6000-1000)ms ≈ 80 tps");
   } finally {
     dispose();
   }
