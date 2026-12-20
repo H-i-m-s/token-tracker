@@ -157,10 +157,15 @@ export class SnapshotBuilder {
     this.counts.sessionFiles = head.session_files.length;
     this.counts.turns = turns.length;
     this.counts.meta = head.meta.length;
-    // 保留完整 base.json.gz 给旧读端/回退版本；新读端优先读小的 base.meta.json.gz + 逐行的 turns.jsonl.gz，
+    // 保留完整 base.json.gz 给旧读端/回退版本；新读端优先读极小的 base.header + 逐行 base.tables / turns，
     // 避免启动时把整份含轮次的 JSON 一次性展开成巨量对象图。
     fs.writeFileSync(path.join(dir, "base.json.gz"), zlib.gzipSync(Buffer.from(JSON.stringify(body), "utf8"), { level: 6 }));
-    fs.writeFileSync(path.join(dir, "base.meta.json.gz"), zlib.gzipSync(Buffer.from(JSON.stringify(head), "utf8"), { level: 6 }));
+    fs.writeFileSync(path.join(dir, "base.header.json.gz"), zlib.gzipSync(Buffer.from(JSON.stringify({ v: SNAPSHOT_VERSION }), "utf8"), { level: 6 }));
+    const tableLines = [];
+    for (const [code, rows] of [[0, head.session_files], [1, head.usage_facts], [2, head.traffic_daily], [3, head.ledger_daily], [4, head.meta]]) {
+      for (const row of rows) tableLines.push(JSON.stringify([code, row]));
+    }
+    fs.writeFileSync(path.join(dir, "base.tables.jsonl.gz"), zlib.gzipSync(Buffer.from(tableLines.length ? tableLines.join("\n") + "\n" : "", "utf8"), { level: 6 }));
     const ndjson = turns.length ? turns.map((row) => JSON.stringify(row)).join("\n") + "\n" : "";
     fs.writeFileSync(path.join(dir, "turns.jsonl.gz"), zlib.gzipSync(Buffer.from(ndjson, "utf8"), { level: 6 }));
   }
@@ -259,7 +264,17 @@ export class SnapshotReader {
     this.ledgerBlocksFd = null;
   }
 
+  hasStreamedBase() {
+    return fs.existsSync(path.join(this.dir, "base.tables.jsonl.gz"))
+      && fs.existsSync(path.join(this.dir, "base.header.json.gz"));
+  }
+
   readBaseHeader() {
+    if (this.hasStreamedBase()) {
+      const obj = JSON.parse(zlib.gunzipSync(fs.readFileSync(path.join(this.dir, "base.header.json.gz"))).toString("utf8"));
+      if (!obj || !SNAPSHOT_READABLE_VERSIONS.has(obj.v)) throw new Error("快照 base 版本不符");
+      return obj;
+    }
     const metaPath = path.join(this.dir, "base.meta.json.gz");
     const src = fs.existsSync(metaPath) ? metaPath : path.join(this.dir, "base.json.gz");
     const obj = JSON.parse(zlib.gunzipSync(fs.readFileSync(src)).toString("utf8"));
@@ -268,6 +283,34 @@ export class SnapshotReader {
     if (Array.isArray(obj.turns)) obj.turns = padRows(obj.turns, TURN_WIDTH);
     obj.traffic_daily = padRows(obj.traffic_daily, TRAFFIC_WIDTH);
     return obj;
+  }
+
+  forEachBaseRow(callback) {
+    if (!this.hasStreamedBase()) {
+      const base = this.readBaseHeader();
+      for (const [table, rows] of [
+        ["session_files", base.session_files], ["usage_facts", base.usage_facts],
+        ["traffic_daily", base.traffic_daily], ["ledger_daily", base.ledger_daily], ["meta", base.meta],
+      ]) {
+        for (const row of rows || []) callback(table, row);
+      }
+      return;
+    }
+    const raw = zlib.gunzipSync(fs.readFileSync(path.join(this.dir, "base.tables.jsonl.gz")));
+    const names = ["session_files", "usage_facts", "traffic_daily", "ledger_daily", "meta"];
+    let start = 0;
+    for (let i = 0; i < raw.length; i += 1) {
+      if (raw[i] !== 0x0a) continue;
+      if (i > start) {
+        const item = JSON.parse(raw.toString("utf8", start, i));
+        if (Array.isArray(item) && names[item[0]]) callback(names[item[0]], item[1]);
+      }
+      start = i + 1;
+    }
+    if (start < raw.length) {
+      const item = JSON.parse(raw.toString("utf8", start));
+      if (Array.isArray(item) && names[item[0]]) callback(names[item[0]], item[1]);
+    }
   }
 
   readTurns() {
@@ -295,6 +338,13 @@ export class SnapshotReader {
 
   readBase() {
     const obj = this.readBaseHeader();
+    if (this.hasStreamedBase()) {
+      for (const key of ["session_files", "usage_facts", "traffic_daily", "ledger_daily", "meta"]) {
+        if (!Array.isArray(obj[key])) obj[key] = [];
+      }
+      this.forEachBaseRow((table, row) => obj[table].push(row));
+      obj.traffic_daily = padRows(obj.traffic_daily, TRAFFIC_WIDTH);
+    }
     if (!Array.isArray(obj.turns)) obj.turns = this.readTurns();
     return obj;
   }

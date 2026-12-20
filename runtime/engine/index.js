@@ -408,6 +408,9 @@ export default class TokenTrackerPlugin {
     // 文件名 -> 最近若干条实时 token_usage 采样（calls 表尚未扫到时也能给出当前速度）。
     const liveSpeedSamples = new Map();
     shared._liveSpeedSamples = liveSpeedSamples;
+    // 速度卡轮询很勤：把从存储算出的会话采样结果缓一小段时间，避免反复重建整会话调用。
+    const speedSampleCache = new Map();
+    shared._speedSampleCache = speedSampleCache;
 
     function readScanTiming() {
       const timing = {
@@ -486,6 +489,7 @@ export default class TokenTrackerPlugin {
       try { scanStateCache.clearMemory(); } catch {}
       try { store.trimMemory?.(); } catch {}
       try { liveSpeedSamples.clear(); } catch {}
+      try { speedSampleCache.clear(); } catch {}
       backgroundTrimCount += 1;
       shared._backgroundTrimCount = backgroundTrimCount;
       shared._backgroundTrimAt = Date.now();
@@ -683,6 +687,7 @@ export default class TokenTrackerPlugin {
       if (lastScanIso) shared.data.lastScan = lastScanIso;
       const anyPersisted = outcomes.some((o) => o.ok && o.persisted);
       if (anyPersisted) {
+        try { shared._speedSampleCache?.clear?.(); } catch {}
         flushPendingSummaryQuietly(store, log);
         refreshSpeedStats(store, shared, log);
       }
@@ -796,6 +801,7 @@ export default class TokenTrackerPlugin {
     }
 
     function recordScan(kind, t0, cpu0) {
+      try { shared._speedSampleCache?.clear?.(); } catch {}
       const touched = shared._lastScanTouched;
       shared._lastScanTouched = null;
       writeScanLogPayload(scanLogPayload(kind, t0, cpu0, touched));
@@ -2299,6 +2305,12 @@ function mergeSpeedSamples(dbSamples, liveSamples) {
 function loadSpeedSamples(shared, wantFile, log) {
   const store = shared?.usageStore;
   if (!store || typeof store.open !== "function") return [];
+  const cacheKey = String(wantFile || "");
+  const cache = shared?._speedSampleCache;
+  if (cache && cacheKey) {
+    const hit = cache.get(cacheKey);
+    if (hit && Date.now() - hit.at < 30000) return hit.samples;
+  }
   const samples = [];
   try {
     const db = typeof store.reader === "function" ? store.reader() : store.open();
@@ -2334,6 +2346,11 @@ function loadSpeedSamples(shared, wantFile, log) {
     }
   } catch (e) {
     log?.warn?.("[token-tracker] 速度采样查询失败：", e?.message || e);
+  }
+  if (cache && cacheKey) {
+    cache.delete(cacheKey);
+    cache.set(cacheKey, { at: Date.now(), samples });
+    while (cache.size > 16) cache.delete(cache.keys().next().value);
   }
   return samples;
 }

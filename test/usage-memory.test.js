@@ -59,19 +59,25 @@ function makeSnapshot() {
 test("快照轮次分文件写：新读端用逐行文件，旧完整 base 仍在", SKIP, () => {
   const { dstDir, exp } = makeSnapshot();
   const snapDir = path.join(dstDir, "usage-log", "snapshots", "snap-1");
-  assert.ok(fs.existsSync(path.join(snapDir, "base.meta.json.gz")), "小 base.meta 存在");
+  assert.ok(fs.existsSync(path.join(snapDir, "base.header.json.gz")), "极小的 base.header 存在");
+  assert.ok(fs.existsSync(path.join(snapDir, "base.tables.jsonl.gz")), "逐行基础表文件存在");
   assert.ok(fs.existsSync(path.join(snapDir, "turns.jsonl.gz")), "逐行 turns 文件存在");
   assert.ok(fs.existsSync(path.join(snapDir, "base.json.gz")), "完整旧 base 仍保留给回退读端");
   const legacy = JSON.parse(zlib.gunzipSync(fs.readFileSync(path.join(snapDir, "base.json.gz"))).toString("utf8"));
   assert.equal(legacy.turns.length, 2, "完整 base 仍带轮次");
-  const head = JSON.parse(zlib.gunzipSync(fs.readFileSync(path.join(snapDir, "base.meta.json.gz"))).toString("utf8"));
-  assert.equal(head.turns, undefined, "base.meta 不含轮次");
+  const head = JSON.parse(zlib.gunzipSync(fs.readFileSync(path.join(snapDir, "base.header.json.gz"))).toString("utf8"));
+  assert.equal(head.v, 2, "base.header 只有版本");
+  assert.equal(head.turns, undefined, "base.header 不含轮次");
   const reader = new SnapshotReader(snapDir, { log });
   try {
+    assert.equal(reader.hasStreamedBase(), true);
     assert.equal(reader.readBase().turns.length, 2, "readBase 兼容合并");
     let streamed = 0;
     reader.forEachTurn(() => { streamed += 1; });
     assert.equal(streamed, 2);
+    let baseRows = 0;
+    reader.forEachBaseRow(() => { baseRows += 1; });
+    assert.ok(baseRows >= 4, "基础表行流可读");
   } finally { reader.close(); }
   assert.equal(exp.counts.turns, 2);
 });

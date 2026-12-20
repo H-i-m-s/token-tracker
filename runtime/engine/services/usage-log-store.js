@@ -234,6 +234,8 @@ export function openLogUsageStore({
   const writerConn = new Driver(memUri);
   try { writerConn.exec("PRAGMA busy_timeout = 5000"); } catch {}
   applySchema(writerConn);
+  // 内存投影里轮次只有两万行左右；去掉时间/日期索引能省几 MB，明细查询在内存里全表扫仍是毫秒级。
+  try { writerConn.exec("DROP INDEX IF EXISTS turns_at"); writerConn.exec("DROP INDEX IF EXISTS turns_day"); } catch {}
   writerConn.exec("CREATE TABLE IF NOT EXISTS promoted (key TEXT PRIMARY KEY) WITHOUT ROWID");
   writerConn.exec("CREATE TABLE IF NOT EXISTS hidden_owners (owner INTEGER PRIMARY KEY) WITHOUT ROWID");
   writerConn.exec("CREATE TABLE IF NOT EXISTS deleted_meta (key TEXT PRIMARY KEY) WITHOUT ROWID");
@@ -1199,6 +1201,7 @@ export function openLogUsageStore({
 
   function loadSnapshotBaseIntoWriter() {
     if (!snapshotReader) return;
+    const streamedBase = typeof snapshotReader.hasStreamedBase === "function" && snapshotReader.hasStreamedBase();
     const base = typeof snapshotReader.readBaseHeader === "function" ? snapshotReader.readBaseHeader() : snapshotReader.readBase();
     const insert = (table, cols, rows) => {
       if (!Array.isArray(rows) || !rows.length) return;
@@ -1207,23 +1210,51 @@ export function openLogUsageStore({
     };
     writer.exec("BEGIN");
     try {
-      insert("session_files", SESSION_FILE_COLS, base.session_files);
+      if (streamedBase) {
+        const colsOf = {
+          session_files: SESSION_FILE_COLS,
+          usage_facts: SUMMARY_COLUMNS.usage_facts,
+          traffic_daily: SUMMARY_COLUMNS.traffic_daily,
+          ledger_daily: SUMMARY_COLUMNS.ledger_daily,
+        };
+        const sinks = new Map();
+        const upMeta = writer.prepare("INSERT OR REPLACE INTO meta (key,value) VALUES (?,?)");
+        snapshotReader.forEachBaseRow((table, row) => {
+          if (table === "meta") {
+            if (!Array.isArray(row) || row.length !== 2) return;
+            const key = String(row[0]);
+            if (scanStateKey(key)) return;
+            upMeta.run(key, String(row[1] == null ? "null" : row[1]));
+            return;
+          }
+          const cols = colsOf[table];
+          if (!cols) return;
+          let sink = sinks.get(table);
+          if (!sink) {
+            sink = writer.prepare(`INSERT OR REPLACE INTO ${table} (${cols.join(", ")}) VALUES (${cols.map(() => "?").join(",")})`);
+            sinks.set(table, sink);
+          }
+          sink.run(...row);
+        });
+      } else {
+        insert("session_files", SESSION_FILE_COLS, base.session_files);
+        for (const [table, cols] of Object.entries(SUMMARY_COLUMNS)) insert(table, cols, base[table]);
+        const upMeta = writer.prepare("INSERT OR REPLACE INTO meta (key,value) VALUES (?,?)");
+        for (const pair of base.meta || []) {
+          if (!Array.isArray(pair) || pair.length !== 2) continue;
+          const key = String(pair[0]);
+          if (scanStateKey(key)) continue;
+          upMeta.run(key, String(pair[1] == null ? "null" : pair[1]));
+        }
+      }
       if (Array.isArray(base.turns) && base.turns.length) {
         insert("turns", TURN_COLS, base.turns);
       } else if (typeof snapshotReader.forEachTurn === "function") {
-        // 分块格式：逐行解析并插入，避免整块 JSON.parse 抬高堆容量。
+        // 逐行读轮次，避免整块 JSON.parse 抬高堆容量。
         const ins = writer.prepare(`INSERT OR REPLACE INTO turns (${TURN_COLS.join(", ")}) VALUES (${TURN_COLS.map(() => "?").join(",")})`);
         snapshotReader.forEachTurn((row) => ins.run(...row));
       } else {
         insert("turns", TURN_COLS, base.turns);
-      }
-      for (const [table, cols] of Object.entries(SUMMARY_COLUMNS)) insert(table, cols, base[table]);
-      const upMeta = writer.prepare("INSERT OR REPLACE INTO meta (key,value) VALUES (?,?)");
-      for (const pair of base.meta || []) {
-        if (!Array.isArray(pair) || pair.length !== 2) continue;
-        const key = String(pair[0]);
-        if (scanStateKey(key)) continue;
-        upMeta.run(key, String(pair[1] == null ? "null" : pair[1]));
       }
       writer.exec("COMMIT");
     } catch (e) {
@@ -1824,6 +1855,7 @@ export function openLogUsageStore({
       }
       clearWriterStmts();
       applySchema(writerConn);
+      try { writerConn.exec("DROP INDEX IF EXISTS turns_at"); writerConn.exec("DROP INDEX IF EXISTS turns_day"); } catch {}
       loadSnapshotBaseIntoWriter();
       writer.prepare("INSERT OR REPLACE INTO meta (key,value) VALUES (?,?)").run(SPEED_STATE_KEY, JSON.stringify({ version: SPEED_STATE_VERSION, dirty: true, last: null, sumOut: 0, sumDur: 0 }));
       manifest = createEmptyLogManifest({ generation: "gen-" + now(), archiveFile: path.basename(archiveFile), archiveIncluded: false, now });
@@ -1890,6 +1922,7 @@ export function openLogUsageStore({
     }
     clearWriterStmts();
     applySchema(writerConn);
+    try { writerConn.exec("DROP INDEX IF EXISTS turns_at"); writerConn.exec("DROP INDEX IF EXISTS turns_day"); } catch {}
     // 写回 legacy 会话与 legacy 轮次（它们没有源文件可重扫）；旧账本条目的摘要从归档复制。
     if (legacyFiles.length) {
       const insF = writer.prepare(`INSERT OR REPLACE INTO session_files (${SESSION_FILE_COLS.join(", ")}) VALUES (${SESSION_FILE_COLS.map(() => "?").join(",")})`);
