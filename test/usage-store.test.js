@@ -665,6 +665,29 @@ test("transaction：抛错整批回滚、嵌套并入外层、async 函数被拒
   store.close();
 });
 
+test("transaction：嵌套失败用 SAVEPOINT 只回滚内层，外层继续提交", SKIP, () => {
+  const file = path.join(tempDir(), "usage.sqlite");
+  const store = newStore(file);
+  const mkFile = (key) => ({ key, agent: "a", type: "desktop", filePath: "/" + key, fileName: key + ".jsonl", mtime: 1, size: 2 });
+
+  store.transaction(() => {
+    store.replaceSession({ key: "k-a", file: mkFile("k-a"), turns: [], calls: [] });
+    assert.throws(() => store.transaction(() => {
+      store.replaceSession({ key: "k-b", file: mkFile("k-b"), turns: [], calls: [] });
+      store.setMeta("inner_mark", 1);
+      throw new Error("inner boom");
+    }), /inner boom/);
+    store.replaceSession({ key: "k-c", file: mkFile("k-c"), turns: [], calls: [] });
+    store.setMeta("outer_mark", 1);
+  });
+  assert.ok(store.getSessionFile("k-a"), "外层先写的 k-a 保留");
+  assert.equal(store.getSessionFile("k-b"), null, "内层失败回滚 k-b");
+  assert.equal(store.getMeta("inner_mark", null), null, "内层 meta 一起回滚");
+  assert.ok(store.getSessionFile("k-c"), "外层后续写的 k-c 成功提交");
+  assert.equal(store.getMeta("outer_mark", null), 1, "外层 meta 提交");
+  store.close();
+});
+
 // ───────────────────────────── 迁移 ─────────────────────────────
 
 test("migrateLegacyStore：sessions / turns / meta / archive 全量迁移，旧文件不动，二次调用不覆盖", SKIP, async () => {

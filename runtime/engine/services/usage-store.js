@@ -99,6 +99,7 @@ export function openUsageStore({ DatabaseSync = null, file, log = () => {} } = {
   let db = null;
   const stmts = new Map();
   let txDepth = 0;
+  let savepointSeq = 0;
 
   function open() {
     if (db) return db;
@@ -218,12 +219,27 @@ export function openUsageStore({ DatabaseSync = null, file, log = () => {} } = {
   }
 
   // ── 事务 ──
-  // 只收同步函数（async fn 的 await 会把 COMMIT 提前到 Promise 落地之前），嵌套调用并入最外层事务。
+  // 只收同步函数（async fn 的 await 会把 COMMIT 提前到 Promise 落地之前）。
+  // 嵌套调用用 SAVEPOINT 隔离：内层失败只回滚内层写入，外层事务保持可用，
+  // 同批其他会话的写入不会跟着丢。
   function transaction(fn) {
     const d = open();
     if (txDepth > 0) {
+      const name = "sp_" + (savepointSeq += 1);
+      d.exec("SAVEPOINT " + name);
       txDepth += 1;
-      try { return fn(); } finally { txDepth -= 1; }
+      try {
+        const out = fn();
+        if (out && typeof out.then === "function") throw new Error("transaction 只支持同步函数");
+        d.exec("RELEASE " + name);
+        return out;
+      } catch (e) {
+        try { d.exec("ROLLBACK TO " + name); } catch {}
+        try { d.exec("RELEASE " + name); } catch {}
+        throw e;
+      } finally {
+        txDepth -= 1;
+      }
     }
     d.exec("BEGIN");
     txDepth = 1;

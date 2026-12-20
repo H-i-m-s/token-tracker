@@ -22,8 +22,9 @@ import { cachedFxRate } from "./services/fx-rate.js";
 const HOME = resolveHanaHome();
 const AGENTS = path.join(HOME, "agents");
 const SCAN_VERSION = 1; // 新库自己的扫描版本：不匹配就首次全量重建，与旧 CACHE_VERSION 无关
-// 单会话扫描的节流窗口；退回整轮全扫也有一个同长度的延迟兜底窗口。
-const SCAN_SESSION_THROTTLE_MS = 5000;
+// 单会话扫描的批次窗口：窗口内同一 key 的重复请求合并，窗口结束时整批一次事务落库。
+const DEFAULT_SCAN_BATCH_MS = 30000;
+// 退回整轮全扫的延迟兜底窗口。
 const SCAN_FALLBACK_DELAY_MS = 5000;
 // 认不出目标时按 agentId 找最近修改会话的合理窗口。
 const RECENT_SESSION_WINDOW_MS = 5 * 60 * 1000;
@@ -111,20 +112,38 @@ export default class TokenTrackerPlugin {
     let legacyArchived = false;
     // scan(force=false): 增量（靠 mtime），供定时器用
     // fullScan():        全量，供首次加载和刷新按钮用
-    // scanSession({agentId, sessionId}): 只扫事件涉及的那一个会话文件
+    // scanSession({agentId, sessionId, filePath}): 把事件涉及的会话请求攒进批次窗口
     // 扫描完成时 emit 到 bus（P1：v2 App / 其他插件可订阅 token-tracker.updated）
     //
     // 所有扫描请求串行排队，不并发。
-    // 以前是「扫描中再来就合并成一次」：全量扫描顺手把什么都捞了所以看不出问题，
-    // 换成单会话扫描之后，合并就等于把后来的那个会话丢掉。
-    // 现在改成：扫描中收到的请求记进待扫集合，当前这轮结束后逐个补扫；
-    // 补扫期间新来的继续进集合，直到清空。同一个会话在集合里只留一份。
+    // 单会话请求先进入批次窗口：窗口内同一 key 只留最新 query 和一组 waiter，
+    // 窗口结束时多个 key 一起入队，drain 里整批在一个 SQLite 写事务里提交。
+    // 全量/增量整目录扫描会满足排着的单会话请求，批处理期间进来的请求继续进集合，直到清空。
     const pending = { sessions: new Map(), full: null };
     let scanning = null;
     let fallbackFullTimer = null;
+    let batchTimer = null;
     let scansDisposed = false;
-    // key -> { lastAt, timer, query, waiters[] }：同一目标 5 秒内只排一个 trailing 补扫。
-    const sessionThrottle = new Map();
+    // key -> { query, waiters[] }：当前批次窗口内攒着的单会话请求。
+    const batchQueue = new Map();
+
+    function readScanBatchMs() {
+      try {
+        const v = Number(config?.get?.("scanBatchMs"));
+        if (Number.isFinite(v) && v >= 1) return Math.floor(v);
+      } catch {}
+      return DEFAULT_SCAN_BATCH_MS;
+    }
+
+    function clearBatchTimer() {
+      if (!batchTimer) return;
+      clearTimeout(batchTimer);
+      batchTimer = null;
+    }
+
+    function resolveEntryWaiters(entry, value) {
+      for (const resolve of entry?.waiters || []) resolve(value);
+    }
 
     function clearFallbackFullScan() {
       if (!fallbackFullTimer) return;
@@ -143,6 +162,108 @@ export default class TokenTrackerPlugin {
       fallbackFullTimer.unref?.();
     }
 
+    function scheduleBatchTimer() {
+      if (scansDisposed || batchTimer) return;
+      batchTimer = setTimeout(flushBatch, readScanBatchMs());
+      batchTimer.unref?.();
+    }
+
+    // 批次窗口结束：把窗口里的请求整体转入 pending.sessions 并触发 drain。
+    function flushBatch() {
+      batchTimer = null;
+      if (!batchQueue.size) return;
+      if (scansDisposed) {
+        for (const entry of batchQueue.values()) resolveEntryWaiters(entry, false);
+        batchQueue.clear();
+        return;
+      }
+      for (const [key, entry] of batchQueue) {
+        const existing = pending.sessions.get(key);
+        if (existing) {
+          existing.query = entry.query;
+          existing.waiters.push(...entry.waiters);
+        } else {
+          pending.sessions.set(key, entry);
+        }
+      }
+      batchQueue.clear();
+      enqueueScans().catch((e) => log?.warn?.("[token-tracker] 单会话批次扫描失败：", e?.message || e));
+    }
+
+    // 显式全扫 / dispose 收掉所有排着的单会话请求，返回它们的 waiters 以便统一结束。
+    function takePendingSessionWaiters() {
+      const waiters = [];
+      clearBatchTimer();
+      for (const entry of batchQueue.values()) waiters.push(...(entry.waiters || []));
+      batchQueue.clear();
+      for (const entry of pending.sessions.values()) waiters.push(...(entry.waiters || []));
+      pending.sessions.clear();
+      return waiters;
+    }
+
+    // 一个批次的所有会话在一个外层事务里提交；每个会话的 scanOneFile 内部事务走 SAVEPOINT，
+    // 单个会话失败只回滚自己那一份，其他会话照常提交。
+    function processSessionBatch(batch) {
+      if (!batch.length) return;
+      const store = shared.usageStore;
+      const scanLogs = [];
+      const outcomes = [];
+      let lastScanIso = null;
+      let batchError = null;
+      try {
+        store.transaction(() => {
+          let anyPersisted = false;
+          for (const item of batch) {
+            shared._lastScanTouched = null;
+            const cpu0 = process.cpuUsage();
+            const t0 = Date.now();
+            let res;
+            try {
+              res = scanOneSessionCore(shared, log, item.query);
+            } catch (e) {
+              log?.warn?.("[token-tracker] 单会话扫描失败，退回增量：", e?.code || "", e?.message || e);
+              res = { ok: false, persisted: false, touched: null };
+            }
+            if (res.ok) {
+              if (res.persisted) anyPersisted = true;
+              const payload = scanLogPayload("session", t0, cpu0, res.touched);
+              if (payload) scanLogs.push(payload);
+            }
+            shared._lastScanTouched = null;
+            outcomes.push({ item, ok: res.ok, persisted: res.persisted });
+          }
+          if (anyPersisted) {
+            lastScanIso = new Date().toISOString();
+            store.setMeta("last_scan", lastScanIso);
+          }
+        });
+      } catch (e) {
+        batchError = e;
+        log?.warn?.("[token-tracker] 单会话批次落库失败，退回增量：", e?.code || "", e?.message || e);
+      }
+      if (batchError) {
+        // 整批回滚后，进程内的续扫偏移不能再留在提交后的位置；清掉缓存让兜底全扫从头重建。
+        try { shared._sessionScanCache?.clear?.(); } catch {}
+        // 等待者立刻结束，交给兜底全扫重试；不抛出去拖垮扫描队列。
+        scheduleFallbackFullScan();
+        for (const item of batch) for (const resolve of item.waiters) resolve(false);
+        return;
+      }
+      for (const payload of scanLogs) writeScanLogPayload(payload);
+      if (lastScanIso) shared.data.lastScan = lastScanIso;
+      const anyPersisted = outcomes.some((o) => o.ok && o.persisted);
+      if (anyPersisted) {
+        flushPendingSummaryQuietly(store, log);
+        refreshSpeedStats(store, shared, log);
+      }
+      const anyOk = outcomes.some((o) => o.ok);
+      if (anyOk) shared.emitUpdated?.();
+      for (const o of outcomes) {
+        if (!o.ok) scheduleFallbackFullScan();
+        for (const resolve of o.item.waiters) resolve(o.ok);
+      }
+    }
+
     async function drainScans() {
       while (pending.full || pending.sessions.size) {
         if (pending.full) {
@@ -151,41 +272,40 @@ export default class TokenTrackerPlugin {
           const force = pending.full.force;
           pending.full = null;
           // 全量/增量扫描整目录读过一遍，排着的单会话请求一并满足，不必再跑
-          pending.sessions.clear();
+          const waiters = takePendingSessionWaiters();
           // 记账只在外面包一层：scanAll 内部逻辑一个字没动。
           // 采集开销 = cpuUsage + Date.now 各两次，另有 touched 的一趟遍历（见 recordScan）。
           const cpu0 = process.cpuUsage();
           const t0 = Date.now();
           shared._lastScanTouched = null;
-          await scanAll(shared, log, force);
-          // 旧数据全量重扫成功后，把旧存储文件移进 legacy-storage-* 留底（只做一次）。
-          if (force && !legacyArchived && (migrationPendingAtBoot || legacyFilesPresent(dataDir))) {
-            legacyArchived = true;
-            moveLegacyFiles(dataDir, log);
+          try {
+            await scanAll(shared, log, force);
+            // 旧数据全量重扫成功后，把旧存储文件移进 legacy-storage-* 留底（只做一次）。
+            if (force && !legacyArchived && (migrationPendingAtBoot || legacyFilesPresent(dataDir))) {
+              legacyArchived = true;
+              moveLegacyFiles(dataDir, log);
+            }
+            recordScan(force ? "full" : "incr", t0, cpu0);
+            shared.emitUpdated?.();
+            for (const resolve of waiters) resolve(true);
+          } catch (e) {
+            for (const resolve of waiters) resolve(false);
+            throw e;
           }
-          recordScan(force ? "full" : "incr", t0, cpu0);
-          shared.emitUpdated?.();
           continue;
         }
-        const [key, query] = pending.sessions.entries().next().value;
-        pending.sessions.delete(key);
-        // 认不出目标（反查不到 / 命中不唯一 / 文件已不在）：退回增量全扫，宁可慢不能漏
-        const cpu0 = process.cpuUsage();
-        const t0 = Date.now();
-        shared._lastScanTouched = null;
-        const ok = scanOneSession(shared, log, query);
-        // 只有真的扫了那一个会话才记 session：退回全扫的那次会在下一圈记成 incr，记两行只会把
-        // 「单会话路径怎么老是不命中」这个信号埋进噪声里。
-        if (ok) recordScan("session", t0, cpu0);
-        if (!ok) { scheduleFallbackFullScan(); continue; }
-        shared.emitUpdated?.();
+        const batch = [...pending.sessions.entries()].map(([key, entry]) => ({
+          key, query: entry.query, waiters: entry.waiters || [],
+        }));
+        pending.sessions.clear();
+        processSessionBatch(batch);
       }
     }
 
     /**
      * 把这一轮扫描的耗时/CPU/文件数写进 scan_log（详见 services/scan-log-store.js）。
      *
-     * touched 的来源：scanAll / scanOneSession 把本轮动过的键挂在 shared 上（见那两处的注释），
+     * touched 的来源：scanAll / scanOneSessionCore 把本轮动过的键交给这里（见那两处的注释），
      * 这里读完就清。不改扫描函数的签名，也不为了拿这几个数去遍历全量会话。
      *
      * files/bytes/changed 的口径（实现在 summarizeTouched，那边有为什么排除 ledger 的完整说明）：
@@ -198,23 +318,33 @@ export default class TokenTrackerPlugin {
      * logAll 读的是内存里的 shared.scanLogAll（onload 播一次、settings.write 后刷新），
      * 不在扫描路径上碰磁盘：这个函数每轮都跑，为读一个布尔值去 stat + parse 一份 JSON 不划算。
      */
-    function recordScan(kind, t0, cpu0) {
+    function scanLogPayload(kind, t0, cpu0, touched) {
       const store = shared.scanLogStore;
-      const touched = shared._lastScanTouched;
-      shared._lastScanTouched = null;
-      if (!store || !touched) return;
+      if (!store || !touched) return null;
       const { files, bytes, changed } = summarizeTouched(touched, Object.keys(touched));
       const d = process.cpuUsage(cpu0);
+      return {
+        at: t0, kind, ms: Date.now() - t0,
+        cpuUser: d.user, cpuSys: d.system,
+        files, bytes, changed,
+      };
+    }
+
+    function writeScanLogPayload(payload) {
+      const store = shared.scanLogStore;
+      if (!store || !payload) return;
       try {
-        store.record({
-          at: t0, kind, ms: Date.now() - t0,
-          cpuUser: d.user, cpuSys: d.system,
-          files, bytes, changed,
-        }, { logAll: shared.scanLogAll === true });
+        store.record(payload, { logAll: shared.scanLogAll === true });
       } catch (e) {
         // 记账失败绝不能影响扫描结果
         log.warn("[token-tracker] scan_log 记录失败：", e?.message || e);
       }
+    }
+
+    function recordScan(kind, t0, cpu0) {
+      const touched = shared._lastScanTouched;
+      shared._lastScanTouched = null;
+      writeScanLogPayload(scanLogPayload(kind, t0, cpu0, touched));
     }
 
     function enqueueScans() {
@@ -248,65 +378,28 @@ export default class TokenTrackerPlugin {
       // 连 agentId / sessionId / filePath 都没有就没法定位，直接走增量全扫；
       // 只有 agentId 时仍可交给 resolveSessionTarget 的“该 agent 最近会话”兜底。
       if (!query?.sessionId && !query?.filePath && !query?.agentId) return shared.scan(false);
+      if (scansDisposed) return Promise.resolve(false);
       const key = `${query.agentId || ""}::${query.sessionId || query.filePath || ""}`;
-      const now = Date.now();
-      const state = sessionThrottle.get(key);
-      if (!state || now - state.lastAt >= SCAN_SESSION_THROTTLE_MS) {
-        if (state) {
-          // 上一个窗口的 trailing timer 还没执行、但窗口已经过了：立即入队，旧 timer 不再补跑。
-          if (state.timer) clearTimeout(state.timer);
-          state.timer = null;
-          const waiters = state.waiters || [];
-          state.waiters = [];
-          state.query = null;
-          state.lastAt = now;
-          for (const resolve of waiters) resolve(false);
-        } else {
-          sessionThrottle.set(key, { lastAt: now, timer: null, query: null, waiters: [] });
-        }
-        pending.sessions.set(key, query);
-        return enqueueScans();
+      // 窗口内同一 key 只留一份，重复请求替换最新 query 并共享 waiter；窗口结束后一起入队。
+      let entry = batchQueue.get(key);
+      if (!entry) {
+        entry = { query, waiters: [] };
+        batchQueue.set(key, entry);
+      } else {
+        entry.query = query;
       }
-      // 窗口内：不立刻入队，沿用同一个 trailing timer，到窗口结束时再入队；重复请求只替换最新 query。
-      state.query = query;
-      const wait = new Promise((resolve) => { state.waiters.push(resolve); });
-      if (!state.timer) {
-        const delay = Math.max(0, state.lastAt + SCAN_SESSION_THROTTLE_MS - now);
-        state.timer = setTimeout(() => {
-          const cur = sessionThrottle.get(key);
-          if (!cur) return;
-          cur.timer = null;
-          const q = cur.query;
-          cur.query = null;
-          cur.lastAt = Date.now();
-          const waiters = cur.waiters || [];
-          cur.waiters = [];
-          if (scansDisposed || !q) {
-            for (const resolve of waiters) resolve(false);
-            return;
-          }
-          pending.sessions.set(key, q);
-          const run = enqueueScans();
-          Promise.resolve(run).then(
-            () => { for (const resolve of waiters) resolve(true); },
-            (e) => {
-              for (const resolve of waiters) resolve(false);
-              log?.warn?.("[token-tracker] 单会话补扫失败：", e?.message || e);
-            },
-          );
-        }, delay);
-        state.timer.unref?.();
-      }
+      const wait = new Promise((resolve) => { entry.waiters.push(resolve); });
+      scheduleBatchTimer();
       return wait;
     };
     this.register(() => {
       scansDisposed = true;
       clearFallbackFullScan();
-      for (const state of sessionThrottle.values()) {
-        if (state.timer) clearTimeout(state.timer);
-        for (const resolve of state.waiters || []) resolve(false);
-      }
-      sessionThrottle.clear();
+      clearBatchTimer();
+      for (const entry of batchQueue.values()) resolveEntryWaiters(entry, false);
+      batchQueue.clear();
+      for (const entry of pending.sessions.values()) resolveEntryWaiters(entry, false);
+      pending.sessions.clear();
     });
 
     // 新库自带扫描版本：首次启动 / 迁移未完成 / 版本升级 → 全量重建，否则增量。
@@ -1344,22 +1437,24 @@ export function resolveSessionTarget(cacheOrStore, query) {
 }
 
 /**
- * 只扫一个会话文件。命中且真的看过（或确认没变）返回 true；
- * 任何不确定的情况返回 false，让调用方退回增量全扫。
+ * 只扫一个会话文件，不做批次级收尾（last_scan / 汇总刷新 / 速度状态由调用方在批次末尾统一做）。
+ * 命中且真的看过（或确认没变）返回 { ok: true, persisted, touched }；
+ * 任何不确定的情况返回 { ok: false }，让调用方退回增量全扫。
  */
-function scanOneSession(shared, log, query) {
+function scanOneSessionCore(shared, log, query) {
   const store = shared.usageStore;
-  if (!store) return false;
+  const miss = { ok: false, persisted: false, touched: null };
+  if (!store) return miss;
   const target = resolveSessionTarget(store, query);
-  if (!target) return false;
+  if (!target) return miss;
 
   const fn = path.basename(target.filePath);
-  if (!fn.endsWith(".jsonl") || fn.includes(".repair.jsonl")) return false;
+  if (!fn.endsWith(".jsonl") || fn.includes(".repair.jsonl")) return miss;
   const filePath = path.normalize(target.filePath);
   const key = `${target.agentId}::${target.type}::${target.channelName || ""}::${fn}`;
   const prev = store.getSessionFile(key);
   // 登记里那行指向的不是同一个文件：形状不对，不猜（sessions/ 与 archived/ 会同名）。
-  if (prev && prev.filePath && path.normalize(prev.filePath) !== filePath) return false;
+  if (prev && prev.filePath && path.normalize(prev.filePath) !== filePath) return miss;
 
   const touched = new Map();
   let res;
@@ -1370,29 +1465,21 @@ function scanOneSession(shared, log, query) {
     });
   } catch (e) {
     log?.warn?.("[token-tracker] 单会话扫描失败，退回增量：", e?.code || "", e?.message || e);
-    return false;
+    return miss;
   }
   if (res.status === "scanned") touched.set(key, { size: res.size, type: target.type });
   else if (res.status === "read_failed") touched.set(key, null);
   else if (res.status === "unchanged") {
     // 只是 touch / mtime 变了或尾巴仍不完整：不写任何行，不推进 lastScan，也不记 touched。
     shared.ready = true;
-    shared._lastScanTouched = null;
-    return true;
-  }
-
-  // 原始行事务提交后刷新汇总；失败只记 warning，pending 留着下次再刷。
-  if (res.status !== "stat_failed") flushPendingSummaryQuietly(store, log);
-
-  if (res.status !== "stat_failed") {
-    const iso = new Date().toISOString();
-    store.setMeta("last_scan", iso);
-    shared.data.lastScan = iso;
-    refreshSpeedStats(store, shared, log);
+    return { ok: true, persisted: false, touched: null };
   }
   shared.ready = true;
-  shared._lastScanTouched = Object.fromEntries(touched);
-  return true;
+  return {
+    ok: true,
+    persisted: res.status !== "stat_failed",
+    touched: Object.fromEntries(touched),
+  };
 }
 
 // ─── 生成速度：取样、全机汇总与单会话读取 ───

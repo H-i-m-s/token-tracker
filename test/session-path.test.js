@@ -314,7 +314,7 @@ function bootEngine(dataDir) {
   const engine = new Engine();
   engine.ctx = {
     dataDir,
-    config: { get: () => undefined },
+    config: { get: (k) => (k === "scanBatchMs" ? 30 : undefined) },
     log,
     bus: { async request() { return { agents: [] }; }, subscribe: () => () => {}, handle: () => () => {}, emit() {} },
   };
@@ -429,7 +429,7 @@ test("端到端：带 filePath 的 scanSession 走单会话路径，不退回全
   const engine = new Engine();
   engine.ctx = {
     dataDir,
-    config: { get: () => undefined },
+    config: { get: (k) => (k === "scanBatchMs" ? 30 : undefined) },
     log,
     bus: { async request() { return { agents: [] }; }, subscribe: () => () => {}, handle: () => () => {}, emit() {} },
   };

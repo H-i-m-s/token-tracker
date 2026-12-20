@@ -512,7 +512,7 @@ test("端到端：默认不记快扫描，scanLogAll 打开后全量扫描落一
     const engine = new Engine();
     engine.ctx = {
       dataDir,
-      config: { get: () => undefined },
+      config: { get: (k) => (k === "scanBatchMs" ? 30 : undefined) },
       log: engineLog,
       bus: { async request() { return { agents: [] }; }, subscribe: () => () => {}, handle: () => () => {}, emit() {} },
     };

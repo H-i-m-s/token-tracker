@@ -32,7 +32,7 @@ function makeEngine(dataDir) {
   const engine = new Engine();
   engine.ctx = {
     dataDir,
-    config: { get: () => undefined },
+    config: { get: (k) => (k === "scanBatchMs" ? 30 : undefined) },
     log,
     bus: { async request() { return { agents: [] }; }, subscribe: () => () => {}, handle: () => () => {}, emit() {} },
   };
