@@ -1,8 +1,9 @@
-// 自绘日期字段 + 日历弹层。完全不触发浏览器原生 input[type=date] 的日历弹层，
+// 自绘日期面板 + 日历弹层。完全不触发浏览器原生 input[type=date] 的日历弹层，
 // 配色全部走 --tt-* 变量（深色 / 浅色 / 宿主三态都自然）。
 //
-// 关键契约：返回的元素带 value 属性（get/set，格式 YYYY-MM-DD，空串=未选），
-// 语义与原生 <input type="date">.value 一致，故调用方读取与比较逻辑无需改动。
+// 面板里是「开始日期 至 结束日期」两个格子加一个「应用日期」，两者共用同一个日历弹层：
+// 点日期不收日历，当前端自动从「开始」切到「结束」，于是起止可以连着点完。
+// 只点框外（或按 Esc）才收起。
 
 const WEEKDAYS = ["一", "二", "三", "四", "五", "六", "日"];
 
@@ -34,29 +35,45 @@ function normalize(value) {
   return d ? toISO(d) : "";
 }
 
-export function createDateField(options = {}) {
+
+// 起止日期共用一个日历弹层。
+//
+// 为什么要单独一个：两个独立字段各有自己的日历时，在「开始」里点完日期，日历就收了，
+// 想再选「结束」得把日历重新调出来 —— 那几下点击纯属来回折腾。
+// 这里把日历做成面板级的一个：面板里两个格子只表示「当前在改哪一端」，
+// 点日期不收日历，另一端还空着时自动把当前端切过去，于是起止可以连着点完。
+// 界面上还是那两个格子加「至」字加「应用日期」，形状没变。
+export function createDateRangePicker(options = {}) {
   const doc = options.document || document;
   const win = doc.defaultView || window;
-  const placeholder = options.placeholder || "选择日期";
+  const onChange = typeof options.onChange === "function" ? options.onChange : () => {};
 
-  let current = normalize(options.value);
-  let view = parseISO(current) || new Date();
-  view = new Date(view.getFullYear(), view.getMonth(), 1);
+  let from = normalize(options.from);
+  let to = normalize(options.to);
+  let target = "from";               // 当前在改哪一端：from | to
+  let view = parseISO(from || to);
+  view = view ? new Date(view.getFullYear(), view.getMonth(), 1) : new Date(new Date().getFullYear(), new Date().getMonth(), 1);
 
-  const el = doc.createElement("div");
-  el.className = "tt-date-field";
-  el.setAttribute("role", "button");
-  el.setAttribute("tabindex", "0");
-  el.setAttribute("aria-haspopup", "dialog");
-  if (options.ariaLabel) el.setAttribute("aria-label", options.ariaLabel);
-  const labelEl = doc.createElement("span");
-  labelEl.className = "tt-date-field-label";
-  el.append(labelEl);
+  const makeChip = (ariaLabel) => {
+    const chip = doc.createElement("div");
+    chip.className = "tt-date-field";
+    chip.setAttribute("role", "button");
+    chip.setAttribute("tabindex", "0");
+    chip.setAttribute("aria-haspopup", "dialog");
+    chip.setAttribute("aria-label", ariaLabel);
+    const label = doc.createElement("span");
+    label.className = "tt-date-field-label";
+    chip.append(label);
+    return chip;
+  };
+
+  const chipFrom = makeChip("开始日期");
+  const chipTo = makeChip("结束日期");
 
   const popup = doc.createElement("div");
   popup.className = "tt-date-popup";
   popup.setAttribute("role", "dialog");
-  if (options.ariaLabel) popup.setAttribute("aria-label", options.ariaLabel + "日历");
+  popup.setAttribute("aria-label", "选择起止日期");
 
   const head = doc.createElement("div");
   head.className = "tt-date-popup-hd";
@@ -79,28 +96,25 @@ export function createDateField(options = {}) {
   popup.append(head, grid);
 
   let open = false;
+  let hideTimer = null;
 
-  Object.defineProperty(el, "value", {
-    configurable: true,
-    enumerable: true,
-    get() { return current; },
-    set(value) {
-      current = normalize(value);
-      const d = parseISO(current);
-      if (d) view = new Date(d.getFullYear(), d.getMonth(), 1);
-      renderLabel();
-      if (open) renderCalendar();
-    },
-  });
+  const activeValue = () => (target === "from" ? from : to);
+  const otherValue = () => (target === "from" ? to : from);
 
-  function renderLabel() {
-    labelEl.textContent = current || placeholder;
-    el.classList.toggle("empty", !current);
+  function renderChips() {
+    chipFrom.querySelector(".tt-date-field-label").textContent = from || "开始日期";
+    chipFrom.classList.toggle("empty", !from);
+    chipTo.querySelector(".tt-date-field-label").textContent = to || "结束日期";
+    chipTo.classList.toggle("empty", !to);
+    chipFrom.classList.toggle("open", open && target === "from");
+    chipTo.classList.toggle("open", open && target === "to");
   }
 
   function renderCalendar() {
     monthLabel.textContent = view.getFullYear() + "年" + (view.getMonth() + 1) + "月";
     const today = toISO(new Date());
+    const active = activeValue();
+    const other = otherValue();
     const first = new Date(view.getFullYear(), view.getMonth(), 1);
     const lead = (first.getDay() + 6) % 7; // 以周一为一周起点
     const days = new Date(view.getFullYear(), view.getMonth() + 1, 0).getDate();
@@ -130,9 +144,13 @@ export function createDateField(options = {}) {
       btn.dataset.date = iso;
       btn.textContent = String(d.getDate());
       btn.setAttribute("aria-label", iso);
-      if (iso === current) {
+      if (iso === active) {
         btn.classList.add("selected");
         btn.setAttribute("aria-pressed", "true");
+      } else if (iso === other) {
+        // 区间另一端：虚线框，与当前端区分开。
+        btn.classList.add("selected-alt");
+        btn.setAttribute("aria-label", iso + "（区间另一端）");
       } else if (iso === today) {
         btn.classList.add("today");
         btn.setAttribute("aria-current", "date");
@@ -145,49 +163,69 @@ export function createDateField(options = {}) {
   }
 
   function pick(iso) {
-    current = iso;
-    renderLabel();
-    if (open) renderCalendar();
-    if (typeof options.onChange === "function") options.onChange(current);
-    close();
+    if (target === "from") {
+      from = iso;
+      // 结束还空着就先补成同一天（单日区间）；已有的结束早于开始时两头顶齐，不留倒挂区间。
+      if (!to) to = iso;
+      else if (to < iso) to = iso;
+      // 选完开始就把当前端切到结束：接着点第二下就能把区间补完。
+      target = "to";
+    } else {
+      to = iso;
+      if (!from) from = iso;
+      else if (from > iso) from = iso;
+    }
+    renderChips();
+    if (open) { renderCalendar(); position(); }
+    onChange(from, to);
+    // 刻意不收日历：连选起止要在同一个开合里点完。
   }
 
-  function openCalendar() {
-    if (open) return;
+  function openCalendar(which) {
+    if (which) target = which;
+    if (open) {
+      renderChips();
+      renderCalendar();
+      position();
+      return;
+    }
     if (activeCloser && activeCloser !== close) activeCloser();
     renderCalendar();
-    // 每次打开才挂到 body：重渲染不会留下孤儿弹层，fixed 定位也不被 overflow 容器裁剪。
     doc.body.appendChild(popup);
 
-    const r = el.getBoundingClientRect();
+    open = true;
+    position();
+    popup.classList.add("open");
+    activeCloser = close;
+    livePopups.add(instance);
+    renderChips();
+    doc.addEventListener("pointerdown", onDocPointer, true);
+    doc.addEventListener("keydown", onDocKey, true);
+    win.addEventListener("scroll", onScroll, true);
+    win.addEventListener("resize", close, true);
+  }
+
+  // 弹层贴在当前端那个格子的下方：当前端从「开始」切到「结束」时，位置跟着换。
+  function position() {
+    const anchor = (target === "from" ? chipFrom : chipTo).getBoundingClientRect();
     const vh = win.innerHeight || doc.documentElement.clientHeight || 480;
     const vw = win.innerWidth || doc.documentElement.clientWidth || 320;
     const pad = 8;
     const gap = 6;
 
-    popup.style.left = Math.round(r.left) + "px";
-    popup.style.top = Math.round(r.bottom + gap) + "px";
+    popup.style.left = Math.round(anchor.left) + "px";
+    popup.style.top = Math.round(anchor.bottom + gap) + "px";
     popup.classList.remove("flip");
 
-    open = true;
     const ph = popup.offsetHeight;
     const pw = popup.offsetWidth;
-    if (r.bottom + gap + ph > vh - pad && r.top - gap - ph >= pad) {
-      popup.style.top = Math.round(r.top - gap - ph) + "px";
+    if (anchor.bottom + gap + ph > vh - pad && anchor.top - gap - ph >= pad) {
+      popup.style.top = Math.round(anchor.top - gap - ph) + "px";
       popup.classList.add("flip");
     }
-    if (r.left + pw > vw - pad) {
+    if (anchor.left + pw > vw - pad) {
       popup.style.left = Math.max(pad, vw - pw - pad) + "px";
     }
-
-    popup.classList.add("open");
-    el.classList.add("open");
-    activeCloser = close;
-    livePopups.add(instance);
-    doc.addEventListener("pointerdown", onDocPointer, true);
-    doc.addEventListener("keydown", onDocKey, true);
-    win.addEventListener("scroll", onScroll, true);
-    win.addEventListener("resize", close, true);
   }
 
   function detach() {
@@ -197,8 +235,6 @@ export function createDateField(options = {}) {
     win.removeEventListener("resize", close, true);
   }
 
-  let hideTimer = null;
-
   function clearHideTimer() {
     if (hideTimer != null) { win.clearTimeout(hideTimer); hideTimer = null; }
   }
@@ -207,7 +243,7 @@ export function createDateField(options = {}) {
     if (!open) return;
     open = false;
     popup.classList.remove("open");
-    el.classList.remove("open");
+    renderChips();
     detach();
     if (activeCloser === close) activeCloser = null;
     clearHideTimer();
@@ -218,12 +254,11 @@ export function createDateField(options = {}) {
     }, 130);
   }
 
-  // 立即摘除弹层并解绑监听：跳过 130ms 淡出等待，供渲染入口在重建宿主容器前彻底清理。
   function closeNow() {
     if (open) {
       open = false;
       popup.classList.remove("open");
-      el.classList.remove("open");
+      renderChips();
       detach();
     }
     if (activeCloser === close) activeCloser = null;
@@ -233,7 +268,7 @@ export function createDateField(options = {}) {
   }
 
   function onDocPointer(e) {
-    if (popup.contains(e.target) || el.contains(e.target)) return;
+    if (popup.contains(e.target) || chipFrom.contains(e.target) || chipTo.contains(e.target)) return;
     close();
   }
   function onScroll(e) {
@@ -241,22 +276,28 @@ export function createDateField(options = {}) {
     close();
   }
   function onDocKey(e) {
-    if (e.key === "Escape" && open) { e.preventDefault(); close(); el.focus(); }
+    if (e.key === "Escape" && open) { e.preventDefault(); close(); (target === "from" ? chipFrom : chipTo).focus(); }
   }
 
-  el.addEventListener("click", (e) => {
-    e.stopPropagation();
-    if (open) close(); else openCalendar();
-  });
-  el.addEventListener("keydown", (e) => {
-    if (e.key === "Enter" || e.key === " ") {
-      e.preventDefault();
-      if (open) close(); else openCalendar();
-    } else if (e.key === "Escape" && open) {
-      e.preventDefault();
-      close();
-    }
-  });
+  const chipClick = (chip, which) => {
+    chip.addEventListener("click", (e) => {
+      e.stopPropagation();
+      if (open && target === which) { close(); return; }
+      openCalendar(which);
+    });
+    chip.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" || e.key === " ") {
+        e.preventDefault();
+        if (open && target === which) close(); else openCalendar(which);
+      } else if (e.key === "Escape" && open) {
+        e.preventDefault();
+        close();
+      }
+    });
+  };
+  chipClick(chipFrom, "from");
+  chipClick(chipTo, "to");
+
   prev.addEventListener("click", (e) => {
     e.stopPropagation();
     view = new Date(view.getFullYear(), view.getMonth() - 1, 1);
@@ -269,7 +310,13 @@ export function createDateField(options = {}) {
   });
 
   const instance = { closeNow };
-  renderLabel();
-  el._ttDateField = { popup, open: openCalendar, close, closeNow, label: labelEl };
-  return el;
+  renderChips();
+  return {
+    chipFrom,
+    chipTo,
+    getRange: () => ({ from, to }),
+    open: (which) => openCalendar(which),
+    close,
+    closeNow,
+  };
 }

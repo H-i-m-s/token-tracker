@@ -1910,6 +1910,12 @@ html[data-tt-appearance="system"].hana-dark .tt-agent-panel {
   color: var(--tt-select-fg);
   font-weight: 600;
 }
+/* 区间另一端：同一日历里起止连选时标出另一头，用虚线框与当前端区分。 */
+.tt-date-day.selected-alt {
+  border-color: var(--tt-select-b);
+  border-style: dashed;
+  color: var(--tt-select-fg);
+}
 .tt-date-popup button:focus-visible { outline: 2px solid var(--tt-blue); outline-offset: 1px; }
 
 /* ── 「当前范围」里的三个常驻 chip：时间 / Agent / 模型 ── */

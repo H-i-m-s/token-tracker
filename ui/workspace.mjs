@@ -17,7 +17,7 @@ import { getCurrency, setCurrency, setFxRate, getFxRate, currencyFromSnapshot } 
 import { getFlowStack, setFlowStack, stackFromSnapshot } from "./flow-stack.mjs";
 import { DETAIL_SORTS, DETAIL_THRESHOLDS, viewRows, sumTokens, pageSlice, hitRate, decodeRows } from "./details-view.mjs";
 import { formatBytes, trafficOf, trafficSeries, trafficSegments, TRAFFIC_SEGMENTS, dateTicks, trafficAxisMax, trafficLine, trafficBreakdownOf, trafficBreakdownParts, trafficBreakdownBarLabel, trafficBreakdownEach, trafficBreakdownEachCell, trafficBreakdownTop } from "./traffic.mjs";
-import { createDateField, closeOpenDate } from "./custom-date.mjs";
+import { createDateRangePicker, closeOpenDate } from "./custom-date.mjs";
 import { createViewGestures } from "./view-track.mjs";
 import { drawSparkline, drawRing, drawUsageChart, fmtTokensShort } from "./charts.mjs";
 import { upgradeTitles, closeHoverTip } from "./hover-tip.mjs";
@@ -1102,20 +1102,20 @@ export class WorkspaceApp {
       h("button", { type: "button", className: "tt-theme-toggle", "aria-label": isDark ? "切换浅色主题" : "切换深黑主题", onClick: () => this.state.patch({ appearance: isDark ? "light" : "dark" }) }, isDark ? "浅色" : "深黑"), settings);
     // 菜单里那颗自绘下拉此时才挂进 DOM（mountSelect 要求先入树）。closeAllPickers 已在上面清过旧的。
     if (this.appearanceControls) enhanceSelects(this.appearanceControls);
-    // 自绘日期字段：返回元素带 .value（YYYY-MM-DD，空串=未选），取值语义与原生日期输入一致。
-    const from = createDateField({ value: state.from, ariaLabel: "开始日期" });
-    const to = createDateField({ value: state.to, ariaLabel: "结束日期" });
+    // 自绘日期字段：起止共用一个日历弹层，连着点两下就能把区间选完（见 custom-date.mjs）。
+    const picker = createDateRangePicker({ from: state.from, to: state.to });
     const apply = h("button", { className: "tt-pill", onClick: () => {
-      if (!from.value || !to.value || from.value > to.value) { this.setError("请选择有效日期，结束日期不能早于开始日期。"); return; }
-      const days = (new Date(to.value) - new Date(from.value)) / 86400000;
+      const { from, to } = picker.getRange();
+      if (!from || !to || from > to) { this.setError("请选择有效日期，结束日期不能早于开始日期。"); return; }
+      const days = (new Date(to) - new Date(from)) / 86400000;
       if (days > 366) { this.setError("自定义日期范围最多 367 天，请缩小范围。"); return; }
       this.clearError();
-      this.state.patch({ range: "all", from: from.value, to: to.value });
+      this.state.patch({ range: "all", from, to });
     } }, "应用日期");
     this.boardControls.replaceChildren(
       // 「全部历史」现在就在 RANGES 里，和别的范围同一排、同一套词表。
       this.rangePillRow(state.range),
-      h("details", { className: "tt-date-picker" }, h("summary", {}, state.from ? `${state.from} — ${state.to}` : "年 / 月 / 日"), h("div", { className: "tt-board-dates" }, from, h("span", {}, "至"), to, apply)),
+      h("details", { className: "tt-date-picker" }, h("summary", {}, state.from ? `${state.from} — ${state.to}` : "年 / 月 / 日"), h("div", { className: "tt-board-dates" }, picker.chipFrom, h("span", {}, "至"), picker.chipTo, apply)),
     );
     // 挪完再让它就位：整排刚被重新挂进容器，这一步放在重挂之后，过渡才不会被“挪动”打断。
     this.rangePills?.update(state.range, { animate: true });
