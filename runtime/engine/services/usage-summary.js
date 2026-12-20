@@ -1,0 +1,263 @@
+// usage.sqlite 的预聚合层：把明细 calls / turns / ledger_entries 压成看板直接读的小表。
+//
+// 口径必须与 services/usage-report.js 的事实层一致：
+//   · usage_facts：calls 合格行（failed=0 AND has_usage=1）+ 只属于“无 calls 的会话”的
+//     legacy turns + ledger_entries（kind IN memory/utility），按
+//     (day, hour, agent, bucket, model, provider) 聚合；hour 无值记 -1。
+//   · traffic_daily：turns 的流量四列按 (day, agent, bucket, model, provider) 聚合。
+// 本模块不导入 usage-schema，避免与 schema 迁移互相循环依赖。
+
+const BUCKET_EXPR = (alias) =>
+  `CASE ${alias}.type WHEN 'desktop' THEN 'desktop' WHEN 'bridge' THEN 'bridge' ` +
+  `WHEN 'background' THEN 'background' WHEN 'sub' THEN 'sub' WHEN 'ledger' THEN 'ledger' ELSE 'channel' END`;
+
+const LEDGER_INPUT_SQL =
+  "SUM(CASE WHEN l.cache_read > 0 AND l.input >= l.cache_read THEN l.input - l.cache_read ELSE l.input END)";
+
+const FACT_INSERT_SQL =
+  "INSERT INTO usage_facts (day, hour, agent, bucket, model, provider, total, input, output, cache_read, cache_write, assistant) " +
+  "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
+
+const TRAFFIC_INSERT_SQL =
+  "INSERT INTO traffic_daily (day, agent, bucket, model, provider, up_text, up_image, down_text, down_media) " +
+  "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)";
+
+const DELETE_FACT_DAY_SQL = "DELETE FROM usage_facts WHERE day = ?";
+const DELETE_TRAFFIC_DAY_SQL = "DELETE FROM traffic_daily WHERE day = ?";
+const MARK_ALL_PENDING_SQL = [
+  "INSERT OR IGNORE INTO summary_pending (day) SELECT DISTINCT day FROM turns",
+  "INSERT OR IGNORE INTO summary_pending (day) SELECT DISTINCT day FROM calls",
+  "INSERT OR IGNORE INTO summary_pending (day) SELECT DISTINCT day FROM ledger_entries",
+];
+const DELETE_PENDING_DAY_SQL = "DELETE FROM summary_pending WHERE day = ?";
+const DAY_CHUNK = 400;
+
+const num = (v) => {
+  const n = Number(v);
+  return Number.isFinite(n) ? n : 0;
+};
+
+function localHourOf(ts) {
+  const d = ts ? new Date(ts) : null;
+  return d && !isNaN(d.getTime()) ? d.getHours() : null;
+}
+
+// 与 buildUsageReport 旧实现相同：null 表示无小时（入库 -1）；非数字归 0（与 num(v) 同口径）。
+function rawHour(v) {
+  if (v == null) return -1;
+  const n = Number(v);
+  return Number.isFinite(n) ? Math.floor(n) : 0;
+}
+
+const text = (v) => (v == null ? "" : String(v));
+const cleanDays = (days) => [...new Set(
+  (Array.isArray(days) ? days : []).map((d) => (d == null ? "" : String(d))).filter((d) => d !== ""),
+)];
+
+function addFact(map, day, hour, agent, bucket, model, provider, total, input, output, cacheRead, cacheWrite, assistant) {
+  const d = text(day);
+  const b = text(bucket);
+  const a = text(agent);
+  const m = text(model);
+  const p = text(provider);
+  const key = d + "\u0000" + hour + "\u0000" + a + "\u0000" + b + "\u0000" + m + "\u0000" + p;
+  let e = map.get(key);
+  if (!e) {
+    e = {
+      day: d, hour, agent: a, bucket: b, model: m, provider: p,
+      total: 0, input: 0, output: 0, cache_read: 0, cache_write: 0, assistant: 0,
+    };
+    map.set(key, e);
+  }
+  e.total += num(total); e.input += num(input); e.output += num(output);
+  e.cache_read += num(cacheRead); e.cache_write += num(cacheWrite); e.assistant += num(assistant);
+}
+
+function addTraffic(map, day, agent, bucket, model, provider, upText, upImage, downText, downMedia) {
+  const d = text(day);
+  const a = text(agent);
+  const b = text(bucket);
+  const m = text(model);
+  const p = text(provider);
+  const key = d + "\u0000" + a + "\u0000" + b + "\u0000" + m + "\u0000" + p;
+  let e = map.get(key);
+  if (!e) {
+    e = {
+      day: d, agent: a, bucket: b, model: m, provider: p,
+      up_text: 0, up_image: 0, down_text: 0, down_media: 0,
+    };
+    map.set(key, e);
+  }
+  e.up_text += num(upText); e.up_image += num(upImage);
+  e.down_text += num(downText); e.down_media += num(downMedia);
+}
+
+function scopeCond(alias, days, hasWhere) {
+  if (days === null) return { sql: "", params: [] };
+  return {
+    sql: (hasWhere ? " AND " : " WHERE ") + `${alias}.day IN (` + days.map(() => "?").join(",") + ")",
+    params: days.slice(),
+  };
+}
+
+// days === null 全量；否则只读取这些 day 的原始行并返回对应汇总 Map。
+function buildSummaryScope(db, days) {
+  const facts = new Map();
+  const traffic = new Map();
+
+  // 1) calls 合格事实
+  {
+    const w = scopeCond("c", days, true);
+    const st = db.prepare(
+      "SELECT c.day AS day, c.hour AS hour, c.agent AS agent, " + BUCKET_EXPR("c") + " AS bucket, " +
+      "c.model AS model, c.provider AS provider, SUM(c.total) AS total, SUM(c.input) AS input, " +
+      "SUM(c.output) AS output, SUM(c.cache_read) AS cache_read, SUM(c.cache_write) AS cache_write, COUNT(*) AS assistant " +
+      "FROM calls c WHERE c.failed = 0 AND c.has_usage = 1" + w.sql +
+      " GROUP BY c.day, c.hour, c.agent, " + BUCKET_EXPR("c") + ", c.model, c.provider",
+    );
+    for (const r of st.iterate(...w.params)) {
+      addFact(facts, r.day, rawHour(r.hour), r.agent, r.bucket, r.model, r.provider,
+        r.total, r.input, r.output, r.cache_read, r.cache_write, r.assistant);
+    }
+  }
+
+  // 2) legacy turns 兜底：只给 calls 表里完全没有该 session_key 的会话
+  {
+    const w = scopeCond("t", days, true);
+    const st = db.prepare(
+      "SELECT t.day AS day, t.at AS at, t.agent AS agent, " + BUCKET_EXPR("t") + " AS bucket, " +
+      "t.model AS model, t.provider AS provider, SUM(t.total) AS total, " +
+      "SUM(MAX(COALESCE(t.input, 0) - COALESCE(t.cache_read, 0), 0)) AS input, SUM(COALESCE(t.output, 0)) AS output, " +
+      "SUM(COALESCE(t.cache_read, 0)) AS cache_read, SUM(COALESCE(t.cache_write, 0)) AS cache_write, " +
+      "SUM(COALESCE(t.calls, 0)) AS assistant " +
+      "FROM turns t WHERE NOT EXISTS (SELECT 1 FROM calls c WHERE c.session_key = t.session_key)" + w.sql +
+      " GROUP BY t.day, t.at, t.agent, " + BUCKET_EXPR("t") + ", t.model, t.provider",
+    );
+    for (const r of st.iterate(...w.params)) {
+      const hour = localHourOf(r.at);
+      addFact(facts, r.day, hour == null ? -1 : hour, r.agent, r.bucket, r.model, r.provider,
+        r.total, r.input, r.output, r.cache_read, r.cache_write, r.assistant);
+    }
+  }
+
+  // 3) 账本 memory / utility
+  {
+    const w = scopeCond("l", days, true);
+    const st = db.prepare(
+      "SELECT l.day AS day, l.hour AS hour, l.agent AS agent, l.model AS model, l.provider AS provider, " +
+      "SUM(l.total) AS total, " + LEDGER_INPUT_SQL + " AS input, SUM(l.output) AS output, " +
+      "SUM(l.cache_read) AS cache_read, SUM(l.cache_write) AS cache_write, COUNT(*) AS assistant " +
+      "FROM ledger_entries l WHERE l.kind IN ('memory', 'utility')" + w.sql +
+      " GROUP BY l.day, l.hour, l.agent, l.model, l.provider",
+    );
+    for (const r of st.iterate(...w.params)) {
+      addFact(facts, r.day, rawHour(r.hour), r.agent, "ledger", r.model, r.provider,
+        r.total, r.input, r.output, r.cache_read, r.cache_write, r.assistant);
+    }
+  }
+
+  // 4) 流量：只来自 turns
+  {
+    const w = scopeCond("t", days, false);
+    const st = db.prepare(
+      "SELECT t.day AS day, t.agent AS agent, " + BUCKET_EXPR("t") + " AS bucket, " +
+      "t.model AS model, t.provider AS provider, SUM(t.up_text) AS up_text, SUM(t.up_image) AS up_image, " +
+      "SUM(t.down_text) AS down_text, SUM(t.down_media) AS down_media " +
+      "FROM turns t" + w.sql +
+      " GROUP BY t.day, t.agent, " + BUCKET_EXPR("t") + ", t.model, t.provider",
+    );
+    for (const r of st.iterate(...w.params)) {
+      addTraffic(traffic, r.day, r.agent, r.bucket, r.model, r.provider,
+        r.up_text, r.up_image, r.down_text, r.down_media);
+    }
+  }
+
+  return { facts, traffic };
+}
+
+function insertMaps(db, facts, traffic) {
+  const insF = db.prepare(FACT_INSERT_SQL);
+  let factRows = 0;
+  for (const e of facts.values()) {
+    insF.run(e.day, e.hour, e.agent, e.bucket, e.model, e.provider,
+      e.total, e.input, e.output, e.cache_read, e.cache_write, e.assistant);
+    factRows += 1;
+  }
+  const insT = db.prepare(TRAFFIC_INSERT_SQL);
+  let trafficRows = 0;
+  for (const e of traffic.values()) {
+    insT.run(e.day, e.agent, e.bucket, e.model, e.provider,
+      e.up_text, e.up_image, e.down_text, e.down_media);
+    trafficRows += 1;
+  }
+  return { facts: factRows, traffic: trafficRows };
+}
+
+/**
+ * 在调用方已经开启的事务里全量重建汇总表（usage_facts / traffic_daily），并清空 summary_pending。
+ * @returns {{facts: number, traffic: number, days: number|null}}
+ */
+export function rebuildSummaryAllTx(db) {
+  db.exec("DELETE FROM usage_facts");
+  db.exec("DELETE FROM traffic_daily");
+  db.exec("DELETE FROM summary_pending");
+  const { facts, traffic } = buildSummaryScope(db, null);
+  const counts = insertMaps(db, facts, traffic);
+  return { ...counts, days: null };
+}
+
+/**
+ * 在调用方已经开启的事务里按日重建：先删这些天的汇总行，再从原始表明细重算。
+ * @returns {{facts: number, traffic: number, days: number}}
+ */
+export function rebuildSummaryDaysTx(db, days) {
+  const clean = cleanDays(days);
+  if (!clean.length) return { facts: 0, traffic: 0, days: 0 };
+  const delF = db.prepare(DELETE_FACT_DAY_SQL);
+  const delT = db.prepare(DELETE_TRAFFIC_DAY_SQL);
+  let facts = 0;
+  let traffic = 0;
+  for (let i = 0; i < clean.length; i += DAY_CHUNK) {
+    const chunk = clean.slice(i, i + DAY_CHUNK);
+    for (const d of chunk) {
+      delF.run(d);
+      delT.run(d);
+    }
+    const maps = buildSummaryScope(db, chunk);
+    const counts = insertMaps(db, maps.facts, maps.traffic);
+    facts += counts.facts;
+    traffic += counts.traffic;
+  }
+  return { facts, traffic, days: clean.length };
+}
+
+/** 把某个会话替换/删除后受影响的 day 标进 pending（调用方负责事务）。 */
+export function markAllSummaryPendingTx(db) {
+  for (const sql of MARK_ALL_PENDING_SQL) db.exec(sql);
+}
+
+/** store 级入口：全量重建汇总，单事务。 */
+export function rebuildSummaryAll(store) {
+  if (!store || typeof store.transaction !== "function" || typeof store.open !== "function") {
+    throw new Error("rebuildSummaryAll 需要 usage store");
+  }
+  return store.transaction(() => rebuildSummaryAllTx(store.open()));
+}
+
+/** store 级入口：按日重建并清掉这些天的 pending，单事务。 */
+export function rebuildSummaryDays(store, days) {
+  if (!store || typeof store.transaction !== "function" || typeof store.open !== "function") {
+    throw new Error("rebuildSummaryDays 需要 usage store");
+  }
+  const clean = cleanDays(days);
+  if (!clean.length) return { facts: 0, traffic: 0, days: 0 };
+  return store.transaction(() => {
+    const db = store.open();
+    const res = rebuildSummaryDaysTx(db, clean);
+    const del = db.prepare(DELETE_PENDING_DAY_SQL);
+    for (const d of clean) del.run(d);
+    return res;
+  });
+}
+
+export default { rebuildSummaryAll, rebuildSummaryDays, rebuildSummaryAllTx, rebuildSummaryDaysTx, markAllSummaryPendingTx };

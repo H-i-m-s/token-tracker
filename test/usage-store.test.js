@@ -224,13 +224,13 @@ function buildV1Database(file) {
 
 // ───────────────────────────── 存储层 ─────────────────────────────
 
-test("新库建表：七张表、索引齐全、schema_version=2、WAL；meta 按 JSON 读写", SKIP, () => {
+test("新库建表：十张表、索引齐全、schema_version=3、WAL；meta 按 JSON 读写", SKIP, () => {
   const file = path.join(tempDir(), "usage.sqlite");
   const store = openUsageStore({ DatabaseSync, file, log });
-  assert.equal(store.getSchemaVersion(), 2);
+  assert.equal(store.getSchemaVersion(), 3);
 
   const tables = all(file, "SELECT name FROM sqlite_master WHERE type = 'table'").map((r) => r.name);
-  for (const t of ["meta", "session_files", "turns", "calls", "ledger_entries", "entry_claims", "scan_log"]) {
+  for (const t of ["meta", "session_files", "turns", "calls", "ledger_entries", "entry_claims", "scan_log", "usage_facts", "traffic_daily", "summary_pending"]) {
     assert.ok(tables.includes(t), "缺表 " + t);
   }
   const indexes = all(file, "SELECT name FROM sqlite_master WHERE type = 'index'").map((r) => r.name);
@@ -276,7 +276,7 @@ test("新库建表：七张表、索引齐全、schema_version=2、WAL；meta �
 
   // 再打开：幂等、不抛，值还在
   const again = openUsageStore({ DatabaseSync, file, log });
-  assert.equal(again.getSchemaVersion(), 2);
+  assert.equal(again.getSchemaVersion(), 3);
   assert.equal(again.getMeta("last_scan"), "2026-12-19T00:00:00.000Z");
   assert.deepEqual(again.getMeta("agent_names"), { hanako: "小花" });
   assert.equal(again.getMeta("migration_pending"), 1);
@@ -499,7 +499,7 @@ test("v1 → v2 升级：entry_claims 改存 owner 指纹、旧索引清理、�
   const cap = { info: (...a) => logs.push(a.join(" ")), warn: (...a) => logs.push(a.join(" ")), error() {} };
   const store = openUsageStore({ DatabaseSync, file, log: cap });
   try {
-    assert.equal(store.getSchemaVersion(), 2);
+    assert.equal(store.getSchemaVersion(), 3);
     assert.ok(logs.some((l) => l.includes("schema 升级 1 → 2")), "升级要留日志");
 
     const cols = all(file, "PRAGMA table_info(entry_claims)");
@@ -533,7 +533,7 @@ test("v1 → v2 升级：entry_claims 改存 owner 指纹、旧索引清理、�
     // 再打开幂等：版本仍为 2、不重跑升级、行数不变
     logs.length = 0;
     const again = openUsageStore({ DatabaseSync, file, log: cap });
-    assert.equal(again.getSchemaVersion(), 2);
+    assert.equal(again.getSchemaVersion(), 3);
     assert.ok(!logs.some((l) => l.includes("schema 升级")), "第二次打开不重跑升级");
     assert.equal(all(file, "SELECT COUNT(*) AS n FROM entry_claims")[0].n, 4);
 
@@ -575,7 +575,7 @@ test("v1 → v2 升级失败：整事务回滚，版本号不写 2，旧表与�
   fix.close();
   const store = openUsageStore({ DatabaseSync, file, log });
   try {
-    assert.equal(store.getSchemaVersion(), 2);
+    assert.equal(store.getSchemaVersion(), 3);
     assert.deepEqual(all(file, "PRAGMA table_info(entry_claims)").map((c) => c.name), ["entry_id", "owner"]);
     assert.equal(all(file, "SELECT COUNT(*) AS n FROM entry_claims")[0].n, 4);
   } finally {
@@ -688,7 +688,7 @@ test("migrateLegacyStore：sessions / turns / meta / archive 全量迁移，旧�
   assert.deepEqual(leftover(dir, ".migrating"), []);
 
   const store = openUsageStore({ DatabaseSync, file: target, log });
-  assert.equal(store.getSchemaVersion(), 2);
+  assert.equal(store.getSchemaVersion(), 3);
   assert.equal(store.getMeta("migration_pending"), 1);
   assert.equal(store.getMeta("archive_updated_at"), "2026-12-11T22:33:44.000Z", "最后一条 meta 的 updatedAt 为准");
   assert.equal(store.getMeta("last_scan"), "2026-12-10T11:22:33.000Z");
@@ -840,7 +840,7 @@ test("旧 cache 整体读不了：不拦迁移（skippedCache:true），照常�
   assert.deepEqual(leftover(dir, ".migrating"), []);
 
   const store = openUsageStore({ DatabaseSync, file: target, log });
-  assert.equal(store.getSchemaVersion(), 2);
+  assert.equal(store.getSchemaVersion(), 3);
   assert.equal(store.getMeta("migration_pending"), 1);
   assert.equal(store.getMeta("archive_updated_at"), "2026-12-11T22:33:44.000Z");
   assert.deepEqual(store.listSessionFiles(), []);
@@ -889,7 +889,7 @@ test("迁移中断：目标已存在不碰；临时库残留先清再建；写�
   assert.ok(fs.existsSync(targetB));
   assert.deepEqual(leftover(dir, ".migrating"), []);
   const s = openUsageStore({ DatabaseSync, file: targetB, log });
-  assert.equal(s.getSchemaVersion(), 2);
+  assert.equal(s.getSchemaVersion(), 3);
   assert.equal(s.countLedgerEntries(), 3);
   assert.equal(s.listSessionFiles().length, 2);
   assert.equal(s.getMeta("migration_pending"), 1);

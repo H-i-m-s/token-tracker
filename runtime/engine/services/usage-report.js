@@ -8,27 +8,32 @@
 // 在下面按原文照抄。
 //
 // 数据来源（新库模型）：
-//   · calls            会话用量的事实源：failed=0 AND has_usage=1 的逐次调用，带自己的 day / hour（本地）/
-//                      type / agent / provider / model 与 token 分量（input 是未命中输入原样、total 是该次用量总量）。
-//   · ledger_entries   只取 kind IN ('memory','utility') 参与统计（其它 kind 只留存），带 day / hour / agent /
-//                      model / provider，一条算一次 assistant 用量。
-//   · turns            legacy 兜底 + 明细列表 + 流量合计 + 单轮大小分布。
-//                      legacy 兜底只给「该 session_key 在 calls 表里一行都没有」的旧轮次（迁移来的、文件已不在、
-//                      重扫覆盖不到的）：未命中输入 = MAX(input - cache_read, 0)，output/cacheRead/cacheWrite/total
-//                      原样，assistantCount 用 turns.calls，hour 用 turns.at 的本地小时，day 用 turns.day。
-//                      判定是 NOT EXISTS (SELECT 1 FROM calls c WHERE c.session_key = turns.session_key)，不看 origin。
+//   · usage_facts      看板事实层：usage-summary.js 把 calls 合格行（failed=0 AND has_usage=1）、无 calls
+//                      会话的 legacy turns 兜底、ledger_entries 的 memory/utility 账本按
+//                      (day, hour, agent, bucket, model, provider) 预聚合到这张表（hour=-1 表示无小时）。
+//                      本模块的 summary / daily / hourly / heatmap / analytics / models / providers /
+//                      modelOptions / estimatedCost / assistantCount 全部直接读它，不再扫 calls / ledger。
+//   · traffic_daily    流量预聚合：源仅 turns，按 (day, agent, bucket, model, provider) 汇总四列流量。
+//   · calls / turns / ledger_entries
+//                      原始明细；明细列表、流量筛选口径、turnSize、sessionCount 仍用 turns（流量合计从
+//                      traffic_daily 读）。calls 的 day/hour/type/agent/provider/model 与 token 分量为
+//                      usage_facts 的上游源口径（input 未命中输入原样，total 为该次调用总量）；账本一条算
+//                      一次 assistant；legacy turns 只给 calls 表里完全没有该 session_key 的会话，
+//                      未命中输入 = MAX(input - cache_read, 0)，assistantCount 用 turns.calls，
+//                      hour 用 turns.at 本地小时，day 用 turns.day。
 //   · session_files    登记信息（明细行的文件路径、文件大小、turnCalls 的文件属性）
 //
 // 几条从旧实现搬来的口径（改动前先对着旧代码看）：
 //   · summary.totalInput 是「未命中输入」：calls.input 原样；ledger 的 input 是归档原值，旧 scanLedger 的算法是
 //     cache_read>0 且 input>=cache_read 时减去 cache_read；legacy turns.input 是含缓存读的输入总量，减 cache_read。
 //   · summary / daily / hourly / heatmap / analytics / models / providers / modelOptions / estimatedCost /
-//     assistantCount（totalAssistant / daily.assistantCount / models / agents / analytics.calls）全部从同一组
-//     事实聚合（calls + legacy turns 兜底 + 账本）。全量重扫后所有在盘会话都有 calls → 逐日 / 逐时 / 模型 /
+//     assistantCount（totalAssistant / daily.assistantCount / models / agents / analytics.calls）全部从
+//     usage_facts 同一张事实表派生（其口径见 usage-summary.js：calls + legacy turns 兜底 + 账本）。全量重扫后所有在盘会话都有 calls → 逐日 / 逐时 / 模型 /
 //     供应商分布与旧 scanned 口径（每条 assistant 记录按自己的时间落桶）一致；缺失文件的 legacy 行仍有近似兜底。
-//   · 明细列表与流量合计只来自 turns（旧 collectDetails / collectTraffic 走 turns 表，账本没有流量）；
+//   · 明细列表与流量合计的源口径只来自 turns（流量合计现在读 traffic_daily，账本没有流量）；
 //     readTurnCallsFromStore 也照旧（turns 一行 + calls 表）。
-//   · type 筛选：turns/calls 按 type 列直接过滤；账本只在 type 列表包含 "ledger" 时纳入。
+//   · type 筛选：明细 / turnSize 仍按 turns.type 直接过滤；事实与流量按 bucket（已知类型 + ledger，
+//     其余归 channel）；账本只在 type 列表包含 "ledger" 时纳入。
 //   · 分时计价（price.timeTiers）：按 (day, hour, provider, model) 的小时量用 calcCost(price, 量,
 //     { minutes: hour*60, weekday }) 结算；小时桶没覆盖到的余量（hour 为空的事实：at 无效的 legacy 行 /
 //     没有 hour 的账本行）按基础四价补算；整个 (day, provider, model) 一个有效小时桶都没有时退回日合计。
@@ -155,11 +160,6 @@ function num(v) {
   return Number.isFinite(n) ? n : 0;
 }
 
-function localHourOf(ts) {
-  const d = ts ? new Date(ts) : null;
-  return d && !isNaN(d.getTime()) ? d.getHours() : null;
-}
-
 function shapeTraffic(t) {
   const upText = Number(t?.upText) || 0, upImage = Number(t?.upImage) || 0;
   const downText = Number(t?.downText) || 0, downMedia = Number(t?.downMedia) || 0;
@@ -189,15 +189,6 @@ function eachRow(db, sql, params = [], fn) {
 }
 
 // ── SQL 片段 / WHERE 构造（所有筛选值一律占位符，不拼字符串） ──
-
-// 来源分桶：与旧 build 的 if/else 链一致；turns/calls 的 type 列走这条，ledger 恒为 'ledger'。
-const bucketExpr = (alias) =>
-  `CASE ${alias}.type WHEN 'desktop' THEN 'desktop' WHEN 'bridge' THEN 'bridge' ` +
-  `WHEN 'background' THEN 'background' WHEN 'sub' THEN 'sub' WHEN 'ledger' THEN 'ledger' ELSE 'channel' END`;
-
-// 账本 input 是归档原值；旧 scanLedger：cache_read>0 且 input>=cache_read 时减去 cache_read。
-const LEDGER_INPUT_SQL =
-  "SUM(CASE WHEN l.cache_read > 0 AND l.input >= l.cache_read THEN l.input - l.cache_read ELSE l.input END)";
 
 function pushIn(conds, params, col, list) {
   if (!list || !list.length) return;
@@ -230,16 +221,28 @@ function ledgerWhere({ dayFrom, dayTo, F, withModel = true }) {
   return { sql: " WHERE " + conds.join(" AND "), params };
 }
 
-function callsWhere({ dayFrom, dayTo, F, withModel = true, qualifying = true, alias = "c" }) {
+// 事实层 / 流量筛选：直接对应 usage_facts（f）与 traffic_daily（d）两张预聚合表。
+function usageFactsWhere({ dayFrom, dayTo, F, withModel = true }) {
   const conds = [];
   const params = [];
-  if (typeof dayFrom === "string" && dayFrom !== "") { conds.push(`${alias}.day >= ?`); params.push(dayFrom); }
-  if (typeof dayTo === "string" && dayTo !== "") { conds.push(`${alias}.day <= ?`); params.push(dayTo); }
-  pushIn(conds, params, `${alias}.agent`, F.agent);
-  if (withModel) pushIn(conds, params, `${alias}.model`, F.model);
-  pushIn(conds, params, `${alias}.provider`, F.provider);
-  pushIn(conds, params, `${alias}.type`, F.type);
-  if (qualifying) conds.push(`${alias}.failed = 0 AND ${alias}.has_usage = 1`);
+  if (typeof dayFrom === "string" && dayFrom !== "") { conds.push("f.day >= ?"); params.push(dayFrom); }
+  if (typeof dayTo === "string" && dayTo !== "") { conds.push("f.day <= ?"); params.push(dayTo); }
+  pushIn(conds, params, "f.agent", F.agent);
+  if (withModel) pushIn(conds, params, "f.model", F.model);
+  pushIn(conds, params, "f.provider", F.provider);
+  pushIn(conds, params, "f.bucket", F.type);
+  return { sql: conds.length ? " WHERE " + conds.join(" AND ") : "", params };
+}
+
+function trafficWhere({ dayFrom, dayTo, F }) {
+  const conds = [];
+  const params = [];
+  if (typeof dayFrom === "string" && dayFrom !== "") { conds.push("d.day >= ?"); params.push(dayFrom); }
+  if (typeof dayTo === "string" && dayTo !== "") { conds.push("d.day <= ?"); params.push(dayTo); }
+  pushIn(conds, params, "d.agent", F.agent);
+  pushIn(conds, params, "d.model", F.model);
+  pushIn(conds, params, "d.provider", F.provider);
+  pushIn(conds, params, "d.bucket", F.type);
   return { sql: conds.length ? " WHERE " + conds.join(" AND ") : "", params };
 }
 
@@ -328,6 +331,10 @@ export function buildUsageReport({
   store, dataDir = "", agentNames = {}, range = "all", filters = {}, fxRate = null, priceTable = null,
 } = {}) {
   if (!store || typeof store.open !== "function") throw new Error("buildUsageReport 需要 usage store");
+  if (typeof store.flushPendingSummary === "function" &&
+      (typeof store.hasPendingSummary !== "function" || store.hasPendingSummary())) {
+    store.flushPendingSummary();
+  }
   const db = store.open();
   const F = normalizeReportFilters(filters);
   const rangeKey = range || "all";
@@ -336,22 +343,13 @@ export function buildUsageReport({
   const names = agentNames && typeof agentNames === "object" ? agentNames : {};
   const prices = priceTable || loadPriceTable(dataDir || "");
 
-  // 1) 事实层：会话用量优先取 calls（failed=0 AND has_usage=1，每次调用自带 day / hour / model / provider /
-  //    token 分量）；legacy 兜底只给「该 session_key 在 calls 表里一行都没有」的旧轮次（迁移来的、文件已不在、
-  //    重扫覆盖不到），用 turns 行补（未命中输入 = MAX(input - cache_read, 0)，assistantCount 用 turns.calls，
-  //    hour 用 turns.at 的本地小时，day 用 turns.day）；再加账本（kind IN memory/utility）。
-  //    判定只用 NOT EXISTS，不看 origin。
-  //    后面所有派生（summary/daily/hourly/heatmap/analytics/models/providers/modelOptions/estimatedCost/
-  //    assistantCount）= calls + legacy turns + 账本，口径只此一处；明细与流量仍走 turns。
+  // 1) 事实层：直接读预聚合表 usage_facts（calls 合格行 + 无 calls 会话的 legacy turns + 账本
+  //    memory/utility，已按 day × hour × agent × bucket × model × provider 汇总；hour=-1 表示无小时）。
+  //    口径全部由 usage-summary.js 维护，这里不再扫 calls / ledger_entries 明细。
+  //    明细、流量筛选、turnSize、sessionCount 仍用原表。
   const tw = turnsWhere({ dayFrom, dayTo, F }); // 明细 / 流量 / turnSize / sessionCount 用的 turns 筛选
-
-  // 1a) calls 事实：day × hour × agent × 类型桶 × model × provider
-  const cw = callsWhere({ dayFrom, dayTo, F });
-  // 1b) legacy 兜底：会话在 calls 表里没有任何行 → 它的 turns 行补进来（同一会话不会被 calls 与 turns 双算）
-  const legacyWhere = (tw.sql ? tw.sql + " AND " : " WHERE ") +
-    "NOT EXISTS (SELECT 1 FROM calls c WHERE c.session_key = t.session_key)";
-  // 1c) 账本事实：kind 只取 memory / utility
-  const lw = ledgerWhere({ dayFrom, dayTo, F });
+  const lw = ledgerWhere({ dayFrom, dayTo, F }); // sessionCount 的账本组数（type 排除 ledger 时为 null）
+  const fw = usageFactsWhere({ dayFrom, dayTo, F });
 
   // 合并成两张事实表：dayFacts（day 级，所有汇总的底）与 hourFacts（hour 有效的那些，hourly / 热图 / 分时价用）。
   // 三路事实查询逐行流式进 Map，不把查询结果攒成数组。
@@ -379,33 +377,14 @@ export function buildUsageReport({
     h.cacheRead += cacheRead; h.cacheWrite += cacheWrite; h.assistantCount += assistantCount;
   };
   eachRow(db,
-    "SELECT c.day AS day, c.hour AS hour, c.agent AS agent, " + bucketExpr("c") + " AS bucket, " +
-    "c.model AS model, c.provider AS provider, SUM(c.total) AS total, SUM(c.input) AS input, " +
-    "SUM(c.output) AS output, SUM(c.cache_read) AS cache_read, SUM(c.cache_write) AS cache_write, COUNT(*) AS assistant " +
-    "FROM calls c" + cw.sql + " GROUP BY c.day, c.hour, c.agent, " + bucketExpr("c") + ", c.model, c.provider",
-    cw.params,
-    (r) => addFact(r.day ?? "", r.hour == null ? null : num(r.hour), r.agent ?? "", r.bucket, r.model ?? "", r.provider ?? "",
-      num(r.total), num(r.input), num(r.output), num(r.cache_read), num(r.cache_write), num(r.assistant)));
-  eachRow(db,
-    "SELECT t.day AS day, t.at AS at, t.agent AS agent, " + bucketExpr("t") + " AS bucket, " +
-    "t.model AS model, t.provider AS provider, SUM(t.total) AS total, " +
-    "SUM(MAX(COALESCE(t.input, 0) - COALESCE(t.cache_read, 0), 0)) AS input, SUM(COALESCE(t.output, 0)) AS output, " +
-    "SUM(COALESCE(t.cache_read, 0)) AS cache_read, SUM(COALESCE(t.cache_write, 0)) AS cache_write, " +
-    "SUM(COALESCE(t.calls, 0)) AS assistant FROM turns t" + legacyWhere +
-    " GROUP BY t.day, t.at, t.agent, " + bucketExpr("t") + ", t.model, t.provider",
-    tw.params,
-    (r) => addFact(r.day ?? "", localHourOf(r.at), r.agent ?? "", r.bucket, r.model ?? "", r.provider ?? "",
-      num(r.total), num(r.input), num(r.output), num(r.cache_read), num(r.cache_write), num(r.assistant)));
-  if (lw) {
-    eachRow(db,
-      "SELECT l.day AS day, l.hour AS hour, l.agent AS agent, l.model AS model, l.provider AS provider, l.kind AS kind, " +
-      "SUM(l.total) AS total, " + LEDGER_INPUT_SQL + " AS input, SUM(l.output) AS output, " +
-      "SUM(l.cache_read) AS cache_read, SUM(l.cache_write) AS cache_write, COUNT(*) AS n " +
-      "FROM ledger_entries l" + lw.sql + " GROUP BY l.day, l.hour, l.agent, l.model, l.provider, l.kind",
-      lw.params,
-      (r) => addFact(r.day ?? "", r.hour == null ? null : num(r.hour), r.agent ?? "", "ledger", r.model ?? "", r.provider ?? "",
-        num(r.total), num(r.input), num(r.output), num(r.cache_read), num(r.cache_write), num(r.n)));
-  }
+    "SELECT f.day AS day, f.hour AS hour, f.agent AS agent, f.bucket AS bucket, " +
+    "f.model AS model, f.provider AS provider, f.total AS total, f.input AS input, f.output AS output, " +
+    "f.cache_read AS cache_read, f.cache_write AS cache_write, f.assistant AS assistant " +
+    "FROM usage_facts f" + fw.sql,
+    fw.params,
+    (r) => addFact(r.day ?? "", r.hour == null || r.hour < 0 ? null : num(r.hour), r.agent ?? "", r.bucket ?? "",
+      r.model ?? "", r.provider ?? "", num(r.total), num(r.input), num(r.output),
+      num(r.cache_read), num(r.cache_write), num(r.assistant)));
 
   // 由 dayFacts 派生 summary / daily / agents / models
   const sums = emptySummary();
@@ -455,13 +434,15 @@ export function buildUsageReport({
     }
   }
 
-  // 流量（旧 collectTraffic）：只来自 turns，按同一套 range + 四个筛选
+  // 流量：读预聚合 traffic_daily（源头仅 turns，按同一套 range + 四个筛选）
   const trTotal = { upText: 0, upImage: 0, downText: 0, downMedia: 0 };
   const trByDay = new Map();
+  const trw = trafficWhere({ dayFrom, dayTo, F });
   eachRow(db,
-    "SELECT t.day AS day, SUM(t.up_text) AS up_text, SUM(t.up_image) AS up_image, " +
-    "SUM(t.down_text) AS down_text, SUM(t.down_media) AS down_media FROM turns t" + tw.sql + " GROUP BY t.day",
-    tw.params,
+    "SELECT d.day AS day, SUM(d.up_text) AS up_text, SUM(d.up_image) AS up_image, " +
+    "SUM(d.down_text) AS down_text, SUM(d.down_media) AS down_media FROM traffic_daily d" + trw.sql +
+    " GROUP BY d.day",
+    trw.params,
     (r) => {
       const upText = num(r.up_text), upImage = num(r.up_image);
       const downText = num(r.down_text), downMedia = num(r.down_media);
@@ -484,28 +465,16 @@ export function buildUsageReport({
   const models = [...modelAgg.entries()].map(([id, d]) => ({ id, ...d }))
     .sort((a, b) => (b.input + b.output + (b.cacheRead || 0)) - (a.input + a.output + (a.cacheRead || 0)));
 
-  // 模型下拉选项：不吃 model 筛选（前端下拉要始终列出可用模型），其余筛选与日期照旧；判据与事实层一致
-  const moTw = turnsWhere({ dayFrom, dayTo, F, withModel: false });
-  const moCw = callsWhere({ dayFrom, dayTo, F, withModel: false });
-  const moLw = ledgerWhere({ dayFrom, dayTo, F, withModel: false });
+  // 模型下拉选项：不吃 model 筛选（前端下拉要始终列出可用模型），其余筛选与日期照旧（也读 usage_facts）
+  const moFw = usageFactsWhere({ dayFrom, dayTo, F, withModel: false });
   const moMap = new Map();
   const addModelOption = (id, total) => {
     if (id === "") return;
     moMap.set(id, (moMap.get(id) || 0) + num(total));
   };
-  eachRow(db, "SELECT c.model AS model, SUM(c.total) AS total FROM calls c" + moCw.sql + " GROUP BY c.model", moCw.params, (r) => {
+  eachRow(db, "SELECT f.model AS model, SUM(f.total) AS total FROM usage_facts f" + moFw.sql + " GROUP BY f.model", moFw.params, (r) => {
     addModelOption(r.model ?? "", r.total);
   });
-  const moLegacyWhere = (moTw.sql ? moTw.sql + " AND " : " WHERE ") +
-    "NOT EXISTS (SELECT 1 FROM calls c WHERE c.session_key = t.session_key)";
-  eachRow(db, "SELECT t.model AS model, SUM(t.total) AS total FROM turns t" + moLegacyWhere + " GROUP BY t.model", moTw.params, (r) => {
-    addModelOption(r.model ?? "", r.total);
-  });
-  if (moLw) {
-    eachRow(db, "SELECT l.model AS model, SUM(l.total) AS total FROM ledger_entries l" + moLw.sql + " GROUP BY l.model", moLw.params, (r) => {
-      addModelOption(r.model ?? "", r.total);
-    });
-  }
   const modelOptions = [...moMap.entries()].sort((a, b) => b[1] - a[1]).map(([id]) => ({ id }));
 
   // 供应商全量列表：不受任何筛选与日期影响（旧 build 遍历全部 sessions 的 providers）；count 与事实层同判据
@@ -518,18 +487,9 @@ export function buildUsageReport({
     p.totalTokens += num(totalTokens); p.count += num(count);
   };
   eachRow(db,
-    "SELECT c.provider AS provider, c.model AS model, SUM(c.total) AS total, COUNT(*) AS cnt " +
-    "FROM calls c WHERE c.failed = 0 AND c.has_usage = 1 AND c.provider <> '' GROUP BY c.provider, c.model", [],
+    "SELECT f.provider AS provider, f.model AS model, SUM(f.total) AS total, SUM(f.assistant) AS cnt " +
+    "FROM usage_facts f WHERE f.provider <> '' GROUP BY f.provider, f.model", [],
     (r) => addProvider(r.provider, r.model ?? "", r.total, r.cnt));
-  eachRow(db,
-    "SELECT t.provider AS provider, t.model AS model, SUM(t.total) AS total, SUM(COALESCE(t.calls, 0)) AS cnt " +
-    "FROM turns t WHERE t.provider <> '' AND NOT EXISTS (SELECT 1 FROM calls c WHERE c.session_key = t.session_key) " +
-    "GROUP BY t.provider, t.model", [],
-    (r) => addProvider(r.provider, r.model ?? "", r.total, r.cnt));
-  eachRow(db,
-    "SELECT l.provider AS provider, l.model AS model, SUM(l.total) AS total, COUNT(*) AS n FROM ledger_entries l " +
-    `WHERE l.kind IN ('${LEDGER_STAT_KINDS.join("','")}') AND l.provider <> '' GROUP BY l.provider, l.model`, [],
-    (r) => addProvider(r.provider, r.model ?? "", r.total, r.n));
   const providers = [...provMap.values()].sort((a, b) => b.totalTokens - a.totalTokens);
 
   // ── 今日 / 单日按小时汇总（旧 build 只在 range=today 或 from===to 时给） ──

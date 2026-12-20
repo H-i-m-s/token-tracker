@@ -64,6 +64,9 @@ test("首次全量写 calls/turns/entry_claims；增量只动改过的文件", {
     assert.equal(count("SELECT COUNT(*) AS n FROM turns"), 2);
     assert.equal(count("SELECT COUNT(*) AS n FROM calls"), 2);
     assert.equal(count("SELECT COUNT(*) AS n FROM entry_claims"), 4, "两个会话各两条 message entry 的认领");
+    assert.equal(Number(db.prepare("SELECT SUM(total) AS s FROM usage_facts").get().s), 320, "首次扫描后汇总已回填");
+    assert.equal(count("SELECT COUNT(*) AS n FROM summary_pending"), 0, "扫描收尾已清 pending");
+    assert.ok(count("SELECT COUNT(*) AS n FROM traffic_daily") >= 1, "流量汇总也已回填");
     const claimsA = db.prepare("SELECT entry_id FROM entry_claims WHERE owner = ? ORDER BY entry_id").all(hashSessionKey(KEY_A)).map((r) => r.entry_id);
     assert.deepEqual(claimsA, ["a-a1", "a-u1"], "认领按会话归属（owner = session_key 指纹）");
     assert.equal(count("SELECT COUNT(DISTINCT owner) AS n FROM entry_claims"), 2, "两个会话两个 owner");
@@ -95,6 +98,13 @@ test("首次全量写 calls/turns/entry_claims；增量只动改过的文件", {
     const claimsA2 = db.prepare("SELECT entry_id FROM entry_claims WHERE owner = ? ORDER BY entry_id").all(hashSessionKey(KEY_A)).map((r) => r.entry_id);
     assert.deepEqual(claimsA2, ["a2-a1", "a2-u1"], "A 重扫后旧认领被退回、新认领写入");
     assert.equal(count("SELECT COUNT(*) AS n FROM entry_claims"), 4, "B 的认领未受影响");
+    assert.equal(Number(db.prepare("SELECT SUM(total) AS s FROM usage_facts").get().s), 720, "增量扫描后汇总同步到新值");
+    assert.equal(count("SELECT COUNT(*) AS n FROM summary_pending"), 0, "增量扫描后 pending 清空");
+
+    // 全量扫描：清空汇总后重建，结果与明细一致。
+    await shared.scan(true);
+    assert.equal(Number(db.prepare("SELECT SUM(total) AS s FROM usage_facts").get().s), 720, "全量扫描重建后汇总仍一致");
+    assert.equal(count("SELECT COUNT(*) AS n FROM summary_pending"), 0, "全量重建不残留 pending");
   } finally {
     for (const fn of disposers.reverse()) { try { fn(); } catch {} }
   }

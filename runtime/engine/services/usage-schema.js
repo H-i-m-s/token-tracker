@@ -9,8 +9,9 @@
 //   · 绑定值只允许 string / number / null：node:sqlite 不认 boolean，标志位在这里折成 1/0。
 import fs from "node:fs";
 import path from "node:path";
+import { rebuildSummaryAllTx } from "./usage-summary.js";
 
-export const SCHEMA_VERSION = 2;
+export const SCHEMA_VERSION = 3;
 
 // session_key → 53 位稳定指纹（同一套双散列口径见 entry-owner.js 的 hashEntryId）。
 // 空 / null 按 "" 算：归属表不再存 session_key 原文（40 万行重复 87 字符太贵）。
@@ -26,6 +27,41 @@ export function hashSessionKey(key) {
   // h1 最大 4294967295，乘以 2^21 得 9.007e15，仍小于 2^53 = 9.0072e15，整数不丢精度。
   return h1 * 0x200000 + (h2 & 0x1fffff);
 }
+
+// v3 三张表：usage_facts（事实层）、traffic_daily（流量）、summary_pending（过期日期）。
+// 所有计数字段 NOT NULL；usage_facts 的无小时桶用 hour = -1。
+const V3_TABLE_SQL = [
+  `CREATE TABLE IF NOT EXISTS usage_facts (
+     day TEXT NOT NULL,
+     hour INTEGER NOT NULL,
+     agent TEXT NOT NULL,
+     bucket TEXT NOT NULL,
+     model TEXT NOT NULL,
+     provider TEXT NOT NULL,
+     total INTEGER NOT NULL DEFAULT 0,
+     input INTEGER NOT NULL DEFAULT 0,
+     output INTEGER NOT NULL DEFAULT 0,
+     cache_read INTEGER NOT NULL DEFAULT 0,
+     cache_write INTEGER NOT NULL DEFAULT 0,
+     assistant INTEGER NOT NULL DEFAULT 0,
+     PRIMARY KEY (day, hour, agent, bucket, model, provider)
+   ) WITHOUT ROWID`,
+  `CREATE TABLE IF NOT EXISTS traffic_daily (
+     day TEXT NOT NULL,
+     agent TEXT NOT NULL,
+     bucket TEXT NOT NULL,
+     model TEXT NOT NULL,
+     provider TEXT NOT NULL,
+     up_text INTEGER NOT NULL DEFAULT 0,
+     up_image INTEGER NOT NULL DEFAULT 0,
+     down_text INTEGER NOT NULL DEFAULT 0,
+     down_media INTEGER NOT NULL DEFAULT 0,
+     PRIMARY KEY (day, agent, bucket, model, provider)
+   ) WITHOUT ROWID`,
+  `CREATE TABLE IF NOT EXISTS summary_pending (
+     day TEXT PRIMARY KEY
+   ) WITHOUT ROWID`,
+];
 
 export const SCHEMA_SQL = [
   `CREATE TABLE IF NOT EXISTS meta (
@@ -137,6 +173,8 @@ export const SCHEMA_SQL = [
      owner INTEGER NOT NULL
    ) WITHOUT ROWID`,
   `CREATE INDEX IF NOT EXISTS entry_claims_owner ON entry_claims(owner)`,
+  // v3 预聚合表（看板事实层/流量直接读它们，不再扫明细 calls/ledger）。
+  ...V3_TABLE_SQL,
   // scan_log 与 services/scan-log-store.js 的 SCHEMA 同构：那份 SCHEMA 没导出，本单又不改现有模块，
   // 所以在这里再建一遍（scan-log-store 后续会直接打开新库）。改那边时必须同步这里。
   `CREATE TABLE IF NOT EXISTS scan_log (
@@ -211,7 +249,7 @@ export function migrateSchemaV1ToV2(db, log = () => {}) {
     db.exec("DROP INDEX IF EXISTS calls_entry");
     db.exec("DROP INDEX IF EXISTS calls_at");
     db.exec("DROP INDEX IF EXISTS calls_turn");
-    db.prepare(META_SET_SQL).run("schema_version", JSON.stringify(SCHEMA_VERSION));
+    db.prepare(META_SET_SQL).run("schema_version", JSON.stringify(2));
     db.exec("COMMIT");
   } catch (e) {
     try { db.exec("ROLLBACK"); } catch {}
@@ -227,7 +265,28 @@ export function migrateSchemaV1ToV2(db, log = () => {}) {
   return rows;
 }
 
-// 建库（父目录不存在则创建）并建表；已有 v1 库在这里一次性升级到 v2。
+// v2 → v3：建预聚合表并从现有明细一次性回填；全程单事务，失败回滚且不写 v3。
+export function migrateSchemaV2ToV3(db, log = () => {}) {
+  let stats = null;
+  db.exec("BEGIN");
+  try {
+    for (const sql of V3_TABLE_SQL) db.exec(sql);
+    stats = rebuildSummaryAllTx(db);
+    db.prepare(META_SET_SQL).run("schema_version", JSON.stringify(3));
+    db.exec("COMMIT");
+  } catch (e) {
+    try { db.exec("ROLLBACK"); } catch {}
+    throw e;
+  }
+  log?.info?.(
+    "[token-tracker] usage.sqlite schema 升级 2 → 3：usage_facts " + stats.facts +
+    " 行，traffic_daily " + stats.traffic + " 行"
+  );
+  try { db.exec("PRAGMA wal_checkpoint(TRUNCATE)"); } catch {}
+  return stats;
+}
+
+// 建库（父目录不存在则创建）并建表；旧库在这里按版本顺序一次性升级到 v3。
 export function openDatabase(DatabaseSync, file, log = () => {}) {
   fs.mkdirSync(path.dirname(file), { recursive: true });
   const db = new DatabaseSync(file);
@@ -235,6 +294,9 @@ export function openDatabase(DatabaseSync, file, log = () => {}) {
   const version = readSchemaVersion(db);
   if (version === 1) {
     migrateSchemaV1ToV2(db, log);
+  }
+  if (readSchemaVersion(db) === 2) {
+    migrateSchemaV2ToV3(db, log);
   }
   applySchema(db);
   // 打开时把上一次运行可能留下的 WAL 收掉（连接刚建、尚无并发读，截断失败就留给自动 checkpoint）。
@@ -464,7 +526,7 @@ export function ledgerValues(row) {
 export default {
   SCHEMA_VERSION, SCHEMA_SQL, META_GET_SQL, META_SET_SQL,
   configureDatabase, applySchema, openDatabase, readMeta, writeMeta,
-  hashSessionKey, migrateSchemaV1ToV2,
+  hashSessionKey, migrateSchemaV1ToV2, migrateSchemaV2ToV3,
   localDay, localHour,
   SESSION_FILE_COLS, SESSION_FILE_INSERT_SQL, sessionFileValues,
   TURN_COLS, TURN_INSERT_SQL, turnValues,

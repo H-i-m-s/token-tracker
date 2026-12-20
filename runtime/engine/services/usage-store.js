@@ -12,10 +12,13 @@ import {
   META_GET_SQL, META_SET_SQL,
   openDatabase, hashSessionKey,
   SESSION_FILE_INSERT_SQL, sessionFileValues,
-  TURN_INSERT_SQL, turnValues,
-  CALL_INSERT_SQL, callValues,
-  LEDGER_INSERT_SQL, ledgerValues,
+  TURN_COLS, TURN_INSERT_SQL, turnValues,
+  CALL_COLS, CALL_INSERT_SQL, callValues,
+  LEDGER_COLS, LEDGER_INSERT_SQL, ledgerValues,
 } from "./usage-schema.js";
+import {
+  rebuildSummaryAllTx, rebuildSummaryDaysTx, markAllSummaryPendingTx,
+} from "./usage-summary.js";
 
 export { migrateLegacyStore } from "./usage-migrate.js";
 
@@ -29,6 +32,18 @@ const DELETE_TURNS_SQL = "DELETE FROM turns WHERE session_key = ?";
 const DELETE_CALLS_SQL = "DELETE FROM calls WHERE session_key = ?";
 const DELETE_SESSION_FILE_SQL = "DELETE FROM session_files WHERE key = ?";
 const COUNT_LEDGER_SQL = "SELECT COUNT(*) AS n FROM ledger_entries";
+const SESSION_TURN_DAYS_SQL = "SELECT DISTINCT day FROM turns WHERE session_key = ?";
+const SESSION_CALL_DAYS_SQL = "SELECT DISTINCT day FROM calls WHERE session_key = ?";
+const SUMMARY_PENDING_INSERT_SQL = "INSERT OR IGNORE INTO summary_pending (day) VALUES (?)";
+const SUMMARY_PENDING_HAS_SQL = "SELECT 1 AS hit FROM summary_pending LIMIT 1";
+const SUMMARY_PENDING_LIST_SQL = "SELECT day FROM summary_pending ORDER BY day";
+const SUMMARY_PENDING_DELETE_SQL = "DELETE FROM summary_pending WHERE day = ?";
+const SUMMARY_CLEAR_FACTS_SQL = "DELETE FROM usage_facts";
+const SUMMARY_CLEAR_TRAFFIC_SQL = "DELETE FROM traffic_daily";
+const SUMMARY_CLEAR_PENDING_SQL = "DELETE FROM summary_pending";
+const TURN_DAY_IDX = TURN_COLS.indexOf("day");
+const CALL_DAY_IDX = CALL_COLS.indexOf("day");
+const LEDGER_DAY_IDX = LEDGER_COLS.indexOf("day");
 
 // 归属表：entry_id 为合并主键，owner 是 session_key 的 53 位指纹；重复 claim 靠 INSERT OR IGNORE 的 changes 判「是不是我抢到的」。
 const CLAIM_INSERT_SQL = "INSERT OR IGNORE INTO entry_claims (entry_id, owner) VALUES (?, ?)";
@@ -133,24 +148,39 @@ export function openUsageStore({ DatabaseSync = null, file, log = () => {} } = {
     const f = fileRow && typeof fileRow === "object" ? fileRow : {};
     const turnList = Array.isArray(turns) ? turns : [];
     const callList = Array.isArray(calls) ? calls : [];
+    const turnParams = [];
+    for (let i = 0; i < turnList.length; i += 1) turnParams.push(turnValues(turnList[i], sessionKey, i));
+    const callParams = [];
+    for (let i = 0; i < callList.length; i += 1) callParams.push(callValues(callList[i], sessionKey, i));
     return transaction(() => {
+      // 先把旧行与新行涉及的 day 标进 pending（同一事务），再删除/重写原始行。
+      const mark = stmt(SUMMARY_PENDING_INSERT_SQL);
+      const markDay = (d) => { if (d != null && d !== "") mark.run(String(d)); };
+      for (const r of stmt(SESSION_TURN_DAYS_SQL).all(sessionKey)) markDay(r.day);
+      for (const r of stmt(SESSION_CALL_DAYS_SQL).all(sessionKey)) markDay(r.day);
+      for (const v of turnParams) markDay(v[TURN_DAY_IDX]);
+      for (const v of callParams) markDay(v[CALL_DAY_IDX]);
       stmt(DELETE_TURNS_SQL).run(sessionKey);
       stmt(DELETE_CALLS_SQL).run(sessionKey);
       const updatedAt = f.updatedAt == null || f.updatedAt === "" ? new Date().toISOString() : f.updatedAt;
       stmt(SESSION_FILE_INSERT_SQL).run(...sessionFileValues(sessionKey, { ...f, updatedAt }));
       const insTurn = stmt(TURN_INSERT_SQL);
-      for (let i = 0; i < turnList.length; i += 1) insTurn.run(...turnValues(turnList[i], sessionKey, i));
+      for (const v of turnParams) insTurn.run(...v);
       const insCall = stmt(CALL_INSERT_SQL);
-      for (let i = 0; i < callList.length; i += 1) insCall.run(...callValues(callList[i], sessionKey, i));
+      for (const v of callParams) insCall.run(...v);
       return { turns: turnList.length, calls: callList.length };
     });
   }
 
-  /** 事务内删 session_files / turns / calls。 */
+  /** 事务内删 session_files / turns / calls；删除前把旧行涉及的 day 标进 pending。 */
   function deleteSession(key) {
     if (key == null || key === "") return { sessionFiles: 0, turns: 0, calls: 0 };
     const sessionKey = String(key);
     return transaction(() => {
+      const mark = stmt(SUMMARY_PENDING_INSERT_SQL);
+      const markDay = (d) => { if (d != null && d !== "") mark.run(String(d)); };
+      for (const r of stmt(SESSION_TURN_DAYS_SQL).all(sessionKey)) markDay(r.day);
+      for (const r of stmt(SESSION_CALL_DAYS_SQL).all(sessionKey)) markDay(r.day);
       const turns = Number(stmt(DELETE_TURNS_SQL).run(sessionKey).changes) || 0;
       const calls = Number(stmt(DELETE_CALLS_SQL).run(sessionKey).changes) || 0;
       const sessionFiles = Number(stmt(DELETE_SESSION_FILE_SQL).run(sessionKey).changes) || 0;
@@ -169,14 +199,56 @@ export function openUsageStore({ DatabaseSync = null, file, log = () => {} } = {
     let inserted = 0;
     let invalid = 0;
     transaction(() => {
+      const mark = stmt(SUMMARY_PENDING_INSERT_SQL);
       for (const row of rows) {
         const values = ledgerValues(row);
         if (!values) { invalid += 1; continue; }
-        if (Number(ins.run(...values)?.changes) > 0) inserted += 1;
+        if (Number(ins.run(...values)?.changes) > 0) {
+          inserted += 1;
+          // 只标记真正插入的行；day 取 LEDGER_COLS 的实际下标。
+          if (values[LEDGER_DAY_IDX] != null && values[LEDGER_DAY_IDX] !== "") {
+            mark.run(String(values[LEDGER_DAY_IDX]));
+          }
+        }
       }
     });
     if (invalid) log?.warn?.("[token-tracker] ledger 写入跳过 " + invalid + " 行（缺 rid）");
     return inserted;
+  }
+
+  function hasPendingSummary() {
+    return !!stmt(SUMMARY_PENDING_HAS_SQL).get();
+  }
+
+  /** 按 pending days 重建汇总并清掉这批 pending；失败整体回滚，pending 保留。 */
+  function flushPendingSummary() {
+    const days = stmt(SUMMARY_PENDING_LIST_SQL).all().map((r) => String(r.day)).filter((d) => d !== "");
+    if (!days.length) return { facts: 0, traffic: 0, days: 0 };
+    return transaction(() => {
+      const res = rebuildSummaryDaysTx(open(), days);
+      const del = stmt(SUMMARY_PENDING_DELETE_SQL);
+      for (const d of days) del.run(d);
+      return res;
+    });
+  }
+
+  /** 全量重建汇总（清空 pending）；用于 scanAll(force) / 迁移后。 */
+  function rebuildSummaryAll() {
+    return transaction(() => rebuildSummaryAllTx(open()));
+  }
+
+  /** 全量扫描重建原始表前清空汇总与 pending。 */
+  function clearSummary() {
+    return transaction(() => {
+      stmt(SUMMARY_CLEAR_FACTS_SQL).run();
+      stmt(SUMMARY_CLEAR_TRAFFIC_SQL).run();
+      stmt(SUMMARY_CLEAR_PENDING_SQL).run();
+    });
+  }
+
+  /** 全量汇总重建失败时的兜底：把所有原始表出现过的 day 重新标为 pending。 */
+  function markAllSummaryPending() {
+    return transaction(() => markAllSummaryPendingTx(open()));
   }
 
   function countLedgerEntries() {
@@ -216,6 +288,7 @@ export function openUsageStore({ DatabaseSync = null, file, log = () => {} } = {
     getSchemaVersion, getMeta, setMeta,
     getSessionFile, listSessionFiles, replaceSession, deleteSession,
     insertLedgerEntries, countLedgerEntries,
+    hasPendingSummary, flushPendingSummary, rebuildSummaryAll, clearSummary, markAllSummaryPending,
     claimEntry, claimExists, releaseClaims, clearClaims,
     transaction,
   };

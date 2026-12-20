@@ -877,7 +877,19 @@ function rebuildStore(store) {
     db.exec("DELETE FROM turns WHERE origin <> 'legacy'");
     db.exec("DELETE FROM session_files WHERE origin <> 'legacy'");
     store.clearClaims();
+    store.clearSummary();
   });
+}
+
+// 吞掉汇总层错误，保留 pending 等下次；不能让它反噬扫描结果。
+function flushPendingSummaryQuietly(store, log) {
+  try {
+    if (typeof store.hasPendingSummary === "function" && store.hasPendingSummary()) {
+      store.flushPendingSummary();
+    }
+  } catch (e) {
+    log?.warn?.("[token-tracker] 汇总 pending 刷新失败（待下次重试）：", e?.message || e);
+  }
 }
 
 /**
@@ -1046,6 +1058,17 @@ async function scanAll(shared, log, force) {
   }
 
   syncLedger(shared, log, full);
+
+  if (full) {
+    try {
+      store.rebuildSummaryAll();
+    } catch (e) {
+      log?.warn?.("[token-tracker] 汇总全量重建失败（待下次 pending 重试）：", e?.message || e);
+      try { store.markAllSummaryPending(); } catch {}
+    }
+  } else {
+    flushPendingSummaryQuietly(store, log);
+  }
 
   const iso = new Date().toISOString();
   if (full) {
@@ -1291,6 +1314,9 @@ function scanOneSession(shared, log, query) {
   }
   if (res.status === "scanned") touched.set(key, { size: res.size, type: target.type });
   else if (res.status === "read_failed") touched.set(key, null);
+
+  // 原始行事务提交后刷新汇总；失败只记 warning，pending 留着下次再刷。
+  if (res.status !== "stat_failed") flushPendingSummaryQuietly(store, log);
 
   if (res.status !== "stat_failed") {
     const iso = new Date().toISOString();

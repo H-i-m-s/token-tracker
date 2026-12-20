@@ -66,23 +66,30 @@ async function boot() {
   await shared.scanPromise;
   const db = shared.usageStore.open();
   const count = () => Number(db.prepare("SELECT COUNT(*) AS n FROM ledger_entries").get().n) || 0;
+  const factSum = () => Number(db.prepare("SELECT COALESCE(SUM(total), 0) AS s FROM usage_facts WHERE bucket = 'ledger'").get().s) || 0;
+  const rawSum = () => Number(db.prepare("SELECT COALESCE(SUM(total), 0) AS s FROM ledger_entries WHERE kind IN ('memory', 'utility')").get().s) || 0;
+  const pending = () => Number(db.prepare("SELECT COUNT(*) AS n FROM summary_pending").get().n) || 0;
   const rids = () => db.prepare("SELECT rid FROM ledger_entries ORDER BY rid").all().map((r) => r.rid);
   const dispose = () => { for (const fn of disposers.reverse()) { try { fn(); } catch {} } };
-  return { shared, count, rids, dispose };
+  return { shared, count, factSum, rawSum, pending, rids, dispose };
 }
 
 test("增量同步：首轮全量 10 条，追加 2 条只增量读 2 条；库重置回退触发全量；key 没变不读", { skip: !Driver }, async () => {
   const ten = Array.from({ length: 10 }, (_, i) => entry(`r${String(i + 1).padStart(2, "0")}`));
   writeLedger(ten);
-  const { shared, count, rids, dispose } = await boot();
+  const { shared, count, factSum, rawSum, pending, rids, dispose } = await boot();
   try {
     assert.equal(count(), 10, "首轮全量写入 10 条");
+    assert.equal(factSum(), rawSum(), "账本汇总与明细一致");
+    assert.equal(pending(), 0, "扫描收尾清 pending");
     assert.equal(shared.usageStore.getMeta("ledger_last_order", null), 10, "last_order 初始化为 10");
 
     // 追加两条：第二次扫描应该是增量读，只插 2 条；回调/读取条数由日志与 maxOrder 共同印证。
     writeLedger([entry("r11"), entry("r12")]);
     await shared.scan(false);
     assert.equal(count(), 12, "追加 2 条后总数 12");
+    assert.equal(factSum(), rawSum(), "增量账本汇总同步");
+    assert.equal(pending(), 0, "增量同步后 pending 清空");
     assert.equal(shared.usageStore.getMeta("ledger_last_order", null), 12, "last_order 前进到 12");
     assert.ok(rids().includes("r11") && rids().includes("r12"));
     assert.ok(!infos.some((s) => s.includes("新增 12 条")), "第二轮不该把旧行当新增写一遍");
@@ -100,6 +107,8 @@ test("增量同步：首轮全量 10 条，追加 2 条只增量读 2 条；库�
     writeLedger([entry("z1"), entry("z2"), entry("z3")], { reset: true });
     await shared.scan(false);
     assert.equal(count(), 15, "重置后的 3 条全量读入（旧 12 条保留，INSERT OR IGNORE 不重复删）");
+    assert.equal(factSum(), rawSum(), "重置后账本汇总仍与明细一致");
+    assert.equal(pending(), 0);
     assert.deepEqual(rids().filter((x) => x.startsWith("z")), ["z1", "z2", "z3"], "order 回退时全量读而不是白读零行");
     assert.equal(shared.usageStore.getMeta("ledger_last_order", null), 3, "last_order 跟着重置后的 maxOrder 回退");
   } finally {

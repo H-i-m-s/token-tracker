@@ -23,6 +23,7 @@ import {
   TURN_INSERT_SQL, turnValues,
   LEDGER_INSERT_SQL, ledgerValues,
 } from "./usage-schema.js";
+import { rebuildSummaryAllTx } from "./usage-summary.js";
 
 // 归档每处理这么多条有效记录提交一次，让 WAL 与待定工作保持有界。
 const ARCHIVE_BATCH = 5000;
@@ -83,6 +84,17 @@ export async function migrateLegacyStore({ legacyCacheFile, legacyArchiveFile, t
 
     writeMeta(db, "migration_pending", 1);
     if (archiveUpdatedAt) writeMeta(db, "archive_updated_at", archiveUpdatedAt);
+
+    // 迁移直接写原始表，绕过 usage-store 的 pending 标记；这里一次性全量重建汇总，
+    // 保证迁移完成后 usage_facts / traffic_daily 与 turns / ledger_entries 一致。
+    db.exec("BEGIN");
+    try {
+      rebuildSummaryAllTx(db);
+      db.exec("COMMIT");
+    } catch (e) {
+      try { db.exec("ROLLBACK"); } catch {}
+      throw e;
+    }
 
     // 干净关闭前把 WAL 收回主库：rename 的只有主文件，边车不能跟着漂。
     try { db.exec("PRAGMA wal_checkpoint(TRUNCATE)"); } catch {}
