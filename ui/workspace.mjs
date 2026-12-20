@@ -28,6 +28,8 @@ import { expandFromZero, collapseToZero } from "./collapse-anim.mjs";
 
 const PAGE_SIZE = 50;
 const POLL_INTERVAL_MS = 5000;
+// 看板重拉看“扫描写库”的标记，不能看实时流时间戳；兼容只带 updatedAt 的旧快照。
+const snapshotScanOf = (snapshot) => snapshot?.lastScan ?? snapshot?.updatedAt ?? null;
 // 五块视图的先后顺序：切页签时用它判断方向（往右的页签 = 内容往左滑）。
 const VIEW_ORDER = ["overview", "traffic", "balance", "details", "realtime"];
 
@@ -307,11 +309,15 @@ export class WorkspaceApp {
       if (this.loading || this.disposed) return;
       await this.loadSnapshot(false, { silent: true });
       if (Date.now() - (this.balanceFetchedAt || 0) > 60000) await this.loadBalances(true, { silent: true });
-      if (this.snapshot?.updatedAt !== this.lastDashboardScan) {
-        this.lastDashboardScan = this.snapshot?.updatedAt;
-        await this.loadDashboard(true, { silent: true });
-      }
+      await this.refreshDashboardForScanChange();
     }, POLL_INTERVAL_MS);
+  }
+
+  async refreshDashboardForScanChange() {
+    const scan = snapshotScanOf(this.snapshot);
+    if (scan === this.lastDashboardScan) return;
+    this.lastDashboardScan = scan;
+    await this.loadDashboard(true, { silent: true });
   }
 
   stopPolling() {
@@ -546,6 +552,8 @@ export class WorkspaceApp {
       this.loadBalances(force, { silent }),
       this.loadDsUsage(force, { silent }),
     ]);
+    // loadAll 已经把最新看板取回来了：把扫描基线对齐到同一拍，避免首次轮询再白拉一次。
+    this.lastDashboardScan = snapshotScanOf(this.snapshot);
   }
 
   // 首屏加载。runtime 的 HTTP 服务故意比数据扫描先就绪（免得大历史被当成启动失败），
@@ -562,6 +570,8 @@ export class WorkspaceApp {
     this.setLoading(1, { silent });
     try {
       this.snapshot = await this.api.getSnapshot({ mock: this.mock });
+      // 首次拿到快照时把基线落到它的 lastScan，后续轮询只在新扫描写库后重拉看板。
+      if (this.lastDashboardScan === undefined) this.lastDashboardScan = snapshotScanOf(this.snapshot);
       // 扫描未完成时后端会回 ready:false（不算错误），记下来让 initialLoad 继续重试
       if (this.snapshot && this.snapshot.ready === false) this.notReady = true;
       // 显示口径可能是在别的页面改的（设置页 / 另一张卡的显示设置）：引擎把它搭在快照上，

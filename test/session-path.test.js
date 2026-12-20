@@ -188,8 +188,75 @@ test("反查：没有 filePath 时仍按 sessionId 在缓存里找（老兜底�
   assert.ok(t, "文件名里含这个 UUID，应当命中");
   assert.equal(t.filePath, FP_A);
 
-  // 宿主那种 sess_xxx 形状在文件名里找不到，如实返回 null 退回全扫
+  // 宿主那种 sess_xxx 形状在文件名里找不到 → 现在交给 agentId 最近会话兜底；
+  // 这里缓存里没有可用的真实文件 → null。
   assert.equal(resolveSessionTarget(cache, { sessionId: "sess_0mvo0foho_f4954a9d2c8325bf97d0" }), null);
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// resolveSessionTarget：filePath/sessionId 都对不上时，按 agentId 挑最近唯一会话
+// ─────────────────────────────────────────────────────────────────────────────
+function recentFile(name, ageMs) {
+  const dir = path.join(ROOT, "hanako", "sessions");
+  fs.mkdirSync(dir, { recursive: true });
+  const fp = path.join(dir, name);
+  fs.writeFileSync(fp, "{}\n");
+  const t = (Date.now() - ageMs) / 1000;
+  fs.utimesSync(fp, t, t);
+  return fp;
+}
+const recentRow = (fp, extra = {}) => ({
+  agent: "hanako", type: "desktop", channelName: null, filePath: fp,
+  mtime: fs.existsSync(fp) ? fs.statSync(fp).mtimeMs : 0, ...extra,
+});
+
+test("反查兜底：无 filePath、sessionId 无交集时，按 agentId 选最近修改且唯一的会话文件", () => {
+  const older = recentFile("2026-11-01T00-00-00-000Z_older-recent.jsonl", 60_000);
+  const newer = recentFile("2026-11-01T00-01-00-000Z_newer-recent.jsonl", 10_000);
+  // 别的 agent / ledger / 更新但不存在的文件都不能抢走
+  const other = recentFile("2026-11-01T00-02-00-000Z_other-agent.jsonl", 1_000);
+  const missing = path.join(ROOT, "hanako", "sessions", "2026-11-01T00-03-00-000Z_gone.jsonl");
+  const cache = cacheWith({
+    a: recentRow(older),
+    b: recentRow(newer),
+    c: recentRow(other, { agent: "other" }),
+    d: recentRow(missing, { mtime: Date.now() }),
+    e: { agent: "hanako", type: "ledger", channel: null, filePath: newer, mtime: Date.now() },
+  });
+  const t = resolveSessionTarget(cache, { agentId: "hanako", sessionId: "sess_0mvo0foho_f4954a9d2c8325bf97d0" });
+  assert.ok(t, "应能按 agentId 兜底命中");
+  assert.equal(path.normalize(t.filePath), path.normalize(newer));
+  assert.equal(t.agentId, "hanako");
+  assert.equal(t.type, "desktop");
+  assert.equal(t.channelName, null);
+});
+
+test("反查兜底：没有 filePath 且 sessionId 刚好能匹配文件名时仍优先 sessionId 匹配（哪怕不是最新）", () => {
+  const older = recentFile("2026-11-01T00-04-00-000Z_01a16961-priority.jsonl", 120_000);
+  const newer = recentFile("2026-11-01T00-05-00-000Z_newest-other.jsonl", 1_000);
+  const cache = cacheWith({ a: recentRow(older), b: recentRow(newer) });
+  const t = resolveSessionTarget(cache, { agentId: "hanako", sessionId: "01a16961-priority" });
+  assert.equal(path.normalize(t.filePath), path.normalize(older), "文件名命中优先于最近会话兜底");
+});
+
+test("反查兜底：最新 mtime 并列、太旧、文件不存在或非会话类型 → null", () => {
+  const now = Date.now();
+  const same = new Date(now - 5_000);
+  const a = recentFile("2026-11-01T00-06-00-000Z_tie-a.jsonl", 10_000);
+  const b = recentFile("2026-11-01T00-07-00-000Z_tie-b.jsonl", 10_000);
+  fs.utimesSync(a, same, same);
+  fs.utimesSync(b, same, same);
+  const tieCache = cacheWith({ a: recentRow(a), b: recentRow(b) });
+  assert.equal(resolveSessionTarget(tieCache, { agentId: "hanako", sessionId: "sess_x" }), null, "并列不猜");
+
+  const old = recentFile("2026-11-01T00-08-00-000Z_too-old.jsonl", 6 * 60 * 1000);
+  assert.equal(resolveSessionTarget(cacheWith({ a: recentRow(old) }), { agentId: "hanako", sessionId: "sess_x" }), null, "太旧不猜");
+
+  const missing = path.join(ROOT, "hanako", "sessions", "2026-11-01T00-09-00-000Z_missing.jsonl");
+  assert.equal(resolveSessionTarget(cacheWith({ a: recentRow(missing, { mtime: Date.now() }) }), { agentId: "hanako", sessionId: "sess_x" }), null, "文件不在不猜");
+
+  const fresh = recentFile("2026-11-01T00-10-00-000Z_ledger-only.jsonl", 1_000);
+  assert.equal(resolveSessionTarget(cacheWith({ a: recentRow(fresh, { type: "ledger" }) }), { agentId: "hanako", sessionId: "sess_x" }), null, "ledger 不参与");
 });
 
 // ─────────────────────────────────────────────────────────────────────────────

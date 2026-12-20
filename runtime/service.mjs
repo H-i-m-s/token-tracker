@@ -126,12 +126,16 @@ function acceptUsage(entry) {
   const u = entry.usage;
   const total = v => typeof v === 'number' ? v : Number(v?.totalTokens) || 0;
   const id = entry.attribution?.agentId || 'unknown';
+  // 优先用宿主随条目给的 attribution.sessionPath（真实路径，且能避免同 agent 的
+  // 其它会话 context 覆盖 lastSessionPath）；没有时再退回 context 记下的最近路径。
+  const attrPath = entry.attribution?.sessionPath;
+  const noted = attrPath ? noteSessionPath(lastSessionPath, id, attrPath) : null;
+  const realPath = noted || recallSessionPath(lastSessionPath, id);
   const event = { type: 'token_usage', modelId: entry.model?.modelId, modelProvider: entry.model?.provider,
     usage: { input: total(u.input), output: total(u.output), totalTokens: u.totalTokens || total(u.input) + total(u.output), cacheRead: u.cache?.readTokens || 0, reasoningTokens: u.output?.reasoningTokens || 0, cost: u.costTotal ?? u.cost?.total ?? 0 } };
   // 曾经这里传的是 path.join(homeDir, 'agents', id, 'sessions', session)，拼出来是
   // sessions/sess_xxx —— 磁盘上从来没有这个文件。那个假路径除了让下游误以为「有路径」之外
   // 没有任何好处（引擎拿它去 stat 必然失败）。现在没有真路径就老实传 null。
-  const realPath = recallSessionPath(lastSessionPath, id);
   for (const fn of subscribers) fn(event, realPath);
   // 只扫这一个会话。filePath 优先（真实 .jsonl 路径，引擎一次分类就能定位），
   // sessionId 作为保留参数：引擎那边仍把它当兜底反查线索。

@@ -22,6 +22,12 @@ import { cachedFxRate } from "./services/fx-rate.js";
 const HOME = resolveHanaHome();
 const AGENTS = path.join(HOME, "agents");
 const SCAN_VERSION = 1; // 新库自己的扫描版本：不匹配就首次全量重建，与旧 CACHE_VERSION 无关
+// 单会话扫描的节流窗口；退回整轮全扫也有一个同长度的延迟兜底窗口。
+const SCAN_SESSION_THROTTLE_MS = 5000;
+const SCAN_FALLBACK_DELAY_MS = 5000;
+// 认不出目标时按 agentId 找最近修改会话的合理窗口。
+const RECENT_SESSION_WINDOW_MS = 5 * 60 * 1000;
+const RECENT_SESSION_TYPES = new Set(["desktop", "channel", "bridge", "background", "sub"]);
 // 旧存储文件：全量重扫成功后整体移进 legacy-storage-* 留底（存在才移，绝不删除）。
 const LEGACY_FILES = ["cache.sqlite", "cache.sqlite-wal", "cache.sqlite-shm", "usage-archive.jsonl"];
 
@@ -112,10 +118,33 @@ export default class TokenTrackerPlugin {
     // 补扫期间新来的继续进集合，直到清空。同一个会话在集合里只留一份。
     const pending = { sessions: new Map(), full: null };
     let scanning = null;
+    let fallbackFullTimer = null;
+    let scansDisposed = false;
+    // key -> { lastAt, timer, query, waiters[] }：同一目标 5 秒内只排一个 trailing 补扫。
+    const sessionThrottle = new Map();
+
+    function clearFallbackFullScan() {
+      if (!fallbackFullTimer) return;
+      clearTimeout(fallbackFullTimer);
+      fallbackFullTimer = null;
+    }
+
+    function scheduleFallbackFullScan() {
+      if (scansDisposed || fallbackFullTimer) return;
+      fallbackFullTimer = setTimeout(() => {
+        fallbackFullTimer = null;
+        if (scansDisposed) return;
+        if (!pending.full) pending.full = { force: false };
+        enqueueScans().catch((e) => log?.warn?.("[token-tracker] 兜底增量扫描失败：", e?.message || e));
+      }, SCAN_FALLBACK_DELAY_MS);
+      fallbackFullTimer.unref?.();
+    }
 
     async function drainScans() {
       while (pending.full || pending.sessions.size) {
         if (pending.full) {
+          // 显式 scan / fullScan 到了，及时取消已经排在后面的兜底 timer，不让它再多跑一轮。
+          clearFallbackFullScan();
           const force = pending.full.force;
           pending.full = null;
           // 全量/增量扫描整目录读过一遍，排着的单会话请求一并满足，不必再跑
@@ -145,7 +174,7 @@ export default class TokenTrackerPlugin {
         // 只有真的扫了那一个会话才记 session：退回全扫的那次会在下一圈记成 incr，记两行只会把
         // 「单会话路径怎么老是不命中」这个信号埋进噪声里。
         if (ok) recordScan("session", t0, cpu0);
-        if (!ok) { pending.full = { force: false }; continue; }
+        if (!ok) { scheduleFallbackFullScan(); continue; }
         shared.emitUpdated?.();
       }
     }
@@ -213,11 +242,69 @@ export default class TokenTrackerPlugin {
     };
     shared.fullScan = () => shared.scan(true);
     shared.scanSession = (query) => {
-      // 没有 sessionId 也没有 filePath 就没法定位，直接走增量全扫
-      if (!query?.sessionId && !query?.filePath) return shared.scan(false);
-      pending.sessions.set(`${query.agentId || ""}::${query.sessionId || query.filePath}`, query);
-      return enqueueScans();
+      // 连 agentId / sessionId / filePath 都没有就没法定位，直接走增量全扫；
+      // 只有 agentId 时仍可交给 resolveSessionTarget 的“该 agent 最近会话”兜底。
+      if (!query?.sessionId && !query?.filePath && !query?.agentId) return shared.scan(false);
+      const key = `${query.agentId || ""}::${query.sessionId || query.filePath || ""}`;
+      const now = Date.now();
+      const state = sessionThrottle.get(key);
+      if (!state || now - state.lastAt >= SCAN_SESSION_THROTTLE_MS) {
+        if (state) {
+          // 上一个窗口的 trailing timer 还没执行、但窗口已经过了：立即入队，旧 timer 不再补跑。
+          if (state.timer) clearTimeout(state.timer);
+          state.timer = null;
+          const waiters = state.waiters || [];
+          state.waiters = [];
+          state.query = null;
+          state.lastAt = now;
+          for (const resolve of waiters) resolve(false);
+        } else {
+          sessionThrottle.set(key, { lastAt: now, timer: null, query: null, waiters: [] });
+        }
+        pending.sessions.set(key, query);
+        return enqueueScans();
+      }
+      // 窗口内：不立刻入队，沿用同一个 trailing timer，到窗口结束时再入队；重复请求只替换最新 query。
+      state.query = query;
+      const wait = new Promise((resolve) => { state.waiters.push(resolve); });
+      if (!state.timer) {
+        const delay = Math.max(0, state.lastAt + SCAN_SESSION_THROTTLE_MS - now);
+        state.timer = setTimeout(() => {
+          const cur = sessionThrottle.get(key);
+          if (!cur) return;
+          cur.timer = null;
+          const q = cur.query;
+          cur.query = null;
+          cur.lastAt = Date.now();
+          const waiters = cur.waiters || [];
+          cur.waiters = [];
+          if (scansDisposed || !q) {
+            for (const resolve of waiters) resolve(false);
+            return;
+          }
+          pending.sessions.set(key, q);
+          const run = enqueueScans();
+          Promise.resolve(run).then(
+            () => { for (const resolve of waiters) resolve(true); },
+            (e) => {
+              for (const resolve of waiters) resolve(false);
+              log?.warn?.("[token-tracker] 单会话补扫失败：", e?.message || e);
+            },
+          );
+        }, delay);
+        state.timer.unref?.();
+      }
+      return wait;
     };
+    this.register(() => {
+      scansDisposed = true;
+      clearFallbackFullScan();
+      for (const state of sessionThrottle.values()) {
+        if (state.timer) clearTimeout(state.timer);
+        for (const resolve of state.waiters || []) resolve(false);
+      }
+      sessionThrottle.clear();
+    });
 
     // 新库自带扫描版本：首次启动 / 迁移未完成 / 版本升级 → 全量重建，否则增量。
     if (Number(store.getMeta("scan_version", 0)) !== SCAN_VERSION || migrationPendingAtBoot) {
@@ -855,6 +942,16 @@ function syncLedger(shared, log, full) {
   const info = ledgerSourceInfo(HOME, log);
   const prevKey = store.getMeta("ledger_key", null);
   if (!full && prevKey === info.key) return false;
+  const prevOrderRaw = store.getMeta("ledger_last_order", null);
+  const prevOrderNum = Number(prevOrderRaw);
+  const prevOrder = prevOrderRaw != null && Number.isFinite(prevOrderNum) && prevOrderNum >= 0
+    ? Math.floor(prevOrderNum)
+    : null;
+  // 只有同一个 sqlite 来源、上次的 order 还在、且库没有回退时才能只读新增行；
+  // 首次迁移 / 库被重置 / 强制全量都走全量读。
+  const incremental = info.kind === "sqlite" && prevOrder != null &&
+    info.maxOrder != null && info.maxOrder >= prevOrder;
+  const afterOrder = incremental ? prevOrder : null;
   let inserted = 0;
   const BATCH = 500;
   let batch = [];
@@ -863,14 +960,18 @@ function syncLedger(shared, log, full) {
     inserted += store.insertLedgerEntries(batch);
     batch = [];
   };
-  // 逐条读、攒批写：不构造全量数组，也不保留解析结果。
-  forEachLedgerEntry(HOME, (e) => {
+  // 逐条读、攒批写：不构造全量数组，也不保留解析结果；增量只读 entry_order > prevOrder。
+  const read = forEachLedgerEntry(HOME, (e) => {
     const row = ledgerEntryRow(e);
     if (!row) return;
     batch.push(row);
     if (batch.length >= BATCH) flush();
-  }, log);
+  }, log, { afterOrder });
   flush();
+  const finalOrder = read?.maxOrder != null
+    ? read.maxOrder
+    : (incremental ? prevOrder : (info.kind === "sqlite" ? (info.maxOrder ?? 0) : null));
+  store.setMeta("ledger_last_order", finalOrder);
   store.setMeta("ledger_key", info.key);
   if (inserted > 0) log?.info?.("[token-tracker] ledger_entries 新增 " + inserted + " 条");
   return inserted > 0;
@@ -882,6 +983,8 @@ async function scanAll(shared, log, force) {
   const store = shared.usageStore;
   const full = !!force;
   const touched = new Map(); // key -> { size, type }（本轮重写过）| null（摘掉的）
+  // 目录枚举中遇到的所有 key（包含没变化跳过的）：扫完后据此清理消失的文件，不再逐行 existsSync。
+  const seen = new Set();
 
   // 全量重建：清掉扫描产出的行与认领，legacy 行保留（等每个文件重扫时被 replaceSession 逐 key 覆盖；
   // 缺失文件的 legacy 统计继续留着）。
@@ -919,6 +1022,7 @@ async function scanAll(shared, log, force) {
       for (const fn of listJsonlFiles(dir)) {
         const fp = path.join(dir, fn);
         const key = `${agent}::${type}::${channel || ""}::${fn}`;
+        seen.add(key);
         if (!full) {
           let stat;
           try { stat = fs.statSync(fp); } catch { continue; }
@@ -935,7 +1039,7 @@ async function scanAll(shared, log, force) {
   // 消失的文件：只清扫描产出的行（legacy 行保留，缺失文件的旧统计不丢）。
   for (const row of store.listSessionFiles()) {
     if (row.origin !== "scan") continue;
-    if (!row.filePath || fs.existsSync(row.filePath)) continue;
+    if (seen.has(row.key)) continue;
     store.releaseClaims(row.key);
     store.deleteSession(row.key);
     touched.set(row.key, null);
@@ -1037,6 +1141,46 @@ function sessionRowsOf(cacheOrStore) {
   return null;
 }
 
+// 认不出 filePath / sessionId 时，按 agentId 找当前最可能正在写的会话文件。
+// 只保留仍存在、类型合法、mtime 在合理窗口内的文件；最新 mtime 必须唯一（并列不猜）。
+function resolveRecentSessionTarget(rows, agentId, now = Date.now()) {
+  if (typeof agentId !== "string" || !agentId) return null;
+  let best = null;
+  let bestMtime = -Infinity;
+  let tieCount = 0;
+  for (const row of rows || []) {
+    if (!row) continue;
+    const rowAgent = row.agent ?? row.agentId ?? "";
+    if (rowAgent !== agentId) continue;
+    if (!RECENT_SESSION_TYPES.has(row.type)) continue;
+    const fp = row.filePath;
+    if (typeof fp !== "string" || !fp) continue;
+    const base = path.basename(fp);
+    if (!base.endsWith(".jsonl") || base.includes(".repair.jsonl")) continue;
+    let mtime;
+    try {
+      const st = fs.statSync(fp);
+      if (!st.isFile()) continue;
+      mtime = st.mtimeMs;
+    } catch { continue; }
+    if (!Number.isFinite(mtime) || Math.abs(now - mtime) > RECENT_SESSION_WINDOW_MS) continue;
+    if (mtime > bestMtime) {
+      best = row;
+      bestMtime = mtime;
+      tieCount = 1;
+    } else if (mtime === bestMtime) {
+      tieCount += 1;
+    }
+  }
+  if (!best || tieCount !== 1) return null;
+  return {
+    filePath: path.normalize(best.filePath),
+    agentId: best.agent ?? best.agentId ?? agentId,
+    type: best.type,
+    channelName: sessionRowChannel(best),
+  };
+}
+
 /**
  * 从 sessionId 反查到会话文件。
  *
@@ -1052,7 +1196,11 @@ function sessionRowsOf(cacheOrStore) {
  * ── filePath 分支（优先级最高）──
  * 先按分类结果去会话登记里 O(1) 查那一行（键的拼法与 scanAll 一致，见 classifySessionPath），
  * 命中就用行里的元信息（最准，那本来就是 scanAll 按目录写的）；
- * 没命中（新会话第一次出现）就用分类结果。分类不出来就返回 null 退回全扫。
+ * 没命中（新会话第一次出现）就用分类结果。分类不出来则继续试 sessionId 兜底。
+ *
+ * ── 最近会话兜底（最低优先级）──
+ * filePath / sessionId 都对不上时，按 query.agentId 在这批登记行里找仍存在、类型合法、
+ * 实际 mtime 最近且唯一（且在 5 分钟窗口内）的会话文件；并列 / 太旧 / 缺失都返回 null。
  *
  * @param {{sessions?: object}|{listSessionFiles?: Function, getSessionFile?: Function}} cacheOrStore
  *        旧缓存对象（{sessions}）或新 usage store 句柄（或含 listSessionFiles 的对象）
@@ -1063,6 +1211,7 @@ export function resolveSessionTarget(cacheOrStore, query) {
   const hasOldSessions = !!(cacheOrStore?.sessions && typeof cacheOrStore.sessions === "object");
   const hasStore = typeof cacheOrStore?.listSessionFiles === "function" || typeof cacheOrStore?.getSessionFile === "function";
   if (!hasOldSessions && !hasStore) return null;
+  const rows = sessionRowsOf(cacheOrStore) || [];
 
   // 一）真实文件路径：最高优先级，也最便宜（不遍历全量会话）
   const rawFp = query?.filePath;
@@ -1070,39 +1219,45 @@ export function resolveSessionTarget(cacheOrStore, query) {
     // 归一在最前面：宿主给的是正斜杠（C:/Users/...），scanAll 写进登记的是反斜杠。
     const fp = path.normalize(rawFp);
     const cls = classifySessionPath(fp);
-    if (!cls) return null; // 推不出来就认输，别猜
-    // 键的拼法与 sessionDirsForAgent / scanOneFile 一致，所以这是一次直接命中
-    const key = `${cls.agentId}::${cls.type}::${cls.channelName || ""}::${path.basename(fp)}`;
-    const row = lookupSessionRow(cacheOrStore, key);
-    // 两边都过 normalize：登记里可能还留着上一版写过的正斜杠路径
-    if (row && row.type !== "ledger" && row.filePath && path.normalize(row.filePath) === fp) {
-      return { filePath: fp, agentId: row.agent, type: row.type, channelName: sessionRowChannel(row) };
+    if (cls) {
+      // 键的拼法与 sessionDirsForAgent / scanOneFile 一致，所以这是一次直接命中
+      const key = `${cls.agentId}::${cls.type}::${cls.channelName || ""}::${path.basename(fp)}`;
+      const row = lookupSessionRow(cacheOrStore, key);
+      // 两边都过 normalize：登记里可能还留着上一版写过的正斜杠路径
+      if (row && row.type !== "ledger" && row.filePath && path.normalize(row.filePath) === fp) {
+        return { filePath: fp, agentId: row.agent, type: row.type, channelName: sessionRowChannel(row) };
+      }
+      return { filePath: fp, agentId: cls.agentId, type: cls.type, channelName: cls.channelName };
     }
-    return { filePath: fp, agentId: cls.agentId, type: cls.type, channelName: cls.channelName };
+    // 分类失败时别停在这里：可能还带 sessionId，或可以由 agentId 兜底到最近会话。
   }
 
-  // 二）sessionId 兜底：老路径，原样保留
+  // 二）sessionId 兜底：老路径，原样保留；文件名匹配上的仍优先于最近会话兜底。
   const sessionId = query?.sessionId;
-  if (!sessionId || typeof sessionId !== "string") return null;
-  const wantAgent = query.agentId || null;
-  const rows = sessionRowsOf(cacheOrStore) || [];
+  if (sessionId && typeof sessionId === "string") {
+    const wantAgent = query.agentId || null;
+    const pick = (onlyAgent) => {
+      let hit = null;
+      for (const rec of rows) {
+        const fp = rec?.filePath;
+        if (!fp) continue;
+        if (onlyAgent && rec.agent !== onlyAgent) continue;
+        if (!path.basename(fp).includes(sessionId)) continue;
+        if (hit) return undefined; // 不唯一：宁可整轮，也不猜错一个
+        hit = rec;
+      }
+      return hit;
+    };
+    const preferred = wantAgent ? pick(wantAgent) : null;
+    if (preferred === undefined) return null;
+    const hit = preferred || pick(null);
+    if (hit === undefined) return null;
+    if (hit) return { filePath: hit.filePath, agentId: hit.agent, type: hit.type, channelName: sessionRowChannel(hit) };
+  }
 
-  const pick = (onlyAgent) => {
-    let hit = null;
-    for (const rec of rows) {
-      const fp = rec?.filePath;
-      if (!fp) continue;
-      if (onlyAgent && rec.agent !== onlyAgent) continue;
-      if (!path.basename(fp).includes(sessionId)) continue;
-      if (hit) return null; // 不唯一
-      hit = rec;
-    }
-    return hit;
-  };
-
-  const hit = (wantAgent ? pick(wantAgent) : null) || pick(null);
-  if (!hit) return null;
-  return { filePath: hit.filePath, agentId: hit.agent, type: hit.type, channelName: sessionRowChannel(hit) };
+  // 三）按 agentId 找最近修改且唯一的会话文件：宿主 attribution 的 sessionId 与文件名无交集、
+  // context 路径又缺失/被同 agent 的其它会话覆盖时，仍能落到该会话。
+  return resolveRecentSessionTarget(rows, query?.agentId);
 }
 
 /**

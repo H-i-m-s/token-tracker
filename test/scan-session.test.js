@@ -114,16 +114,52 @@ test("单会话扫描走的是单文件路径：别的会话没改也照样不�
   }
 });
 
-test("反查不到 sessionId 时退回全量扫描，不能漏", async () => {
+test("反查不到 sessionId 时：按 agentId 最近唯一的会话兜底，不退回整轮增量", async () => {
   const { shared, disposers } = await boot();
   try {
     const beforeB = rowOf(shared, FILE_B).mtime;
     write(FILE_B, 424, 80);
 
-    // 一个根本不存在的 sessionId：反查必然落空
+    // 宿主那种 sess_xxx 与文件名毫无交集；此时应凭 agentId 选中刚改过、最新的 B。
     await shared.scanSession({ agentId: "hanako", sessionId: "ffffffff-0000-0000-0000-000000000000" });
-    assert.notEqual(rowOf(shared, FILE_B).mtime, beforeB, "兜底全扫应该把改过的 B 捞到");
+    assert.notEqual(rowOf(shared, FILE_B).mtime, beforeB, "最近会话兜底应把改过的 B 捞到");
     assert.equal(totalOf(shared, FILE_B), 434);
+  } finally {
+    for (const fn of disposers.reverse()) { try { fn(); } catch {} }
+  }
+});
+
+test("无 filePath 且 sessionId 无交集：按 agentId 唯一最近会话命中单会话，别的会话不动", async () => {
+  const agent = "recent-agent";
+  const dir = path.join(home, "agents", agent, "sessions");
+  fs.mkdirSync(dir, { recursive: true });
+  const fnA = "2026-11-01T00-00-00-000Z_01a16961-recent-a.jsonl";
+  const fnB = "2026-11-01T00-01-00-000Z_01a16961-recent-b.jsonl";
+  const fpA = path.join(dir, fnA);
+  const fpB = path.join(dir, fnB);
+  fs.writeFileSync(fpA, content(100));
+  fs.writeFileSync(fpB, content(200));
+  const old = new Date(Date.now() - 60_000);
+  fs.utimesSync(fpA, old, old);
+  fs.utimesSync(fpB, old, old);
+
+  const { shared, disposers } = await boot();
+  try {
+    const keyA = `${agent}::desktop::::${fnA}`;
+    const keyB = `${agent}::desktop::::${fnB}`;
+    assert.ok(shared.usageStore.getSessionFile(keyA), "首轮应登记 A");
+    const beforeB = shared.usageStore.getSessionFile(keyB).mtime;
+
+    // 改 A（内容 + 真实 mtime 最新），B 不动
+    fs.writeFileSync(fpA, content(555));
+    const fresh = new Date(Date.now() - 1_000);
+    fs.utimesSync(fpA, fresh, fresh);
+
+    await shared.scanSession({ agentId: agent, sessionId: "sess_0mvo0foho_f4954a9d2c8325bf97d0" });
+    const db = shared.usageStore.open();
+    const totalA = Number(db.prepare("SELECT COALESCE(SUM(total), 0) AS n FROM turns WHERE session_key = ?").get(keyA).n);
+    assert.equal(totalA, 565, "A 被单会话扫到新内容（555 + 10）");
+    assert.equal(shared.usageStore.getSessionFile(keyB).mtime, beforeB, "B 没被碰");
   } finally {
     for (const fn of disposers.reverse()) { try { fn(); } catch {} }
   }

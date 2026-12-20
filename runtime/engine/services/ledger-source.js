@@ -39,8 +39,9 @@ function sqliteKeyOf(sqlitePath) {
 }
 
 /**
- * 当前账本来源与指纹（只 stat，不读内容、不常驻）。
- * @returns {{kind: "sqlite"|"json"|"none", sourcePath: string, key: string}}
+ * 当前账本来源与指纹（不读 entry_json、不常驻）。sqlite 额外给出 MAX(entry_order)，
+ * 让同步方能增量读取新追加的条目；MAX 走主键索引，不扫全表。
+ * @returns {{kind: "sqlite"|"json"|"none", sourcePath: string, key: string, maxOrder: number|null}}
  */
 export function ledgerSourceInfo(homeDir, log = () => {}) {
   const sqlitePath = sqliteSourcePath(homeDir);
@@ -48,56 +49,102 @@ export function ledgerSourceInfo(homeDir, log = () => {}) {
   const Driver = loadSqliteDriver();
   if (Driver && fs.existsSync(sqlitePath)) {
     try {
-      return { kind: "sqlite", sourcePath: sqlitePath, key: sqliteKeyOf(sqlitePath) };
+      const key = sqliteKeyOf(sqlitePath);
+      // 指纹保持原样（只 stat 主库与 WAL）；maxOrder 只做一条聚合查询，不读 entry_json。
+      let maxOrder = 0;
+      const db = new Driver(sqlitePath, { readOnly: true });
+      try {
+        const row = db.prepare("SELECT MAX(entry_order) AS m FROM usage_entries").get();
+        const n = Number(row?.m);
+        if (Number.isFinite(n) && n > 0) maxOrder = Math.floor(n);
+      } finally {
+        try { db.close(); } catch {}
+      }
+      return { kind: "sqlite", sourcePath: sqlitePath, key, maxOrder };
     } catch (e) {
       log?.warn?.("[token-tracker] 账本 sqlite 读取失败，退回 json：", e?.code || "", e?.message || e);
     }
   }
   try {
-    if (!fs.existsSync(jsonPath)) return { kind: "none", sourcePath: jsonPath, key: "json:missing" };
+    if (!fs.existsSync(jsonPath)) return { kind: "none", sourcePath: jsonPath, key: "json:missing", maxOrder: null };
     const st = fs.statSync(jsonPath);
-    return { kind: "json", sourcePath: jsonPath, key: `json:${st.mtimeMs}:${st.size}` };
+    return { kind: "json", sourcePath: jsonPath, key: `json:${st.mtimeMs}:${st.size}`, maxOrder: null };
   } catch (e) {
     log?.warn?.("[token-tracker] 账本 json 读取失败：", e?.code || "", e?.message || e);
-    return { kind: "none", sourcePath: jsonPath, key: "json:error" };
+    return { kind: "none", sourcePath: jsonPath, key: "json:error", maxOrder: null };
   }
 }
 
 /**
  * 逐条读取并回调解析后的账本 entry，不保留数组、不当缓存（关闭连接即释放）。
- * sqlite：prepare(...).iterate() 逐行 JSON.parse，坏行跳过；
- * json：只作为没有 sqlite 时的旧分支，整份读一遍（宿主早已不用它）。
- * 异常按旧逻辑 warn 后返回，不抛。
- * @returns {number} 成功回调的条数
+ * sqlite：prepare(...).iterate() 逐行 JSON.parse，坏行跳过；可传 options.afterOrder
+ * 只读 entry_order > afterOrder 的新行（增量同步用）。json：只作为没有 sqlite 时的旧分支，
+ * 整份读一遍（宿主早已不用它）。异常按旧逻辑 warn 后返回，不抛。
+ *
+ * 兼容旧调用：不传 options 时返回交付条数（number）。传 options 时返回
+ * { count, maxOrder }，maxOrder 为实际读到的最大 entry_order；sqlite 全量空表为 0，
+ * 增量没读到行或退回 json 时为 null。
+ * @param {string} homeDir
+ * @param {(entry: any) => void} cb
+ * @param {object|Function} [log]
+ * @param {{ afterOrder?: number|null }} [options]
+ * @returns {number|{count: number, maxOrder: number|null}}
  */
-export function forEachLedgerEntry(homeDir, cb, log = () => {}) {
-  if (typeof cb !== "function") return 0;
+export function forEachLedgerEntry(homeDir, cb, log = () => {}, options = null) {
+  // 允许 (homeDir, cb, options) / (homeDir, cb, log, options) 两种写法。
+  if (typeof log !== "function" && log && typeof log === "object" &&
+      (Object.prototype.hasOwnProperty.call(log, "afterOrder") || Object.prototype.hasOwnProperty.call(log, "withMeta")) &&
+      options == null) {
+    options = log;
+    log = () => {};
+  }
+  const wantMeta = options != null;
+  const result = { count: 0, maxOrder: null };
+  if (typeof cb !== "function") return wantMeta ? result : 0;
+  const afterOrderRaw = options && options.afterOrder != null ? Number(options.afterOrder) : null;
+  const afterOrder = afterOrderRaw != null && Number.isFinite(afterOrderRaw) && afterOrderRaw >= 0
+    ? Math.floor(afterOrderRaw)
+    : null;
   const sqlitePath = sqliteSourcePath(homeDir);
   const jsonPath = jsonSourcePath(homeDir);
   const Driver = loadSqliteDriver();
   if (Driver && fs.existsSync(sqlitePath)) {
     let db = null;
     let delivered = 0;
+    let seenMax = afterOrder == null ? 0 : null;
     try {
       db = new Driver(sqlitePath, { readOnly: true });
-      for (const row of db.prepare("SELECT entry_json FROM usage_entries ORDER BY entry_order").iterate()) {
+      const sql = afterOrder == null
+        ? "SELECT entry_order, entry_json FROM usage_entries ORDER BY entry_order"
+        : "SELECT entry_order, entry_json FROM usage_entries WHERE entry_order > ? ORDER BY entry_order";
+      const st = db.prepare(sql);
+      const rows = afterOrder == null ? st.iterate() : st.iterate(afterOrder);
+      for (const row of rows) {
+        const order = Number(row.entry_order);
+        if (Number.isFinite(order) && (seenMax == null || order > seenMax)) seenMax = order;
         let e;
         try { e = JSON.parse(row.entry_json); } catch { continue; }
         if (!e) continue;
         cb(e);
         delivered += 1;
       }
-      return delivered;
+      result.count = delivered;
+      result.maxOrder = seenMax;
+      return wantMeta ? result : delivered;
     } catch (e) {
       log?.warn?.("[token-tracker] 账本 sqlite 读取失败，退回 json：", e?.code || "", e?.message || e);
-      if (delivered > 0) return delivered; // 已经逐条交出去了，不再走 json 重复一遍
+      if (delivered > 0) {
+        result.count = delivered;
+        result.maxOrder = seenMax;
+        return wantMeta ? result : delivered; // 已经逐条交出去了，不再走 json 重复一遍
+      }
     } finally {
       try { db?.close(); } catch {}
     }
   }
   // 退回 json（老版本宿主，或 sqlite 驱动不可用）
   try {
-    if (!fs.existsSync(jsonPath)) return 0;
+    if (!fs.existsSync(jsonPath)) return wantMeta ? result : 0;
     const data = JSON.parse(fs.readFileSync(jsonPath, "utf8"));
     const entries = Array.isArray(data?.entries) ? data.entries : [];
     let delivered = 0;
@@ -106,10 +153,12 @@ export function forEachLedgerEntry(homeDir, cb, log = () => {}) {
       cb(e);
       delivered += 1;
     }
-    return delivered;
+    result.count = delivered;
+    result.maxOrder = null;
+    return wantMeta ? result : delivered;
   } catch (e) {
     log?.warn?.("[token-tracker] 账本 json 读取失败：", e?.code || "", e?.message || e);
-    return 0;
+    return wantMeta ? result : 0;
   }
 }
 
