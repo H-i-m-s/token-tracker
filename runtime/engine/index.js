@@ -14,7 +14,7 @@ import { buildDetailsCSV } from "./services/details-csv.js";
 import { openDsUsageStore } from "./services/ds-usage-store.js";
 import { createDsUsageService } from "./services/ds-usage-service.js";
 import { diagnosePartitions } from "./services/ds-token-source.js";
-import { loadLedger } from "./services/ledger-source.js";
+import { ledgerSourceInfo, forEachLedgerEntry } from "./services/ledger-source.js";
 import { openScanLogStore, summarizeTouched, SLOW_SCAN_MS, SCAN_LOG_RETAIN_DAYS } from "./services/scan-log-store.js";
 import { hitRatePercentText } from "./services/hit-rate.js";
 import { cachedFxRate } from "./services/fx-rate.js";
@@ -852,16 +852,26 @@ function ledgerEntryRow(e) {
 
 function syncLedger(shared, log, full) {
   const store = shared.usageStore;
-  const ledger = loadLedger(HOME, log);
+  const info = ledgerSourceInfo(HOME, log);
   const prevKey = store.getMeta("ledger_key", null);
-  if (!full && prevKey === ledger.key) return false;
-  const rows = [];
-  for (const e of ledger.entries || []) {
+  if (!full && prevKey === info.key) return false;
+  let inserted = 0;
+  const BATCH = 500;
+  let batch = [];
+  const flush = () => {
+    if (!batch.length) return;
+    inserted += store.insertLedgerEntries(batch);
+    batch = [];
+  };
+  // 逐条读、攒批写：不构造全量数组，也不保留解析结果。
+  forEachLedgerEntry(HOME, (e) => {
     const row = ledgerEntryRow(e);
-    if (row) rows.push(row);
-  }
-  const inserted = store.insertLedgerEntries(rows);
-  store.setMeta("ledger_key", ledger.key);
+    if (!row) return;
+    batch.push(row);
+    if (batch.length >= BATCH) flush();
+  }, log);
+  flush();
+  store.setMeta("ledger_key", info.key);
   if (inserted > 0) log?.info?.("[token-tracker] ledger_entries 新增 " + inserted + " 条");
   return inserted > 0;
 }

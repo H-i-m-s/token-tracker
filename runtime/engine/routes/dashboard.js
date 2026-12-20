@@ -5,7 +5,7 @@ import { readTurnCalls } from "../services/turn-calls.js";
 // 新存储层（usage.sqlite）的查询入口：cache.usageStore 存在时，看板各数据入口走这里；
 // 不存在时保留下面原有的 sessions 内存路径（旧测试与旧缓存仍走那条）。
 import { buildUsageReport, buildUsageDetails, readTurnCallsFromStore } from "../services/usage-report.js";
-import { loadLedger } from "../services/ledger-source.js";
+import { forEachLedgerEntry } from "../services/ledger-source.js";
 import fs from "node:fs";
 import path from "node:path";
 import https from "node:https";
@@ -364,11 +364,11 @@ export default function (app, ctx) {
                 // 兜底：账本里最早的 opencode-go 记录（usage 缓存/账单明细为空时仍可给出订阅起点）
                 if (!subStart) {
                   try {
-                    for (const le of loadLedger(resolveHanaHome()).entries) {
-                      if (!le.model || le.model.provider !== "opencode-go") continue;
+                    forEachLedgerEntry(HOME, (le) => {
+                      if (!le.model || le.model.provider !== "opencode-go") return;
                       const t2 = new Date(le.startedAt || "").getTime();
                       if (t2 > 0 && (!subStart || t2 < subStart)) subStart = t2;
-                    }
+                    }, ctx?.log);
                   } catch {}
                 }
                 if (subStart) { entry._ogSubStart = subStart; entry._ogSubEnd = subStart + 30 * 86400000; }
@@ -418,14 +418,14 @@ export default function (app, ctx) {
                 // ledger 实测 token（含 cache，明细接口不含 cache）→ 每 token 成本
                 const ogLedgerTok = {};
                 try {
-                  for (const le of loadLedger(resolveHanaHome()).entries) {
-                    if (!le.model || le.model.provider !== "opencode-go") continue;
+                  forEachLedgerEntry(HOME, (le) => {
+                    if (!le.model || le.model.provider !== "opencode-go") return;
                     const mid = le.model.id || le.model.modelId || "";
-                    if (!mid) continue;
+                    if (!mid) return;
                     const lu = le.usage || {};
                     const ti = (lu.input && lu.input.totalTokens) || 0, to = (lu.output && lu.output.totalTokens) || 0, tc = (lu.cache && lu.cache.readTokens) || 0;
                     ogLedgerTok[mid] = (ogLedgerTok[mid] || 0) + ti + to + tc;
-                  }
+                  }, ctx?.log);
                 } catch {}
                 const remainEst = ogCostTotal > 0 && ogRemainUsd > 0 ? Object.values(ogAgg).map(a => {
                   const share = a.cost / ogCostTotal;
@@ -1579,8 +1579,7 @@ loadOgCalibration();
 // 从账本汇总 opencode-go 各窗口消耗，按官方价估算美元（来源见 services/ledger-source.js）
 function estimateOpenCodeGoUsage() {
   try {
-    const entries = loadLedger(resolveHanaHome()).entries;
-    if (!entries.length) return null;
+    let entryCount = 0;
     const now = new Date();
     const startOfDay = new Date(now.getFullYear(), now.getMonth(), now.getDate());
     const dow = (now.getDay() + 6) % 7; // 周一 = 0
@@ -1589,16 +1588,18 @@ function estimateOpenCodeGoUsage() {
     const startOfMonth = new Date(now.getFullYear(), now.getMonth(), 1);
     const acc = { rolling: { i: 0, o: 0, c: 0 }, weekly: { i: 0, o: 0, c: 0 }, monthly: { i: 0, o: 0, c: 0 } };
     const fiveH = now.getTime() - 5 * 3600 * 1000;
-    for (const e of entries) {
-      if (!e.model || e.model.provider !== "opencode-go") continue;
+    forEachLedgerEntry(HOME, (e) => {
+      entryCount += 1;
+      if (!e.model || e.model.provider !== "opencode-go") return;
       const t = new Date(e.startedAt);
-      if (isNaN(t.getTime())) continue;
+      if (isNaN(t.getTime())) return;
       const u = e.usage || {};
       const i = u.input?.totalTokens || 0, o = u.output?.totalTokens || 0, c = u.cache?.readTokens || 0;
       if (t.getTime() >= fiveH) { acc.rolling.i += i; acc.rolling.o += o; acc.rolling.c += c; }
       if (t >= startOfWeek) { acc.weekly.i += i; acc.weekly.o += o; acc.weekly.c += c; }
       if (t >= startOfMonth) { acc.monthly.i += i; acc.monthly.o += o; acc.monthly.c += c; }
-    }
+    });
+    if (!entryCount) return null;
     const p = OPENCODE_GO_PRICING;
     const usdOf = (s) => (s.i * p.inputPerM + s.o * p.outputPerM + s.c * p.cachePerM) / 1e6 * ogCalibRatio;
     // 估算窗口重置时间（自然周期）：周窗口 → 下周一 00:00，月窗口 → 下月 1 日 00:00；5 小时滚动窗口无固定起点，交给前端显示"估算"
