@@ -47,18 +47,44 @@ const RECENT_SESSION_TYPES = new Set(["desktop", "channel", "bridge", "backgroun
 const LEGACY_FILES = ["cache.sqlite", "cache.sqlite-wal", "cache.sqlite-shm", "usage-archive.jsonl"];
 
 // ─── 单会话续扫状态持久化（usage.sqlite meta）───
-// 只在正常卸载时写入；启动加载后立即从 meta 消费掉：进程异常崩溃时没有状态就退回全量，
-// 不会拿旧偏移对着已提交的新行重放。键固定前缀，值 gzip+base64 压缩后的 JSON。
+// 每次成功扫描提交时在同一个 SQLite 事务里写入受影响会话的状态（键固定前缀，值 gzip+base64）；
+// 启动恢复时保留有效 meta（连续无扫描重载不丢状态），只清理损坏/不匹配/超出缓存上限的行。
+// wrapper 里的 row marker 记录同一事务提交后的 session_files 现状；DB 已推进而 meta 落后时会拒绝恢复。
 const SCAN_STATE_META_PREFIX = "scan_state:";
-const SCAN_STATE_META_VERSION = 1;
+const SCAN_STATE_META_VERSION = 2;
 const SCAN_STATE_GUNZIP_LIMIT = 64 * 1024 * 1024;
 
-function encodeScanStateMeta(state) {
+function scanStateRowMarker(row) {
+  if (!row || typeof row !== "object") return null;
+  const mtime = Number(row.mtime);
+  const size = Number(row.size);
+  const messageCount = Number(row.messageCount);
+  const assistantCount = Number(row.assistantCount);
+  if (typeof row.updatedAt !== "string" || !row.updatedAt) return null;
+  if (!Number.isFinite(mtime) || !Number.isFinite(size)
+    || !Number.isFinite(messageCount) || !Number.isFinite(assistantCount)) return null;
+  return { updatedAt: row.updatedAt, size, mtime, messageCount, assistantCount };
+}
+
+function scanStateMarkerMatches(row, marker) {
+  const current = scanStateRowMarker(row);
+  if (!current || !marker || typeof marker !== "object") return false;
+  return marker.updatedAt === current.updatedAt
+    && marker.size === current.size
+    && marker.mtime === current.mtime
+    && marker.messageCount === current.messageCount
+    && marker.assistantCount === current.assistantCount;
+}
+
+function encodeScanStateMeta(state, row) {
+  const marker = scanStateRowMarker(row);
+  if (!marker) throw new Error("缺少会话登记行，无法生成状态标记");
   const json = JSON.stringify(serializeScanState(state));
   const gz = zlib.gzipSync(Buffer.from(json, "utf8"), { level: 6 });
   return {
     v: SCAN_STATE_META_VERSION,
     savedAt: Date.now(),
+    row: marker,
     gz: gz.toString("base64"),
   };
 }
@@ -68,10 +94,15 @@ function decodeScanStateMeta(rawValue) {
     const wrap = JSON.parse(rawValue);
     if (!wrap || typeof wrap !== "object" || wrap.v !== SCAN_STATE_META_VERSION) return null;
     if (typeof wrap.gz !== "string" || !Number.isFinite(Number(wrap.savedAt))) return null;
+    const marker = wrap.row;
+    if (!marker || typeof marker !== "object" || Array.isArray(marker)) return null;
+    if (typeof marker.updatedAt !== "string" || !marker.updatedAt) return null;
+    if (!Number.isFinite(marker.size) || !Number.isFinite(marker.mtime)
+      || !Number.isFinite(marker.messageCount) || !Number.isFinite(marker.assistantCount)) return null;
     const json = zlib.gunzipSync(Buffer.from(wrap.gz, "base64"), { maxOutputLength: SCAN_STATE_GUNZIP_LIMIT }).toString("utf8");
     const state = restoreScanState(JSON.parse(json));
     if (!state) return null;
-    return { state, savedAt: Number(wrap.savedAt) };
+    return { state, savedAt: Number(wrap.savedAt), marker };
   } catch {
     return null;
   }
@@ -101,7 +132,10 @@ function clearPersistedScanStates(store, log) {
   }
 }
 
-function createPersistentScanStateCache(base, store, log) {
+function createPersistentScanStateCache(limit, store, log) {
+  const base = createSessionScanCache(limit, {
+    onEvict(key) { deletePersistedScanState(store, key, log); },
+  });
   return {
     limit: base.limit,
     get(key) { return base.get(key); },
@@ -121,6 +155,22 @@ function createPersistentScanStateCache(base, store, log) {
   };
 }
 
+// 必须在扫描的数据事务内调用：此时 cache 已推进、session_files 行已落库，meta 与数据一起提交/回滚。
+function writeScanStateMetaForKey(store, cache, key, log) {
+  if (!store || !cache) return false;
+  try {
+    const state = cache.get(key);
+    if (!state) return false;
+    const row = store.getSessionFile(key);
+    if (!row) return false;
+    store.setMeta(SCAN_STATE_META_PREFIX + key, encodeScanStateMeta(state, row));
+    return true;
+  } catch (e) {
+    log?.warn?.("[token-tracker] 续扫状态保存失败（" + key + "）：", e?.message || e);
+    return false;
+  }
+}
+
 function restorePersistedScanStates(store, cache, log) {
   if (!store || !cache || typeof store.listMetaByPrefix !== "function" || typeof store.deleteMeta !== "function") return;
   let rows = [];
@@ -131,78 +181,49 @@ function restorePersistedScanStates(store, cache, log) {
     return;
   }
   const restored = [];
+  const staleMetaKeys = [];
   for (const row of rows) {
     const metaKey = String(row?.key ?? "");
     const key = metaKey.slice(SCAN_STATE_META_PREFIX.length);
+    let valid = false;
     try {
       const decoded = key ? decodeScanStateMeta(row?.value) : null;
       const state = decoded?.state;
-      if (!state || state.key !== key) continue;
-      if (`${state.agent}::${state.type}::${state.channel || ""}::${state.fileName}` !== key) continue;
-      if (path.basename(state.filePath) !== state.fileName) continue;
-      let fileOk = false;
-      try { fileOk = fs.statSync(state.filePath).isFile(); } catch { fileOk = false; }
-      if (!fileOk) continue;
-      const rowFile = store.getSessionFile(key);
-      if (!rowFile || !rowFile.filePath) continue;
-      if (path.normalize(rowFile.filePath) !== path.normalize(state.filePath)) continue;
-      restored.push({ key, state, savedAt: decoded.savedAt });
+      if (state && state.key === key
+        && `${state.agent}::${state.type}::${state.channel || ""}::${state.fileName}` === key
+        && path.basename(state.filePath) === state.fileName) {
+        let fileOk = false;
+        try { fileOk = fs.statSync(state.filePath).isFile(); } catch { fileOk = false; }
+        if (fileOk) {
+          const rowFile = store.getSessionFile(key);
+          if (rowFile && rowFile.filePath
+            && path.normalize(rowFile.filePath) === path.normalize(state.filePath)
+            && scanStateMarkerMatches(rowFile, decoded.marker)) {
+            restored.push({ key, state, savedAt: decoded.savedAt });
+            valid = true;
+          }
+        }
+      }
     } catch (e) {
       log?.warn?.("[token-tracker] 续扫状态校验失败（" + key + "）：", e?.message || e);
     }
+    if (!valid) staleMetaKeys.push(metaKey);
   }
   restored.sort((a, b) => b.savedAt - a.savedAt);
-  // 恢复前先把状态从 meta 消费掉：消费失败的不拿来续扫（避免 DB 推进后崩溃又重放旧偏移），
-  // 清理失败只 warn，不影响启动；下一次启动没有可用状态就退回全量。
-  const consumed = new Set();
-  for (const row of rows) {
-    try {
-      store.deleteMeta(row.key);
-      consumed.add(row.key);
-    } catch (e) {
-      log?.warn?.("[token-tracker] 续扫状态消费失败（" + row.key + "）：", e?.message || e);
-    }
-  }
   const limit = Number(cache.limit) > 0 ? Math.floor(Number(cache.limit)) : 16;
   for (let i = 0; i < restored.length && i < limit; i += 1) {
-    if (!consumed.has(SCAN_STATE_META_PREFIX + restored[i].key)) continue;
     cache.set(restored[i].key, restored[i].state);
   }
-}
-
-function persistScanStates(store, cache, log) {
-  if (!store || !cache) return;
-  let keys = [];
-  try {
-    keys = cache.keys();
-  } catch (e) {
-    log?.warn?.("[token-tracker] 续扫状态列表读取失败：", e?.message || e);
-    return;
+  // 有效且在缓存上限内的 meta 保留（连续重载不丢状态）；损坏/不匹配/超额旧状态清理掉。
+  for (let i = limit; i < restored.length; i += 1) {
+    staleMetaKeys.push(SCAN_STATE_META_PREFIX + restored[i].key);
   }
-  const written = new Set();
-  for (const key of keys) {
-    const state = cache.get(key);
-    if (!state) continue;
-    const metaKey = SCAN_STATE_META_PREFIX + key;
+  for (const metaKey of staleMetaKeys) {
     try {
-      store.setMeta(metaKey, encodeScanStateMeta(state));
-      written.add(metaKey);
+      store.deleteMeta(metaKey);
     } catch (e) {
-      log?.warn?.("[token-tracker] 续扫状态保存失败（" + key + "）：", e?.message || e);
+      log?.warn?.("[token-tracker] 续扫状态清理失败（" + metaKey + "）：", e?.message || e);
     }
-  }
-  if (typeof store.listMetaByPrefix !== "function" || typeof store.deleteMeta !== "function") return;
-  try {
-    for (const row of store.listMetaByPrefix(SCAN_STATE_META_PREFIX)) {
-      if (written.has(row.key)) continue;
-      try {
-        store.deleteMeta(row.key);
-      } catch (e) {
-        log?.warn?.("[token-tracker] 续扫状态清理失败（" + row.key + "）：", e?.message || e);
-      }
-    }
-  } catch (e) {
-    log?.warn?.("[token-tracker] 续扫状态列表读取失败：", e?.message || e);
   }
 }
 
@@ -253,13 +274,11 @@ export default class TokenTrackerPlugin {
       realtimeSnapshot,
     };
     this.ctx._tokenCache = shared;
-    // 可续扫解析状态：只留最近 16 个会话的轻量元数据（进程内 LRU），正常卸载时落到 usage.sqlite meta。
-    const scanStateCache = createPersistentScanStateCache(createSessionScanCache(16), store, log);
+    // 可续扫解析状态：只留最近 16 个会话的轻量元数据（进程内 LRU），每次成功扫描提交时同步落 meta。
+    const scanStateCache = createPersistentScanStateCache(16, store, log);
     shared._sessionScanCache = scanStateCache;
     restorePersistedScanStates(store, scanStateCache, log);
-    // 保存必须在 store.close 之前；两者放在同一个清理回调里，不依赖注册顺序。
     this.register(() => {
-      try { persistScanStates(store, scanStateCache, log); } catch (e) { log?.warn?.("[token-tracker] 续扫状态保存失败：", e?.message || e); }
       try { scanStateCache.clearMemory(); } catch {}
       try { store.close(); } catch {}
     });
@@ -487,6 +506,9 @@ export default class TokenTrackerPlugin {
             }
             if (res.ok) {
               if (res.persisted) anyPersisted = true;
+              if (res.scanned && res.key) {
+                writeScanStateMetaForKey(store, shared._sessionScanCache, res.key, log);
+              }
               const payload = scanLogPayload("session", t0, cpu0, res.touched);
               if (payload) scanLogs.push(payload);
             }
@@ -1523,7 +1545,20 @@ async function scanAll(shared, log, force) {
           const prev = store.getSessionFile(key);
           if (prev && prev.mtime === stat.mtimeMs && prev.origin === "scan") continue;
         }
-        const res = scanOneFile(shared, log, { filePath: fp, fileName: fn, key, agent, type, channel });
+        let res;
+        try {
+          res = store.transaction(() => {
+            const r = scanOneFile(shared, log, { filePath: fp, fileName: fn, key, agent, type, channel });
+            if (r.status === "scanned" && shared._sessionScanCache) {
+              writeScanStateMetaForKey(store, shared._sessionScanCache, key, log);
+            }
+            return r;
+          });
+        } catch (e) {
+          // 外层提交失败时数据已回滚，内存偏移也必须退回缓存 miss，避免下次拿新偏移去增量。
+          if (shared._sessionScanCache) { try { shared._sessionScanCache.delete(key); } catch {} }
+          throw e;
+        }
         if (res.status === "scanned") touched.set(key, { size: res.size, type });
         else if (res.status === "read_failed") touched.set(key, null);
       }
@@ -1534,9 +1569,11 @@ async function scanAll(shared, log, force) {
   for (const row of store.listSessionFiles()) {
     if (row.origin !== "scan") continue;
     if (seen.has(row.key)) continue;
-    if (shared._sessionScanCache) shared._sessionScanCache.delete(row.key);
-    store.releaseClaims(row.key);
-    store.deleteSession(row.key);
+    store.transaction(() => {
+      if (shared._sessionScanCache) shared._sessionScanCache.delete(row.key);
+      store.releaseClaims(row.key);
+      store.deleteSession(row.key);
+    });
     touched.set(row.key, null);
   }
 
@@ -1802,13 +1839,15 @@ function scanOneSessionCore(shared, log, query) {
   else if (res.status === "unchanged") {
     // 只是 touch / mtime 变了或尾巴仍不完整：不写任何行，不推进 lastScan，也不记 touched。
     shared.ready = true;
-    return { ok: true, persisted: false, touched: null };
+    return { ok: true, persisted: false, touched: null, key, scanned: false };
   }
   shared.ready = true;
   return {
     ok: true,
     persisted: res.status !== "stat_failed",
     touched: Object.fromEntries(touched),
+    key,
+    scanned: res.status === "scanned",
   };
 }
 

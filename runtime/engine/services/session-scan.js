@@ -969,9 +969,19 @@ export function scanSessionIncremental({
 /**
  * 进程内会话续扫状态 LRU：按 key 存取，超过 limit 淘汰最久未用；销毁/全量重建时 clear。
  */
-export function createSessionScanCache(limit = SCAN_STATE_LIMIT) {
+export function createSessionScanCache(limit = SCAN_STATE_LIMIT, options = {}) {
   const max = Number.isFinite(Number(limit)) && Number(limit) > 0 ? Math.floor(Number(limit)) : SCAN_STATE_LIMIT;
+  const onEvict = typeof options?.onEvict === "function" ? options.onEvict : null;
   const map = new Map();
+  function evictOldest() {
+    while (map.size > max) {
+      const oldest = map.keys().next().value;
+      map.delete(oldest);
+      if (onEvict) {
+        try { onEvict(oldest); } catch {}
+      }
+    }
+  }
   return {
     limit: max,
     get(key) {
@@ -984,10 +994,7 @@ export function createSessionScanCache(limit = SCAN_STATE_LIMIT) {
     set(key, state) {
       if (map.has(key)) map.delete(key);
       map.set(key, state);
-      while (map.size > max) {
-        const oldest = map.keys().next().value;
-        map.delete(oldest);
-      }
+      evictOldest();
       return state;
     },
     delete(key) { return map.delete(key); },
