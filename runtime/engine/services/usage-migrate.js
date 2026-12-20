@@ -60,7 +60,7 @@ export async function migrateLegacyStore({ legacyCacheFile, legacyArchiveFile, t
   try {
     db = new DatabaseSync(tmp);
     configureDatabase(db);
-    applySchema(db); // 顺带写入 schema_version=2
+    applySchema(db); // 顺带写入当前 schema_version
 
     if (legacyCacheFile && fs.existsSync(legacyCacheFile)) {
       const before = { sessions: stats.sessions, turns: stats.turns, skipped: stats.skipped };
@@ -86,7 +86,7 @@ export async function migrateLegacyStore({ legacyCacheFile, legacyArchiveFile, t
     if (archiveUpdatedAt) writeMeta(db, "archive_updated_at", archiveUpdatedAt);
 
     // 迁移直接写原始表，绕过 usage-store 的 pending 标记；这里一次性全量重建汇总，
-    // 保证迁移完成后 usage_facts / traffic_daily 与 turns / ledger_entries 一致。
+    // 保证迁移完成后 usage_facts / traffic_daily / ledger_daily 与 turns / ledger_entries 一致。
     db.exec("BEGIN");
     try {
       rebuildSummaryAllTx(db);

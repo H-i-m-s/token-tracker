@@ -28,10 +28,6 @@ import { expandFromZero, collapseToZero } from "./collapse-anim.mjs";
 
 const PAGE_SIZE = 50;
 const POLL_INTERVAL_MS = 5000;
-// 自动看板重算的最小间隔：轮询每 5 秒看一次 lastScan，但扫描频繁时不跟着每拍重算。
-export const DASHBOARD_AUTO_REFRESH_MS = 30000;
-// 看板重拉看“扫描写库”的标记，不能看实时流时间戳；兼容只带 updatedAt 的旧快照。
-const snapshotScanOf = (snapshot) => snapshot?.lastScan ?? snapshot?.updatedAt ?? null;
 // 五块视图的先后顺序：切页签时用它判断方向（往右的页签 = 内容往左滑）。
 const VIEW_ORDER = ["overview", "traffic", "balance", "details", "realtime"];
 
@@ -234,8 +230,6 @@ export class WorkspaceApp {
     this.turnDetail = new Map();
 
     this.pollTimer = null;
-    this.lastDashboardScan = undefined;
-    this.lastDashboardLoadAt = 0;
     this.disposers = [];
     // 体检（只读）：切到体检那一页才取一次；载荷分解要重算一遍看板，所以再单独点一次才量。
     this.diagData = null;
@@ -300,10 +294,6 @@ export class WorkspaceApp {
     return off || (() => {});
   }
 
-  nowMs() {
-    return Date.now();
-  }
-
   startPolling() {
     this.stopPolling();
     if (!this.visible || this.disposed || !this.state.get().autoRefresh) return;
@@ -317,20 +307,7 @@ export class WorkspaceApp {
       if (this.loading || this.disposed) return;
       await this.loadSnapshot(false, { silent: true });
       if (Date.now() - (this.balanceFetchedAt || 0) > 60000) await this.loadBalances(true, { silent: true });
-      await this.refreshDashboardForScanChange();
     }, POLL_INTERVAL_MS);
-  }
-
-  async refreshDashboardForScanChange() {
-    if (this.visible === false || this.disposed) return;
-    const scan = snapshotScanOf(this.snapshot);
-    if (scan === this.lastDashboardScan) return;
-    const now = this.nowMs();
-    if (now - (this.lastDashboardLoadAt || 0) < DASHBOARD_AUTO_REFRESH_MS) return;
-    // 真正拉取前才推进扫描基线：等待窗口期间 lastDashboardScan 保持旧值，scan 再变也不会漏掉最新一次。
-    this.lastDashboardScan = scan;
-    this.lastDashboardLoadAt = now;
-    await this.loadDashboard(true, { silent: true });
   }
 
   stopPolling() {
@@ -565,8 +542,6 @@ export class WorkspaceApp {
       this.loadBalances(force, { silent }),
       this.loadDsUsage(force, { silent }),
     ]);
-    // loadAll 已经把最新看板取回来了：把扫描基线对齐到同一拍，避免首次轮询再白拉一次。
-    this.lastDashboardScan = snapshotScanOf(this.snapshot);
   }
 
   // 首屏加载。runtime 的 HTTP 服务故意比数据扫描先就绪（免得大历史被当成启动失败），
@@ -583,8 +558,6 @@ export class WorkspaceApp {
     this.setLoading(1, { silent });
     try {
       this.snapshot = await this.api.getSnapshot({ mock: this.mock });
-      // 首次拿到快照时把基线落到它的 lastScan，后续轮询只在新扫描写库后重拉看板。
-      if (this.lastDashboardScan === undefined) this.lastDashboardScan = snapshotScanOf(this.snapshot);
       // 扫描未完成时后端会回 ready:false（不算错误），记下来让 initialLoad 继续重试
       if (this.snapshot && this.snapshot.ready === false) this.notReady = true;
       // 显示口径可能是在别的页面改的（设置页 / 另一张卡的显示设置）：引擎把它搭在快照上，
@@ -616,8 +589,6 @@ export class WorkspaceApp {
 
   async loadDashboard(force = false, { silent = false, keepScroll = silent } = {}) {
     if (!force && this.dashboard) return;
-    // 显式加载（首屏 / 手动刷新 / 筛选变化 / loadAll）也算一次看板加载，重置自动刷新窗口。
-    this.lastDashboardLoadAt = this.nowMs();
     this.setLoading(1, { silent });
     const request = ++this.dashboardRequest;
     this.detailsRequest++;   // 作废还在路上的「只取明细」请求：它带回的可能是旧页旧排序

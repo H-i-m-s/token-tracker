@@ -400,7 +400,7 @@ test("新库：_buildDiagnostics 从 usage.sqlite 数表行数 / 分组账本 / 
   assert.equal(d.db.walBytes, fs.existsSync(file + "-wal") ? fs.statSync(file + "-wal").size : 0);
 
   assert.equal(d.store, "usage");
-  assert.deepEqual(d.cache, { version: 3, lastScan: "2026-12-19T01:00:00.000Z", ready: true });
+  assert.deepEqual(d.cache, { version: 4, lastScan: "2026-12-19T01:00:00.000Z", ready: true });
   assert.deepEqual(d.scanLog, { count: 0 }, "新库体检报扫描日志行数");
   assert.equal(d.persist, null, "新路 persist 给 null（旧持久化统计不属于新库）");
   assert.equal(d.payload, null, "不点「量一次」就不重算整份看板");

@@ -336,13 +336,14 @@ function report(store, extra = {}) {
   });
 }
 
-test("v2 → v3 升级：单事务建表回填、版本 3、失败整体回滚且不写 3", SKIP, () => {
+test("v2 → v3 升级：单事务建表回填、版本 4、失败整体回滚且不写 3", SKIP, () => {
   const { file, store } = seedFixture();
   store.close();
-  // 回到 v2 结构：删掉预聚合三表，版本号改回 2（真实数据保留在明细表）
+  // 回到 v2 结构：删掉预聚合表与 v4 账本小表，版本号改回 2（真实数据保留在明细表）
   {
     const db = new DatabaseSync(file);
-    db.exec("DROP TABLE usage_facts; DROP TABLE traffic_daily; DROP TABLE summary_pending;");
+    db.exec("DROP TRIGGER IF EXISTS ledger_daily_insert; DROP TRIGGER IF EXISTS ledger_daily_update_add; DROP TRIGGER IF EXISTS ledger_daily_update_remove; DROP TRIGGER IF EXISTS ledger_daily_delete;");
+    db.exec("DROP TABLE ledger_daily; DROP TABLE usage_facts; DROP TABLE traffic_daily; DROP TABLE summary_pending;");
     db.prepare("UPDATE meta SET value = ? WHERE key = 'schema_version'").run(JSON.stringify(2));
     db.close();
   }
@@ -352,8 +353,9 @@ test("v2 → v3 升级：单事务建表回填、版本 3、失败整体回滚�
   const migrated = openUsageStore({ DatabaseSync, file, log: cap });
   try {
     assert.equal(migrated.getSchemaVersion(), SCHEMA_VERSION);
-    assert.equal(migrated.getSchemaVersion(), 3);
+    assert.equal(migrated.getSchemaVersion(), 4);
     assert.ok(logs.some((l) => l.includes("schema 升级 2 → 3")), "升级要留日志");
+    assert.ok(logs.some((l) => l.includes("schema 升级 3 → 4")), "v2 库要顺序升到 v4");
     assert.equal(scalar(file, "SELECT COUNT(*) AS n FROM summary_pending"), 0, "回填后不残留 pending");
 
     const facts = allRows(file, "SELECT * FROM usage_facts ORDER BY day, hour, agent, bucket, model, provider");
@@ -379,6 +381,11 @@ test("v2 → v3 升级：单事务建表回填、版本 3、失败整体回滚�
     assert.equal(traffic.reduce((s, r) => s + r.up_text, 0), 250);
     assert.equal(traffic.reduce((s, r) => s + r.down_text, 0), 130);
     assert.equal(traffic.reduce((s, r) => s + r.up_image + r.down_media, 0), 22);
+
+    const ledgerDaily = allRows(file, "SELECT * FROM ledger_daily ORDER BY day, agent, kind, model, provider");
+    assert.equal(ledgerDaily.length, 4, "memory/utility 账本按 (day,agent,kind,model,provider) 回填四组");
+    assert.equal(ledgerDaily.reduce((s, r) => s + r.total, 0), 320, "只含 memory/utility 账本");
+    assert.ok(!ledgerDaily.some((r) => r.kind === "session"), "kind=session 不入 ledger_daily");
   } finally {
     migrated.close();
   }
@@ -396,7 +403,8 @@ test("v2 → v3 升级：单事务建表回填、版本 3、失败整体回滚�
     });
     s.close();
     const db = new DatabaseSync(failFile);
-    db.exec("DROP TABLE usage_facts; DROP TABLE traffic_daily; DROP TABLE summary_pending;");
+    db.exec("DROP TRIGGER IF EXISTS ledger_daily_insert; DROP TRIGGER IF EXISTS ledger_daily_update_add; DROP TRIGGER IF EXISTS ledger_daily_update_remove; DROP TRIGGER IF EXISTS ledger_daily_delete;");
+    db.exec("DROP TABLE ledger_daily; DROP TABLE usage_facts; DROP TABLE traffic_daily; DROP TABLE summary_pending;");
     db.prepare("UPDATE meta SET value = ? WHERE key = 'schema_version'").run(JSON.stringify(2));
     db.exec("CREATE TABLE usage_facts (day TEXT)"); // 占住名字但缺列，回填插入必失败
     db.close();
@@ -420,7 +428,7 @@ test("v2 → v3 升级：单事务建表回填、版本 3、失败整体回滚�
   }
   const fixed = openUsageStore({ DatabaseSync, file: failFile, log });
   try {
-    assert.equal(fixed.getSchemaVersion(), 3);
+    assert.equal(fixed.getSchemaVersion(), 4);
     assert.equal(scalar(failFile, "SELECT COUNT(*) AS n FROM usage_facts"), 1, "清障后重试回填成功");
     assert.equal(scalar(failFile, "SELECT total FROM usage_facts"), 10);
   } finally { fixed.close(); }
@@ -592,7 +600,7 @@ test("迁移路径也填充汇总：migrateLegacyStore 归档账本", SKIP, asyn
   assert.equal(res.migrated, true);
   const s = openUsageStore({ DatabaseSync, file: target, log });
   try {
-    assert.equal(s.getSchemaVersion(), 3);
+    assert.equal(s.getSchemaVersion(), 4);
     assert.equal(s.hasPendingSummary(), false);
     const facts = allRows(target, "SELECT * FROM usage_facts ORDER BY day, hour");
     assert.equal(facts.length, 2, "迁移后汇总已回填");
@@ -601,6 +609,11 @@ test("迁移路径也填充汇总：migrateLegacyStore 归档账本", SKIP, asyn
     assert.equal(facts[1].day, "2024-03-06");
     assert.equal(facts[1].hour, 10, "at 为空时用 endedAt 取 hour");
     assert.equal(scalar(target, "SELECT COUNT(*) AS n FROM traffic_daily"), 0, "只有账本没有流量");
+    const ledgerDaily = allRows(target, "SELECT * FROM ledger_daily ORDER BY day, kind");
+    assert.deepEqual(ledgerDaily.map((r) => [r.day, r.kind, r.total]), [
+      ["2024-03-05", "memory", 80],
+      ["2024-03-06", "utility", 5],
+    ], "迁移账本同步回填 ledger_daily；kind=session 不入表");
     const rep = report(s, { priceTable: {} });
     assert.equal(rep.summary.totalTokens, 85);
     assert.equal(rep.summary.totalLedger, 85);

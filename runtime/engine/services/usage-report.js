@@ -14,8 +14,11 @@
 //                      本模块的 summary / daily / hourly / heatmap / analytics / models / providers /
 //                      modelOptions / estimatedCost / assistantCount 全部直接读它，不再扫 calls / ledger。
 //   · traffic_daily    流量预聚合：源仅 turns，按 (day, agent, bucket, model, provider) 汇总四列流量。
+//   · ledger_daily     账本分组小表：只存 ledger_entries 的 memory/utility，按
+//                      (day, agent, kind, model, provider) 汇总 total；sessionCount 的账本组数
+//                      只读它（增量由触发器维护，usage-summary.js 负责重建/回填）。
 //   · calls / turns / ledger_entries
-//                      原始明细；明细列表、流量筛选口径、turnSize、sessionCount 仍用 turns（流量合计从
+//                      原始明细；明细列表、流量筛选口径、turnSize、sessionCount 的 turns 部分用 turns（流量合计从
 //                      traffic_daily 读）。calls 的 day/hour/type/agent/provider/model 与 token 分量为
 //                      usage_facts 的上游源口径（input 未命中输入原样，total 为该次调用总量）；账本一条算
 //                      一次 assistant；legacy turns 只给 calls 表里完全没有该 session_key 的会话，
@@ -209,6 +212,7 @@ function turnsWhere({ dayFrom, dayTo, F, withModel = true }) {
 }
 
 // 账本是否纳入：type 筛选非空时，只有包含 "ledger" 才纳入（否则返回 null，整块跳过）。
+// 这里的条件直接用在 ledger_daily 上（只存 memory/utility，字段名同 ledger_entries）。
 function ledgerWhere({ dayFrom, dayTo, F, withModel = true }) {
   if (F.type.length && !F.type.includes("ledger")) return null;
   const conds = [`l.kind IN ('${LEDGER_STAT_KINDS.join("','")}')`];
@@ -431,9 +435,9 @@ export function buildUsageReport({
   // 1) 事实层：直接读预聚合表 usage_facts（calls 合格行 + 无 calls 会话的 legacy turns + 账本
   //    memory/utility，已按 day × hour × agent × bucket × model × provider 汇总；hour=-1 表示无小时）。
   //    口径全部由 usage-summary.js 维护，这里不再扫 calls / ledger_entries 明细。
-  //    明细、流量筛选、turnSize、sessionCount 仍用原表。
-  const tw = turnsWhere({ dayFrom, dayTo, F }); // 明细 / 流量 / turnSize / sessionCount 用的 turns 筛选
-  const lw = ledgerWhere({ dayFrom, dayTo, F }); // sessionCount 的账本组数（type 排除 ledger 时为 null）
+  //    明细、流量筛选、turnSize 与 sessionCount 的 turns 部分仍用 turns；账本组数读 ledger_daily。
+  const tw = turnsWhere({ dayFrom, dayTo, F }); // 明细 / 流量 / turnSize / sessionCount 的 turns 筛选
+  const lw = ledgerWhere({ dayFrom, dayTo, F }); // sessionCount 的账本组数（读 ledger_daily；type 排除 ledger 时为 null）
   const fw = usageFactsWhere({ dayFrom, dayTo, F });
 
   // 合并成两张事实表：dayFacts（day 级，所有汇总的底）与 hourFacts（hour 有效的那些，hourly / 热图 / 分时价用）。
@@ -736,12 +740,13 @@ export function buildUsageReport({
 
   // sessionCount（工单约定近似）：过滤范围内有有效用量的不同 turns.session_key 数 + 命中的不同 (agent,kind,day) 账本组合数。
   // turns 的 distinct 数、turnSize、明细 count/sum 与明细页共用同一次流式扫描（scanReportTurns）；
-  // 账本组数仍单独查 ledger_entries（表很小，且受 type 筛选是否包含 ledger 控制）。
+  // 账本组数读预聚合表 ledger_daily（只存 memory/utility，按 (day, agent, kind, model, provider) 汇总），
+  // 不再扫 ledger_entries；受 type 筛选是否包含 ledger 控制。
   const scanned = scanReportTurns({ db, tw, F, agentNames: names });
   let scLedger = 0;
   if (lw) {
     const row = one(db,
-      "SELECT COUNT(*) AS n FROM (SELECT 1 FROM ledger_entries l" + lw.sql + " GROUP BY l.agent, l.kind, l.day HAVING SUM(l.total) > 0)",
+      "SELECT COUNT(*) AS n FROM (SELECT 1 FROM ledger_daily l" + lw.sql + " GROUP BY l.agent, l.kind, l.day HAVING SUM(l.total) > 0)",
       lw.params);
     scLedger = num(row?.n);
   }

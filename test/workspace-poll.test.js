@@ -1,31 +1,49 @@
+// 工作区轮询与用户动作加载：
+//   · 轮询只刷新快照/实时数据/余额，不再因 lastScan 变化自动重算整份看板；
+//   · 打开页面、手动刷新、改日期/范围/筛选、明细排序/分页、切页签等用户动作仍即时加载。
 import test from "node:test";
 import assert from "node:assert/strict";
-import { WorkspaceApp, DASHBOARD_AUTO_REFRESH_MS } from "../ui/workspace.mjs";
+import * as workspaceModule from "../ui/workspace.mjs";
 
-const BASE = 1_000_000_000;
+const { WorkspaceApp } = workspaceModule;
 
-// 只用 refreshDashboardForScanChange / loadSnapshot 的轻量上下文：可注入时钟，不真的等 30 秒。
-function scanCtx(overrides = {}) {
+function emptyDashboard() {
   return {
-    visible: true,
-    disposed: false,
-    snapshot: { lastScan: "scan-0", updatedAt: "realtime-0" },
-    lastDashboardScan: "scan-0",
-    lastDashboardLoadAt: BASE,
-    now: BASE,
-    nowMs() { return this.now; },
-    loads: [],
-    async loadDashboard(force, opts) {
-      this.loads.push({ force, opts, scan: this.snapshot?.lastScan ?? null });
-      this.dashboard = {};
-    },
-    ...overrides,
+    agents: [], agentNames: {}, analytics: {}, summary: {}, daily: [], hourly: null,
+    details: { rows: [], rowCols: [], page: 1, pageSize: 50, totalPages: 1, total: 0, sumTokens: 0 },
   };
 }
 
-// 真实 loadDashboard / loadAll 的最小上下文（不建 DOM，只验证加载时间与基线）。
-function makeApp(now = BASE) {
+function makeApp() {
   const app = Object.create(WorkspaceApp.prototype);
+  let current = { range: "all", from: "", to: "", agent: [], model: [], provider: [], type: [], view: "overview", autoRefresh: true };
+  const counts = { dashboard: 0, details: 0, refresh: 0, snapshot: 0, balances: 0, dsUsage: 0 };
+  const appApi = {
+    getDashboard: async () => {
+      counts.dashboard += 1;
+      return emptyDashboard();
+    },
+    getDetails: async () => {
+      counts.details += 1;
+      return { details: { rows: [], rowCols: [], page: 2, pageSize: 50, totalPages: 3, total: 0, sumTokens: 0 } };
+    },
+    getSnapshot: async () => {
+      counts.snapshot += 1;
+      return { lastScan: "scan-1", updatedAt: "realtime-1", realtime: null };
+    },
+    getBalances: async () => {
+      counts.balances += 1;
+      return [];
+    },
+    getDsUsage: async () => {
+      counts.dsUsage += 1;
+      return { range: null };
+    },
+    refresh: async () => {
+      counts.refresh += 1;
+      return { ok: true };
+    },
+  };
   Object.assign(app, {
     visible: true,
     disposed: false,
@@ -35,173 +53,254 @@ function makeApp(now = BASE) {
     dashboardRequest: 0,
     detailsRequest: 0,
     detailsPage: 1,
+    detailsSort: "time",
+    detailsMin: 0,
     agentNames: new Map(),
+    loading: 0,
+    foregroundLoads: 0,
+    error: "",
+    balanceFetchedAt: 0,
+    dsKey: "",
+    inputStatusPrefs: { card: true, cache: true, speed: true, ttft: true },
+    container: { querySelectorAll: () => [] },
     state: {
-      get: () => ({ range: "all", from: "", to: "", agent: [], model: [], provider: [], type: [], view: "overview" }),
+      get: () => ({ ...current }),
+      patch: async (patch) => {
+        current = { ...current, ...patch };
+        return { ...current };
+      },
     },
-    api: {
-      getDashboard: async () => ({
-        agents: [], agentNames: {}, analytics: {}, summary: {}, daily: [], hourly: null,
-        details: { rows: [], rowCols: [] },
-      }),
-    },
+    api: appApi,
     setLoading() {},
+    syncStatus() {},
+    setError() {},
+    clearError() {},
     renderFilterStatus() {},
     renderOverview() {},
     renderDetails() {},
     renderTraffic() {},
-    now,
-    nowMs() { return this.now; },
-    snapshot: { lastScan: "scan-0", updatedAt: "realtime-0" },
-    lastDashboardScan: "scan-0",
-    lastDashboardLoadAt: now,
+    renderBalance() {},
+    renderRealtime() {},
+    repaintForDisplay() {},
+    syncCurrencyFromSnapshot() { return false; },
   });
   const realLoadDashboard = app.loadDashboard.bind(app);
-  app.loadedFor = [];
+  app.dashboardCalls = [];
   app.loadDashboard = async (force, opts) => {
-    app.loadedFor.push(app.snapshot?.lastScan ?? null);
+    app.dashboardCalls.push({ force, opts });
     return realLoadDashboard(force, opts);
   };
-  return app;
+  return { app, counts, current: () => current };
 }
 
-test("自动刷新节流：30s 内 lastScan 多次变化都不拉，到期后只拉最新一次", async () => {
-  assert.equal(DASHBOARD_AUTO_REFRESH_MS, 30000);
-  const ctx = scanCtx({ lastDashboardLoadAt: BASE });
-  // 只有 updatedAt 变化不算扫描变化
-  ctx.now = BASE + 5000;
-  ctx.snapshot = { lastScan: "scan-0", updatedAt: "realtime-x" };
-  await WorkspaceApp.prototype.refreshDashboardForScanChange.call(ctx);
-  assert.equal(ctx.loads.length, 0);
-
-  for (const [dt, scan] of [[10000, "scan-1"], [20000, "scan-2"], [29999, "scan-3"]]) {
-    ctx.now = BASE + dt;
-    ctx.snapshot.lastScan = scan;
-    await WorkspaceApp.prototype.refreshDashboardForScanChange.call(ctx);
-    assert.equal(ctx.loads.length, 0, `窗口内 ${scan} 不拉`);
-    assert.equal(ctx.lastDashboardScan, "scan-0", "等待期间不提前推进扫描基线");
-    assert.equal(ctx.lastDashboardLoadAt, BASE, "等待期间不推进上次加载时间");
-  }
-
-  ctx.now = BASE + DASHBOARD_AUTO_REFRESH_MS;
-  ctx.snapshot.lastScan = "scan-4";
-  await WorkspaceApp.prototype.refreshDashboardForScanChange.call(ctx);
-  assert.deepEqual(ctx.loads, [{ force: true, opts: { silent: true }, scan: "scan-4" }], "到期后只按最新 scan 拉一次");
-  assert.equal(ctx.lastDashboardScan, "scan-4");
-  assert.equal(ctx.lastDashboardLoadAt, BASE + DASHBOARD_AUTO_REFRESH_MS);
-
-  // 下一次轮询没有新扫描：不再拉
-  ctx.now += 5000;
-  await WorkspaceApp.prototype.refreshDashboardForScanChange.call(ctx);
-  assert.equal(ctx.loads.length, 1);
-});
-
-test("自动刷新节流：扫描恰好间隔 30s 时允许拉取（>= 阈值）", async () => {
-  const ctx = scanCtx({ lastDashboardLoadAt: BASE });
-  ctx.now = BASE + DASHBOARD_AUTO_REFRESH_MS;
-  ctx.snapshot.lastScan = "scan-1";
-  await WorkspaceApp.prototype.refreshDashboardForScanChange.call(ctx);
-  assert.equal(ctx.loads.length, 1);
-});
-
-test("自动刷新节流：页面不可见 / 已销毁时不拉", async () => {
-  const hidden = scanCtx({ visible: false });
-  hidden.snapshot.lastScan = "scan-1";
-  hidden.now = BASE + DASHBOARD_AUTO_REFRESH_MS * 2;
-  await WorkspaceApp.prototype.refreshDashboardForScanChange.call(hidden);
-  assert.equal(hidden.loads.length, 0, "不可见时即使扫描变化且窗口已过也不拉");
-
-  const gone = scanCtx({ disposed: true });
-  gone.snapshot.lastScan = "scan-1";
-  gone.now = BASE + DASHBOARD_AUTO_REFRESH_MS * 2;
-  await WorkspaceApp.prototype.refreshDashboardForScanChange.call(gone);
-  assert.equal(gone.loads.length, 0, "销毁后不拉");
-});
-
-test("自动刷新节流：显式 loadDashboard 会重置窗口，之后 30s 内不自动拉", async () => {
-  const app = makeApp(BASE);
-  // 首次显式加载（首屏/筛选切换同路径）
-  app.now = BASE + 5000;
-  app.snapshot = { lastScan: "scan-1" };
-  await app.loadDashboard(true, { silent: true });
-  assert.equal(app.lastDashboardLoadAt, BASE + 5000);
-  assert.equal(app.loadedFor.length, 1);
-
-  // 10s 后扫描变化：距显式加载只有 10s，不自动拉
-  app.now = BASE + 15000;
-  app.snapshot = { lastScan: "scan-2" };
-  await app.refreshDashboardForScanChange();
-  assert.equal(app.loadedFor.length, 1);
-  assert.equal(app.lastDashboardScan, "scan-0", "节流等待中基线不推进");
-
-  // 到显式加载后的 30s 才拉最新 scan
-  app.now = BASE + 35000;
-  app.snapshot = { lastScan: "scan-3" };
-  await app.refreshDashboardForScanChange();
-  assert.equal(app.loadedFor.length, 2);
-  assert.equal(app.loadedFor[1], "scan-3");
-  assert.equal(app.lastDashboardScan, "scan-3");
-  assert.equal(app.lastDashboardLoadAt, BASE + 35000);
-});
-
-test("自动刷新节流：loadAll 也计入加载时间并把扫描基线对齐到同一拍", async () => {
-  const app = makeApp(BASE);
-  app.clearError = () => {};
-  app.dashboard = {};
-  app.loadSnapshot = async () => {
-    app.snapshot = { lastScan: "scan-5", updatedAt: "realtime-5" };
+// 模拟 startPolling 里的 setInterval 捕获回调，不真的等 5 秒。
+async function withCapturedInterval(fn) {
+  const realSetInterval = globalThis.setInterval;
+  const realClearInterval = globalThis.clearInterval;
+  let tick = null;
+  let ms = null;
+  globalThis.setInterval = (cb, delay) => {
+    tick = cb;
+    ms = delay;
+    return 1;
   };
-  app.loadBalances = async () => {};
-  app.loadDsUsage = async () => {};
+  globalThis.clearInterval = () => {};
+  try {
+    return await fn(() => tick, () => ms);
+  } finally {
+    globalThis.setInterval = realSetInterval;
+    globalThis.clearInterval = realClearInterval;
+  }
+}
 
-  app.now = BASE + 40000;
-  await app.loadAll(true, { silent: true });
-  assert.equal(app.lastDashboardLoadAt, BASE + 40000);
-  assert.equal(app.lastDashboardScan, "scan-5");
-  assert.equal(app.loadedFor.length, 1);
-
-  app.now = BASE + 50000;
-  app.snapshot = { lastScan: "scan-6" };
-  await app.refreshDashboardForScanChange();
-  assert.equal(app.loadedFor.length, 1, "loadAll 后 30s 内不自动拉");
-
-  app.now = BASE + 70000;
-  await app.refreshDashboardForScanChange();
-  assert.equal(app.loadedFor.length, 2);
-  assert.equal(app.loadedFor[1], "scan-6");
+test("自动看板重算已移除：不再导出 DASHBOARD_AUTO_REFRESH_MS，也没有 refreshDashboardForScanChange", () => {
+  assert.equal("DASHBOARD_AUTO_REFRESH_MS" in workspaceModule, false);
+  assert.equal(typeof WorkspaceApp.prototype.refreshDashboardForScanChange, "undefined");
 });
 
-test("loadSnapshot：首次加载把 lastDashboardScan 基线对到快照 lastScan，避免首轮重复", async () => {
-  let snapshot = { lastScan: "scan-1", updatedAt: "realtime-1", realtime: null };
+test("轮询只刷新快照与余额：lastScan 连续变化也不拉 /dashboard", async () => {
+  const calls = { snapshot: 0, balances: 0, dashboard: 0 };
+  const app = Object.create(WorkspaceApp.prototype);
+  Object.assign(app, {
+    visible: true,
+    disposed: false,
+    mock: true,
+    loading: 0,
+    pollTimer: null,
+    snapshot: { lastScan: "scan-0", updatedAt: "rt-0", realtime: null, ready: true },
+    sparkHistory: [],
+    balanceFetchedAt: 0,
+    diagData: null,
+    diagLoading: false,
+    api: {},
+    state: { get: () => ({ autoRefresh: true }) },
+    async loadSnapshot() {
+      calls.snapshot += 1;
+      this.snapshot = { lastScan: "scan-" + calls.snapshot, updatedAt: "rt-" + calls.snapshot, realtime: null, ready: true };
+    },
+    async loadBalances() {
+      calls.balances += 1;
+    },
+    async loadDashboard() {
+      calls.dashboard += 1;
+    },
+  });
+
+  await withCapturedInterval(async (getTick, getMs) => {
+    app.startPolling();
+    assert.equal(getMs(), 5000, "轮询间隔仍是 5 秒");
+    for (let i = 0; i < 3; i += 1) await getTick()();
+    assert.equal(calls.snapshot, 3, "每拍都刷新快照");
+    assert.ok(calls.balances >= 1, "余额刷新逻辑保留");
+    assert.equal(calls.dashboard, 0, "扫描变化不自动拉 /dashboard");
+    assert.equal(app.snapshot.lastScan, "scan-3", "轮询看到最新扫描仍然写进快照");
+
+    // 加载中跳过本轮（原逻辑保留）
+    app.loading = 1;
+    await getTick()();
+    assert.equal(calls.snapshot, 3);
+    app.loading = 0;
+
+    // 不可见时不启动轮询（可见性逻辑保留）
+    app.visible = false;
+    app.startPolling();
+    assert.equal(app.pollTimer, null, "不可见时不设置定时器");
+  });
+});
+
+test("轮询仍更新快照与实时数据，但不触发看板加载", async () => {
+  let snapshot = { lastScan: "scan-1", updatedAt: "realtime-1", realtime: { tps: 5 }, ready: true };
+  let realtimeRenders = 0;
+  let dashboardLoads = 0;
   const ctx = {
     mock: true,
     disposed: false,
     snapshot: null,
-    lastDashboardScan: undefined,
-    lastDashboardLoadAt: 0,
-    now: BASE,
-    nowMs() { return this.now; },
     sparkHistory: [],
     api: { getSnapshot: async () => snapshot },
     setLoading() {},
     setError() {},
     syncCurrencyFromSnapshot() { return false; },
-    renderRealtime() {},
+    renderRealtime() { realtimeRenders += 1; },
     clearBusyTimer() {},
     syncStatus() {},
+    async loadDashboard() { dashboardLoads += 1; },
   };
   await WorkspaceApp.prototype.loadSnapshot.call(ctx, false, { silent: true });
-  assert.equal(ctx.lastDashboardScan, "scan-1", "首次快照加载后初始化扫描基线");
+  assert.equal(ctx.snapshot.lastScan, "scan-1");
+  assert.equal(realtimeRenders, 1);
+  assert.equal(ctx.lastDashboardScan, undefined, "轮询不再维护扫描基线");
 
-  // 后续 snapshot 重新加载不覆盖旧基线：这样轮询才能发现新扫描并拉一次看板。
-  snapshot = { lastScan: "scan-2", updatedAt: "realtime-2", realtime: null };
+  snapshot = { lastScan: "scan-2", updatedAt: "realtime-2", realtime: { tps: 7 }, ready: true };
   await WorkspaceApp.prototype.loadSnapshot.call(ctx, false, { silent: true });
-  assert.equal(ctx.lastDashboardScan, "scan-1", "后续加载保留基线，交给轮询比较");
+  assert.equal(ctx.snapshot.lastScan, "scan-2");
+  assert.equal(ctx.sparkHistory.length, 2, "实时趋势采样仍累加");
+  assert.equal(realtimeRenders, 2);
+  assert.equal(dashboardLoads, 0, "仅更新快照不拉看板");
+});
 
-  ctx.dashboardLoads = 0;
-  ctx.loadDashboard = async () => { ctx.dashboardLoads += 1; };
-  ctx.now = BASE + DASHBOARD_AUTO_REFRESH_MS; // 窗口已过：基线未定义时 lastDashboardLoadAt=0，也允许拉
-  await WorkspaceApp.prototype.refreshDashboardForScanChange.call(ctx);
-  assert.equal(ctx.dashboardLoads, 1);
-  assert.equal(ctx.lastDashboardScan, "scan-2");
+test("打开页面（loadAll）仍一并加载看板", async () => {
+  const { app, counts } = makeApp();
+  app.loadSnapshot = async () => { counts.snapshot += 1; app.snapshot = { lastScan: "scan-1", updatedAt: "rt-1", realtime: null }; };
+  app.loadBalances = async () => { counts.balances += 1; };
+  app.loadDsUsage = async () => { counts.dsUsage += 1; };
+  await app.loadAll(true, { silent: true });
+  assert.equal(counts.dashboard, 1);
+  assert.deepEqual(app.dashboardCalls, [{ force: true, opts: { silent: true } }]);
+  assert.ok(app.dashboard);
+});
+
+test("手动刷新按钮（onRefresh）仍会拉看板", async () => {
+  const { app, counts } = makeApp();
+  app.loadSnapshot = async () => { counts.snapshot += 1; app.snapshot = { lastScan: "scan-2", updatedAt: "rt-2", realtime: null }; };
+  app.loadBalances = async () => { counts.balances += 1; };
+  app.loadDsUsage = async () => { counts.dsUsage += 1; };
+  await app.onRefresh();
+  assert.equal(counts.refresh, 1);
+  assert.equal(counts.dashboard, 1, "手动刷新立即重取看板");
+  assert.equal(app.dashboardCalls[0].force, true);
+});
+
+test("改日期 / 范围 / 筛选（onStateChange）仍立即调用 loadDashboard(true)", async () => {
+  const { app } = makeApp();
+  const baseState = app.state.get();
+  app.filterKey = JSON.stringify([baseState.range, baseState.from, baseState.to, "", "", "", ""]);
+  app.startPolling = () => {};
+  app.loadDsUsage = async () => {};
+  app.renderBoardControls = () => {};
+  app.dashboardCalls = [];
+  app.loadDashboard = async (force, opts) => { app.dashboardCalls.push({ force, opts }); };
+
+  app.onStateChange({ ...baseState, range: "last7" });
+  assert.deepEqual(app.dashboardCalls, [{ force: true, opts: { keepScroll: true } }], "范围变化立即拉整份看板");
+
+  app.dashboardCalls = [];
+  app.onStateChange({ ...baseState, from: "2026-12-01", to: "2026-12-07" });
+  assert.deepEqual(app.dashboardCalls, [{ force: true, opts: { keepScroll: true } }], "日期变化立即拉整份看板");
+
+  app.dashboardCalls = [];
+  app.onStateChange({ ...baseState, agent: ["hanako"] });
+  assert.deepEqual(app.dashboardCalls, [{ force: true, opts: { keepScroll: true } }], "筛选变化立即拉整份看板");
+
+  // 同样的筛选再通知一次不重复拉
+  app.dashboardCalls = [];
+  app.onStateChange({ ...baseState, agent: ["hanako"] });
+  assert.equal(app.dashboardCalls.length, 0);
+});
+
+test("明细排序 / 翻页（loadDetails）仍立即请求 /details，不拉整份看板", async () => {
+  const { app, counts } = makeApp();
+  app.dashboard = { details: { rows: [], rowCols: [] } };
+  app.detailsPage = 2;
+  app.detailsSort = "tokens";
+  app.detailsMin = 100;
+  let received = null;
+  app.api.getDetails = async (filters) => {
+    received = filters;
+    counts.details += 1;
+    return { details: { rows: [], rowCols: [], page: 2, pageSize: 50, totalPages: 3, total: 0, sumTokens: 0 } };
+  };
+  await app.loadDetails();
+  assert.equal(counts.details, 1);
+  assert.equal(counts.dashboard, 0, "明细局部刷新不拉整份看板");
+  assert.equal(received.page, 2);
+  assert.equal(received.sortKey, "tokens");
+  assert.equal(received.minTokens, 100);
+  assert.equal(app.dashboard.details.page, 2, "返回的明细写回当前看板");
+});
+
+test("切换页签（selectView）仍即时渲染/加载对应页签内容", () => {
+  const { app, counts } = makeApp();
+  const tabs = ["overview", "traffic", "balance", "details", "realtime"].map((v) => ({
+    dataset: { view: v },
+    attrs: {},
+    tabIndex: 0,
+    setAttribute(k, val) { this.attrs[k] = val; },
+  }));
+  app.viewTabs = { children: tabs, querySelector: () => null };
+  app.trackEl = {
+    style: {},
+    offsetWidth: 1,
+    classList: { add() {}, remove() {} },
+  };
+  app.mainEl = { dataset: {}, querySelectorAll: () => [] };
+  app.view = "overview";
+  app.diagData = null;
+  app.diagLoading = false;
+  app.renderTraffic = () => { counts.trafficRender = (counts.trafficRender || 0) + 1; };
+  app.loadDiagnostics = () => { counts.diagnostics = (counts.diagnostics || 0) + 1; };
+  app.renderDiagnostics = () => {};
+  app.state = { get: () => ({ view: app.view }), patch: async () => ({}) };
+  const realDocument = globalThis.document;
+  globalThis.document = { activeElement: null };
+  try {
+    app.selectView("traffic", { persist: false, animate: false });
+    assert.equal(counts.trafficRender, 1, "切到流量页立即重画");
+    app.selectView("realtime", { persist: false, animate: false });
+    assert.equal(counts.diagnostics, 1, "切到实时页立即加载体检");
+  } finally {
+    if (realDocument === undefined) delete globalThis.document;
+    else globalThis.document = realDocument;
+  }
+  assert.equal(counts.dashboard, 0, "切页签不额外重拉整份看板");
 });

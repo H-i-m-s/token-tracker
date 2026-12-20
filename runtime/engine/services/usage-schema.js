@@ -11,7 +11,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { rebuildSummaryAllTx } from "./usage-summary.js";
 
-export const SCHEMA_VERSION = 3;
+export const SCHEMA_VERSION = 4;
 
 // session_key → 53 位稳定指纹（同一套双散列口径见 entry-owner.js 的 hashEntryId）。
 // 空 / null 按 "" 算：归属表不再存 session_key 原文（40 万行重复 87 字符太贵）。
@@ -61,6 +61,66 @@ const V3_TABLE_SQL = [
   `CREATE TABLE IF NOT EXISTS summary_pending (
      day TEXT PRIMARY KEY
    ) WITHOUT ROWID`,
+];
+
+// v4 账本分组小表：只汇总 kind IN ('memory','utility') 的账本用量，给看板 sessionCount 的账本组数直接读。
+// 主键覆盖看板全部筛选维度（day / agent / kind / model / provider）；total 为 0 的组不落行。
+const V4_TABLE_SQL = [
+  `CREATE TABLE IF NOT EXISTS ledger_daily (
+     day TEXT NOT NULL,
+     agent TEXT NOT NULL,
+     kind TEXT NOT NULL,
+     model TEXT NOT NULL,
+     provider TEXT NOT NULL,
+     total INTEGER NOT NULL DEFAULT 0,
+     PRIMARY KEY (day, agent, kind, model, provider)
+   ) WITHOUT ROWID`,
+];
+
+// ledger_daily 的增量一致性由触发器保证：任何写入路径（store、迁移、原生 SQL）对 ledger_entries
+// 做新增 / 更新 / 删除时都按 Delta 加减，组内 total 归零即删行，保持表紧凑。
+// 全量重建只读 ledger_entries 写 ledger_daily，不会触发这里的触发器，两边不会互相叠加。
+const V4_TRIGGER_SQL = [
+  `CREATE TRIGGER IF NOT EXISTS ledger_daily_insert AFTER INSERT ON ledger_entries
+   WHEN NEW.kind IN ('memory', 'utility')
+   BEGIN
+     INSERT INTO ledger_daily (day, agent, kind, model, provider, total)
+     VALUES (NEW.day, NEW.agent, NEW.kind, NEW.model, NEW.provider, NEW.total)
+     ON CONFLICT(day, agent, kind, model, provider) DO UPDATE SET total = total + excluded.total;
+     DELETE FROM ledger_daily
+      WHERE day = NEW.day AND agent = NEW.agent AND kind = NEW.kind
+        AND model = NEW.model AND provider = NEW.provider AND total = 0;
+   END`,
+  `CREATE TRIGGER IF NOT EXISTS ledger_daily_update_add AFTER UPDATE OF day, agent, kind, model, provider, total ON ledger_entries
+   WHEN NEW.kind IN ('memory', 'utility')
+   BEGIN
+     INSERT INTO ledger_daily (day, agent, kind, model, provider, total)
+     VALUES (NEW.day, NEW.agent, NEW.kind, NEW.model, NEW.provider, NEW.total)
+     ON CONFLICT(day, agent, kind, model, provider) DO UPDATE SET total = total + excluded.total;
+     DELETE FROM ledger_daily
+      WHERE day = NEW.day AND agent = NEW.agent AND kind = NEW.kind
+        AND model = NEW.model AND provider = NEW.provider AND total = 0;
+   END`,
+  `CREATE TRIGGER IF NOT EXISTS ledger_daily_update_remove AFTER UPDATE OF day, agent, kind, model, provider, total ON ledger_entries
+   WHEN OLD.kind IN ('memory', 'utility')
+   BEGIN
+     UPDATE ledger_daily SET total = total - OLD.total
+      WHERE day = OLD.day AND agent = OLD.agent AND kind = OLD.kind
+        AND model = OLD.model AND provider = OLD.provider;
+     DELETE FROM ledger_daily
+      WHERE day = OLD.day AND agent = OLD.agent AND kind = OLD.kind
+        AND model = OLD.model AND provider = OLD.provider AND total = 0;
+   END`,
+  `CREATE TRIGGER IF NOT EXISTS ledger_daily_delete AFTER DELETE ON ledger_entries
+   WHEN OLD.kind IN ('memory', 'utility')
+   BEGIN
+     UPDATE ledger_daily SET total = total - OLD.total
+      WHERE day = OLD.day AND agent = OLD.agent AND kind = OLD.kind
+        AND model = OLD.model AND provider = OLD.provider;
+     DELETE FROM ledger_daily
+      WHERE day = OLD.day AND agent = OLD.agent AND kind = OLD.kind
+        AND model = OLD.model AND provider = OLD.provider AND total = 0;
+   END`,
 ];
 
 export const SCHEMA_SQL = [
@@ -175,6 +235,9 @@ export const SCHEMA_SQL = [
   `CREATE INDEX IF NOT EXISTS entry_claims_owner ON entry_claims(owner)`,
   // v3 预聚合表（看板事实层/流量直接读它们，不再扫明细 calls/ledger）。
   ...V3_TABLE_SQL,
+  // v4 账本分组表与维护触发器。
+  ...V4_TABLE_SQL,
+  ...V4_TRIGGER_SQL,
   // scan_log 与 services/scan-log-store.js 的 SCHEMA 同构：那份 SCHEMA 没导出，本单又不改现有模块，
   // 所以在这里再建一遍（scan-log-store 后续会直接打开新库）。改那边时必须同步这里。
   `CREATE TABLE IF NOT EXISTS scan_log (
@@ -286,7 +349,33 @@ export function migrateSchemaV2ToV3(db, log = () => {}) {
   return stats;
 }
 
-// 建库（父目录不存在则创建）并建表；旧库在这里按版本顺序一次性升级到 v3。
+// v3 → v4：建 ledger_daily（含维护触发器）并从 ledger_entries 一次性回填 memory/utility 汇总。
+// 单事务，失败回滚且不写 schema_version=4；成功后写 4。
+export function migrateSchemaV3ToV4(db, log = () => {}) {
+  let rows = 0;
+  db.exec("BEGIN");
+  try {
+    for (const sql of V4_TABLE_SQL) db.exec(sql);
+    for (const sql of V4_TRIGGER_SQL) db.exec(sql);
+    const res = db.prepare(
+      "INSERT INTO ledger_daily (day, agent, kind, model, provider, total) " +
+      "SELECT day, agent, kind, model, provider, SUM(total) AS total FROM ledger_entries " +
+      "WHERE kind IN ('memory', 'utility') GROUP BY day, agent, kind, model, provider " +
+      "HAVING SUM(total) <> 0"
+    ).run();
+    rows = Number(res?.changes) || 0;
+    db.prepare(META_SET_SQL).run("schema_version", JSON.stringify(4));
+    db.exec("COMMIT");
+  } catch (e) {
+    try { db.exec("ROLLBACK"); } catch {}
+    throw e;
+  }
+  log?.info?.("[token-tracker] usage.sqlite schema 升级 3 → 4：ledger_daily " + rows + " 行");
+  try { db.exec("PRAGMA wal_checkpoint(TRUNCATE)"); } catch {}
+  return rows;
+}
+
+// 建库（父目录不存在则创建）并建表；旧库在这里按版本顺序一次性升级到 v4。
 export function openDatabase(DatabaseSync, file, log = () => {}) {
   fs.mkdirSync(path.dirname(file), { recursive: true });
   const db = new DatabaseSync(file);
@@ -297,6 +386,9 @@ export function openDatabase(DatabaseSync, file, log = () => {}) {
   }
   if (readSchemaVersion(db) === 2) {
     migrateSchemaV2ToV3(db, log);
+  }
+  if (readSchemaVersion(db) === 3) {
+    migrateSchemaV3ToV4(db, log);
   }
   applySchema(db);
   // 打开时把上一次运行可能留下的 WAL 收掉（连接刚建、尚无并发读，截断失败就留给自动 checkpoint）。
@@ -530,7 +622,7 @@ export function ledgerValues(row) {
 export default {
   SCHEMA_VERSION, SCHEMA_SQL, META_GET_SQL, META_SET_SQL,
   configureDatabase, applySchema, openDatabase, readMeta, writeMeta,
-  hashSessionKey, migrateSchemaV1ToV2, migrateSchemaV2ToV3,
+  hashSessionKey, migrateSchemaV1ToV2, migrateSchemaV2ToV3, migrateSchemaV3ToV4,
   localDay, localHour,
   SESSION_FILE_COLS, SESSION_FILE_INSERT_SQL, sessionFileValues,
   TURN_COLS, TURN_INSERT_SQL, TURN_UPSERT_SQL, turnValues,

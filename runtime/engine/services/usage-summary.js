@@ -5,6 +5,9 @@
 //     legacy turns + ledger_entries（kind IN memory/utility），按
 //     (day, hour, agent, bucket, model, provider) 聚合；hour 无值记 -1。
 //   · traffic_daily：turns 的流量四列按 (day, agent, bucket, model, provider) 聚合。
+//   · ledger_daily：ledger_entries（kind IN memory/utility）按
+//     (day, agent, kind, model, provider) 聚合，供看板 sessionCount 的账本组数直接读；
+//     增量由表上的触发器维护，这里的重建路径负责全量 / 按日回填。
 // 本模块不导入 usage-schema，避免与 schema 迁移互相循环依赖。
 
 const BUCKET_EXPR = (alias) =>
@@ -21,6 +24,9 @@ const FACT_INSERT_SQL =
 const TRAFFIC_INSERT_SQL =
   "INSERT INTO traffic_daily (day, agent, bucket, model, provider, up_text, up_image, down_text, down_media) " +
   "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)";
+
+const LEDGER_DAILY_INSERT_SQL =
+  "INSERT INTO ledger_daily (day, agent, kind, model, provider, total) VALUES (?, ?, ?, ?, ?, ?)";
 
 const FACT_UPSERT_SQL =
   "INSERT INTO usage_facts (day, hour, agent, bucket, model, provider, total, input, output, cache_read, cache_write, assistant) " +
@@ -55,6 +61,7 @@ export function bucketOfType(type) {
 
 const DELETE_FACT_DAY_SQL = "DELETE FROM usage_facts WHERE day = ?";
 const DELETE_TRAFFIC_DAY_SQL = "DELETE FROM traffic_daily WHERE day = ?";
+const DELETE_LEDGER_DAY_SQL = "DELETE FROM ledger_daily WHERE day = ?";
 const MARK_ALL_PENDING_SQL = [
   "INSERT OR IGNORE INTO summary_pending (day) SELECT DISTINCT day FROM turns",
   "INSERT OR IGNORE INTO summary_pending (day) SELECT DISTINCT day FROM calls",
@@ -62,6 +69,16 @@ const MARK_ALL_PENDING_SQL = [
 ];
 const DELETE_PENDING_DAY_SQL = "DELETE FROM summary_pending WHERE day = ?";
 const DAY_CHUNK = 400;
+
+// v3 库（还没升级到 v4）没有 ledger_daily：重建路径遇到时只重建 v3 两张表，
+// 等 3→4 迁移再从 ledger_entries 回填小表。
+function hasLedgerDaily(db) {
+  try {
+    return !!db.prepare("SELECT 1 AS hit FROM sqlite_master WHERE type = 'table' AND name = 'ledger_daily'").get();
+  } catch {
+    return false;
+  }
+}
 
 const num = (v) => {
   const n = Number(v);
@@ -123,6 +140,21 @@ function addTraffic(map, day, agent, bucket, model, provider, upText, upImage, d
   e.down_text += num(downText); e.down_media += num(downMedia);
 }
 
+function addLedger(map, day, agent, kind, model, provider, total) {
+  const d = text(day);
+  const a = text(agent);
+  const k = text(kind);
+  const m = text(model);
+  const p = text(provider);
+  const key = d + "\u0000" + a + "\u0000" + k + "\u0000" + m + "\u0000" + p;
+  let e = map.get(key);
+  if (!e) {
+    e = { day: d, agent: a, kind: k, model: m, provider: p, total: 0 };
+    map.set(key, e);
+  }
+  e.total += num(total);
+}
+
 function scopeCond(alias, days, hasWhere) {
   if (days === null) return { sql: "", params: [] };
   return {
@@ -135,6 +167,7 @@ function scopeCond(alias, days, hasWhere) {
 function buildSummaryScope(db, days) {
   const facts = new Map();
   const traffic = new Map();
+  const ledger = new Map();
 
   // 1) calls 合格事实
   {
@@ -185,6 +218,15 @@ function buildSummaryScope(db, days) {
       addFact(facts, r.day, rawHour(r.hour), r.agent, "ledger", r.model, r.provider,
         r.total, r.input, r.output, r.cache_read, r.cache_write, r.assistant);
     }
+    // 账本分组小表：不吃 hour，带上 kind 作为维度（与看板 sessionCount 的 (agent,kind,day) 分组口径一致）。
+    const stL = db.prepare(
+      "SELECT l.day AS day, l.agent AS agent, l.kind AS kind, l.model AS model, l.provider AS provider, " +
+      "SUM(l.total) AS total FROM ledger_entries l WHERE l.kind IN ('memory', 'utility')" + w.sql +
+      " GROUP BY l.day, l.agent, l.kind, l.model, l.provider",
+    );
+    for (const r of stL.iterate(...w.params)) {
+      addLedger(ledger, r.day, r.agent, r.kind, r.model, r.provider, r.total);
+    }
   }
 
   // 4) 流量：只来自 turns
@@ -203,10 +245,10 @@ function buildSummaryScope(db, days) {
     }
   }
 
-  return { facts, traffic };
+  return { facts, traffic, ledger };
 }
 
-function insertMaps(db, facts, traffic) {
+function insertMaps(db, facts, traffic, ledger) {
   const insF = db.prepare(FACT_INSERT_SQL);
   let factRows = 0;
   for (const e of facts.values()) {
@@ -223,7 +265,17 @@ function insertMaps(db, facts, traffic) {
       e.up_text, e.up_image, e.down_text, e.down_media);
     trafficRows += 1;
   }
-  return { facts: factRows, traffic: trafficRows };
+  let ledgerRows = 0;
+  if (ledger.size) {
+    const insL = db.prepare(LEDGER_DAILY_INSERT_SQL);
+    for (const e of ledger.values()) {
+      // 组内合计为 0 不落行（与触发器归零删行同口径）。
+      if (!e.total) continue;
+      insL.run(e.day, e.agent, e.kind, e.model, e.provider, e.total);
+      ledgerRows += 1;
+    }
+  }
+  return { facts: factRows, traffic: trafficRows, ledger: ledgerRows };
 }
 
 /**
@@ -265,41 +317,48 @@ export function applyTrafficDeltasTx(db, rows) {
 }
 
 /**
- * 在调用方已经开启的事务里全量重建汇总表（usage_facts / traffic_daily），并清空 summary_pending。
- * @returns {{facts: number, traffic: number, days: number|null}}
+ * 在调用方已经开启的事务里全量重建汇总表（usage_facts / traffic_daily / ledger_daily），并清空 summary_pending。
+ * @returns {{facts: number, traffic: number, ledger: number, days: number|null}}
  */
 export function rebuildSummaryAllTx(db) {
+  const withLedger = hasLedgerDaily(db);
   db.exec("DELETE FROM usage_facts");
   db.exec("DELETE FROM traffic_daily");
+  if (withLedger) db.exec("DELETE FROM ledger_daily");
   db.exec("DELETE FROM summary_pending");
-  const { facts, traffic } = buildSummaryScope(db, null);
-  const counts = insertMaps(db, facts, traffic);
+  const { facts, traffic, ledger } = buildSummaryScope(db, null);
+  const counts = insertMaps(db, facts, traffic, withLedger ? ledger : new Map());
   return { ...counts, days: null };
 }
 
 /**
  * 在调用方已经开启的事务里按日重建：先删这些天的汇总行，再从原始表明细重算。
- * @returns {{facts: number, traffic: number, days: number}}
+ * @returns {{facts: number, traffic: number, ledger: number, days: number}}
  */
 export function rebuildSummaryDaysTx(db, days) {
   const clean = cleanDays(days);
-  if (!clean.length) return { facts: 0, traffic: 0, days: 0 };
+  if (!clean.length) return { facts: 0, traffic: 0, ledger: 0, days: 0 };
+  const withLedger = hasLedgerDaily(db);
   const delF = db.prepare(DELETE_FACT_DAY_SQL);
   const delT = db.prepare(DELETE_TRAFFIC_DAY_SQL);
+  const delL = withLedger ? db.prepare(DELETE_LEDGER_DAY_SQL) : null;
   let facts = 0;
   let traffic = 0;
+  let ledger = 0;
   for (let i = 0; i < clean.length; i += DAY_CHUNK) {
     const chunk = clean.slice(i, i + DAY_CHUNK);
     for (const d of chunk) {
       delF.run(d);
       delT.run(d);
+      delL?.run(d);
     }
     const maps = buildSummaryScope(db, chunk);
-    const counts = insertMaps(db, maps.facts, maps.traffic);
+    const counts = insertMaps(db, maps.facts, maps.traffic, withLedger ? maps.ledger : new Map());
     facts += counts.facts;
     traffic += counts.traffic;
+    ledger += counts.ledger;
   }
-  return { facts, traffic, days: clean.length };
+  return { facts, traffic, ledger, days: clean.length };
 }
 
 /** 把某个会话替换/删除后受影响的 day 标进 pending（调用方负责事务）。 */
@@ -321,7 +380,7 @@ export function rebuildSummaryDays(store, days) {
     throw new Error("rebuildSummaryDays 需要 usage store");
   }
   const clean = cleanDays(days);
-  if (!clean.length) return { facts: 0, traffic: 0, days: 0 };
+  if (!clean.length) return { facts: 0, traffic: 0, ledger: 0, days: 0 };
   return store.transaction(() => {
     const db = store.open();
     const res = rebuildSummaryDaysTx(db, clean);

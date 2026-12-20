@@ -45,6 +45,7 @@ const SUMMARY_PENDING_LIST_SQL = "SELECT day FROM summary_pending ORDER BY day";
 const SUMMARY_PENDING_DELETE_SQL = "DELETE FROM summary_pending WHERE day = ?";
 const SUMMARY_CLEAR_FACTS_SQL = "DELETE FROM usage_facts";
 const SUMMARY_CLEAR_TRAFFIC_SQL = "DELETE FROM traffic_daily";
+const SUMMARY_CLEAR_LEDGER_SQL = "DELETE FROM ledger_daily";
 const SUMMARY_CLEAR_PENDING_SQL = "DELETE FROM summary_pending";
 const TURN_DAY_IDX = TURN_COLS.indexOf("day");
 const TURN_SEQ_IDX = TURN_COLS.indexOf("seq");
@@ -402,6 +403,7 @@ export function openUsageStore({ DatabaseSync = null, file, log = () => {} } = {
   // ── 账本条目 ──
   /**
    * 批量写入，INSERT OR IGNORE（同 rid 先到先得），单事务。
+   * ledger_daily 的增量由 ledger_entries 上的触发器在同一事务里按 Delta 维护（同事务失败一起回滚）。
    * @returns {number} 真正新增的行数（缺 rid 的行跳过；已存在的 rid 不计入）
    */
   function insertLedgerEntries(rows) {
@@ -453,6 +455,7 @@ export function openUsageStore({ DatabaseSync = null, file, log = () => {} } = {
     return transaction(() => {
       stmt(SUMMARY_CLEAR_FACTS_SQL).run();
       stmt(SUMMARY_CLEAR_TRAFFIC_SQL).run();
+      stmt(SUMMARY_CLEAR_LEDGER_SQL).run();
       stmt(SUMMARY_CLEAR_PENDING_SQL).run();
     });
   }
