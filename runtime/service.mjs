@@ -131,7 +131,15 @@ function acceptUsage(entry) {
   const attrPath = entry.attribution?.sessionPath;
   const noted = attrPath ? noteSessionPath(lastSessionPath, id, attrPath) : null;
   const realPath = noted || recallSessionPath(lastSessionPath, id);
-  const event = { type: 'token_usage', modelId: entry.model?.modelId, modelProvider: entry.model?.provider,
+  const startedAt = entry.startedAt || null;
+  const endedAt = entry.endedAt || null;
+  let durationMs = Number(entry.durationMs);
+  if (!(Number.isFinite(durationMs) && durationMs > 0)) {
+    const s = Date.parse(startedAt || ""), e = Date.parse(endedAt || "");
+    durationMs = Number.isFinite(s) && Number.isFinite(e) && e > s ? e - s : 0;
+  }
+  const event = { type: 'token_usage', requestId: entry.requestId, startedAt, endedAt, durationMs,
+    modelId: entry.model?.modelId, modelProvider: entry.model?.provider,
     usage: { input: total(u.input), output: total(u.output), totalTokens: u.totalTokens || total(u.input) + total(u.output), cacheRead: u.cache?.readTokens || 0, reasoningTokens: u.output?.reasoningTokens || 0, cost: u.costTotal ?? u.cost?.total ?? 0 } };
   // 曾经这里传的是 path.join(homeDir, 'agents', id, 'sessions', session)，拼出来是
   // sessions/sess_xxx —— 磁盘上从来没有这个文件。那个假路径除了让下游误以为「有路径」之外

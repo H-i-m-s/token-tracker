@@ -28,6 +28,14 @@ import { expandFromZero, collapseToZero } from "./collapse-anim.mjs";
 
 const PAGE_SIZE = 50;
 const POLL_INTERVAL_MS = 5000;
+// 工作台可见性租约心跳：每 10 秒续期一次，引擎侧 TTL 30 秒。
+const PRESENCE_HEARTBEAT_MS = 10000;
+let leaseSeq = 0;
+function createLeaseId() {
+  leaseSeq += 1;
+  const rand = Math.random().toString(36).slice(2, 10);
+  return `ws-${Date.now().toString(36)}-${leaseSeq.toString(36)}-${rand}`;
+}
 // 五块视图的先后顺序：切页签时用它判断方向（往右的页签 = 内容往左滑）。
 const VIEW_ORDER = ["overview", "traffic", "balance", "details", "realtime"];
 
@@ -230,6 +238,8 @@ export class WorkspaceApp {
     this.turnDetail = new Map();
 
     this.pollTimer = null;
+    this.presenceTimer = null;
+    this.leaseId = createLeaseId();
     this.disposers = [];
     // 体检（只读）：切到体检那一页才取一次；载荷分解要重算一遍看板，所以再单独点一次才量。
     this.diagData = null;
@@ -250,6 +260,9 @@ export class WorkspaceApp {
       this.state.subscribe((s) => this.onStateChange(s)),
       this.subscribeLifecycle(),
     );
+    // 先上报可见性并等它完成（引擎可能因过期先补扫一轮），再拉首屏数据，避免看板先拿到旧数据。
+    await this.reportPresence(true);
+    this.startPresenceHeartbeat();
     await this.loadInputStatusPrefs();
     await this.initialLoad();
     this.startPolling();
@@ -266,12 +279,39 @@ export class WorkspaceApp {
     this.disposed = true;
     this.trackDrag?.dispose?.();
     this.stopPolling();
+    this.stopPresenceHeartbeat();
+    void this.reportPresence(false);
     this.clearBusyTimer();
     for (const d of this.disposers) {
       try { d(); } catch {}
     }
     this.disposers = [];
     this.state.dispose();
+  }
+
+  // ---------- presence ----------
+
+  async reportPresence(visible) {
+    if (this.mock || typeof this.api?.reportPresence !== "function") return null;
+    if (!this.leaseId) this.leaseId = createLeaseId();
+    try {
+      return await this.api.reportPresence({ visible: !!visible, leaseId: this.leaseId });
+    } catch {
+      return null;
+    }
+  }
+
+  startPresenceHeartbeat() {
+    this.stopPresenceHeartbeat();
+    if (this.disposed) return;
+    this.presenceTimer = setInterval(() => { void this.reportPresence(true); }, PRESENCE_HEARTBEAT_MS);
+    this.presenceTimer?.unref?.();
+  }
+
+  stopPresenceHeartbeat() {
+    if (!this.presenceTimer) return;
+    clearInterval(this.presenceTimer);
+    this.presenceTimer = null;
   }
 
   // ---------- lifecycle ----------
@@ -284,14 +324,25 @@ export class WorkspaceApp {
         hiddenAt = Date.now();
         this.visible = false;
         this.stopPolling();
+        this.stopPresenceHeartbeat();
+        void this.reportPresence(false);
       } else if (hiddenAt > 0) {
-        this.visible = true;
-        this.loadAll();
-        this.startPolling();
         hiddenAt = 0;
+        this.visible = true;
+        void this.resumeVisible();
       }
     });
     return off || (() => {});
+  }
+
+  // 从隐藏恢复可见：先上报并等待可见性请求完成，再拉数据、开轮询。
+  async resumeVisible() {
+    await this.reportPresence(true);
+    if (this.disposed || !this.visible) return;
+    this.startPresenceHeartbeat();
+    await this.loadAll();
+    if (this.disposed || !this.visible) return;
+    this.startPolling();
   }
 
   startPolling() {

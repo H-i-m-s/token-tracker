@@ -380,6 +380,26 @@ export function apply(ctx, { clientFactory = options => new LocalClient(options)
     }
   }
 
+  // 工作台可见性租约：界面可见心跳上报，引擎据此决定前台/后台扫描节奏。
+  // mock 或引擎不可用时都返回 ok，不拖垮界面；引擎不在时给一份降级结果。
+  async function handlePresence(c) {
+    let body = {};
+    try { body = await c.req.json(); } catch { body = {}; }
+    const payload = {
+      visible: body?.visible === true,
+      leaseId: typeof body?.leaseId === "string" ? body.leaseId : "",
+    };
+    const degraded = { foreground: false, ensured: false, lastScan: null, degraded: true };
+    if (isMock(c)) return jsonResponse(c, okResponse(degraded));
+    try {
+      const result = await busClient.request("token-tracker.presence", payload);
+      return jsonResponse(c, okResponse(result ?? {}));
+    } catch (err) {
+      log("warn", "POST /presence error:", err?.message || err);
+      return jsonResponse(c, okResponse(degraded));
+    }
+  }
+
   async function handleRefresh(c) {
     try {
       const payload = { force: c.req.query("force") === "1" };
@@ -609,6 +629,7 @@ export function apply(ctx, { clientFactory = options => new LocalClient(options)
       app.get("/balance", handleBalance);
       app.get("/ds-usage", handleDsUsage);
       app.post("/refresh", handleRefresh);
+      app.post("/presence", handlePresence);
       app.get("/settings", handleSettingsRead);
       app.post("/settings", handleSettingsWrite);
       app.get("/price-table", handlePriceTableRead);
@@ -632,7 +653,7 @@ export function apply(ctx, { clientFactory = options => new LocalClient(options)
     throw err;
   }
 
-  log("info", "routes registered: /snapshot /update-check /dashboard /details.csv /details /turn /diagnostics /balance /ds-usage /refresh /settings /input-status-prefs /events");
+  log("info", "routes registered: /snapshot /update-check /dashboard /details.csv /details /turn /diagnostics /balance /ds-usage /refresh /presence /settings /input-status-prefs /events");
 
   let disposed = false;
   return async () => {

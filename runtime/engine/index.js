@@ -23,7 +23,17 @@ const HOME = resolveHanaHome();
 const AGENTS = path.join(HOME, "agents");
 const SCAN_VERSION = 1; // 新库自己的扫描版本：不匹配就首次全量重建，与旧 CACHE_VERSION 无关
 // 单会话扫描的批次窗口：窗口内同一 key 的重复请求合并，窗口结束时整批一次事务落库。
-const DEFAULT_SCAN_BATCH_MS = 30000;
+// 工作台可见（持有 presence 租约）时前台按短窗口扫，不可见时后台按长窗口扫；
+// 内部测试可用 config "scanTiming" 覆盖各窗口，"scanBatchMs" 合法数字则前后台统一使用。
+const DEFAULT_FOREGROUND_BATCH_MS = 10000;
+const DEFAULT_BACKGROUND_BATCH_MS = 600000;
+const DEFAULT_PRESENCE_TTL_MS = 30000;
+const DEFAULT_BACKGROUND_INTERVAL_MS = 600000;
+const DEFAULT_PRESENCE_ENSURE_SCAN_AGE_MS = 10000;
+const PRESENCE_LEASE_ID_MAX_LEN = 128;
+// live 生成速度采样：每会话最多保留的条数与最多保留的会话数，避免无限增长。
+const LIVE_SPEED_KEEP = 16;
+const LIVE_SPEED_SESSIONS = 32;
 // 退回整轮全扫的延迟兜底窗口。
 const SCAN_FALLBACK_DELAY_MS = 5000;
 // 认不出目标时按 agentId 找最近修改会话的合理窗口。
@@ -123,16 +133,97 @@ export default class TokenTrackerPlugin {
     let scanning = null;
     let fallbackFullTimer = null;
     let batchTimer = null;
+    let presencePruneTimer = null;
+    let scanTimer = null;
     let scansDisposed = false;
     // key -> { query, waiters[] }：当前批次窗口内攒着的单会话请求。
     const batchQueue = new Map();
+    // 工作台可见性租约：leaseId -> 过期时间戳（ms）。任意有效租约即前台，默认后台。
+    const presenceLeases = new Map();
+    let foregroundMode = false;
+    // 文件名 -> 最近若干条实时 token_usage 采样（calls 表尚未扫到时也能给出当前速度）。
+    const liveSpeedSamples = new Map();
+    shared._liveSpeedSamples = liveSpeedSamples;
 
-    function readScanBatchMs() {
+    function readScanTiming() {
+      const timing = {
+        foregroundBatchMs: DEFAULT_FOREGROUND_BATCH_MS,
+        backgroundBatchMs: DEFAULT_BACKGROUND_BATCH_MS,
+        presenceTtlMs: DEFAULT_PRESENCE_TTL_MS,
+        backgroundIntervalMs: DEFAULT_BACKGROUND_INTERVAL_MS,
+        ensureScanAgeMs: DEFAULT_PRESENCE_ENSURE_SCAN_AGE_MS,
+      };
+      try {
+        const raw = config?.get?.("scanTiming");
+        if (raw && typeof raw === "object") {
+          for (const key of Object.keys(timing)) {
+            const v = Number(raw[key]);
+            if (Number.isFinite(v) && v >= 1) timing[key] = Math.floor(v);
+          }
+        }
+      } catch {}
       try {
         const v = Number(config?.get?.("scanBatchMs"));
-        if (Number.isFinite(v) && v >= 1) return Math.floor(v);
+        if (Number.isFinite(v) && v >= 1) {
+          const ms = Math.floor(v);
+          timing.foregroundBatchMs = ms;
+          timing.backgroundBatchMs = ms;
+        }
       } catch {}
-      return DEFAULT_SCAN_BATCH_MS;
+      return timing;
+    }
+
+    function currentScanBatchMs() {
+      const timing = readScanTiming();
+      return foregroundMode ? timing.foregroundBatchMs : timing.backgroundBatchMs;
+    }
+
+    function clearPresencePruneTimer() {
+      if (!presencePruneTimer) return;
+      clearTimeout(presencePruneTimer);
+      presencePruneTimer = null;
+    }
+
+    function schedulePresencePrune() {
+      clearPresencePruneTimer();
+      if (scansDisposed || !presenceLeases.size) return;
+      let earliest = Infinity;
+      for (const expiry of presenceLeases.values()) if (expiry < earliest) earliest = expiry;
+      const delay = Math.max(0, earliest - Date.now()) + 1;
+      presencePruneTimer = setTimeout(() => {
+        presencePruneTimer = null;
+        syncForegroundMode();
+        schedulePresencePrune();
+      }, delay);
+      presencePruneTimer.unref?.();
+    }
+
+    function prunePresenceLeases(now = Date.now()) {
+      for (const [id, expiry] of [...presenceLeases]) {
+        if (expiry <= now) presenceLeases.delete(id);
+      }
+    }
+
+    // 租约集合变化后重算前台/后台；只在模式真的切换时重排等待中的批次 timer。
+    function syncForegroundMode(now = Date.now()) {
+      prunePresenceLeases(now);
+      const next = presenceLeases.size > 0;
+      if (next === foregroundMode) return false;
+      foregroundMode = next;
+      rescheduleBatchForMode();
+      return true;
+    }
+
+    function rescheduleBatchForMode() {
+      if (!batchTimer || !batchQueue.size) return;
+      clearBatchTimer();
+      scheduleBatchTimer();
+    }
+
+    function clearPresenceState() {
+      clearPresencePruneTimer();
+      presenceLeases.clear();
+      foregroundMode = false;
     }
 
     function clearBatchTimer() {
@@ -164,7 +255,7 @@ export default class TokenTrackerPlugin {
 
     function scheduleBatchTimer() {
       if (scansDisposed || batchTimer) return;
-      batchTimer = setTimeout(flushBatch, readScanBatchMs());
+      batchTimer = setTimeout(flushBatch, currentScanBatchMs());
       batchTimer.unref?.();
     }
 
@@ -396,11 +487,34 @@ export default class TokenTrackerPlugin {
       scansDisposed = true;
       clearFallbackFullScan();
       clearBatchTimer();
+      clearPresenceState();
+      clearInterval(scanTimer);
+      scanTimer = null;
       for (const entry of batchQueue.values()) resolveEntryWaiters(entry, false);
       batchQueue.clear();
       for (const entry of pending.sessions.values()) resolveEntryWaiters(entry, false);
       pending.sessions.clear();
     });
+
+    // 周期兜底增量：前台按设置里的 scanInterval 跑；后台同一 timer 到点但距上次扫描
+    // 不足 backgroundIntervalMs（默认 10 分钟）就跳过。已有扫描进行时也不重复排队。
+    function periodicScanTick() {
+      if (scansDisposed) return;
+      const now = Date.now();
+      syncForegroundMode(now);
+      if (!foregroundMode) {
+        const last = Date.parse(shared.data?.lastScan || "") || 0;
+        if (last > 0 && now - last < readScanTiming().backgroundIntervalMs) return;
+      }
+      if (scanning) return;
+      shared.scan(false).catch(e => log.warn(e.message));
+    }
+    function restartScanTimer() {
+      if (scanTimer) clearInterval(scanTimer);
+      if (scansDisposed) { scanTimer = null; return; }
+      scanTimer = setInterval(periodicScanTick, interval);
+      scanTimer.unref?.();
+    }
 
     // 新库自带扫描版本：首次启动 / 迁移未完成 / 版本升级 → 全量重建，否则增量。
     if (Number(store.getMeta("scan_version", 0)) !== SCAN_VERSION || migrationPendingAtBoot) {
@@ -408,9 +522,7 @@ export default class TokenTrackerPlugin {
     } else {
       shared.scan(false);
     }
-    let timer = setInterval(() => shared.scan(false).catch(e => log.warn(e.message)), interval);
-    timer.unref?.();
-    this.register(() => clearInterval(timer));
+    restartScanTimer();
     // ── 实时会话监控：订阅消息事件 ──
     // ── 实时会话监控：订阅 token_usage + context_usage ──
     const realtime = {
@@ -519,6 +631,7 @@ export default class TokenTrackerPlugin {
         const cr = u.cacheRead || u.readCache || 0;
         const tot = u.totalTokens || (inp + out);
         const cost = Number(typeof u.cost === "object" ? u.cost?.total : u.cost) || 0;
+        recordLiveSpeedSample(liveSpeedSamples, ssp || ev.sessionPath, ev, { out, rsn });
         realtime.lastInput = inp; realtime.lastOutput = out; realtime.lastReasoning = rsn;
         realtime.lastCacheRead = cr; realtime.lastTotalTokens = tot; realtime.lastCost = cost;
         realtime.sessionInput += inp; realtime.sessionOutput += out; realtime.sessionReasoning += rsn;
@@ -598,7 +711,7 @@ export default class TokenTrackerPlugin {
     regHandler("token-tracker.speed", async (payload) => {
       const cacheData = shared.data;
       const wantFile = payload?.sessionPath ? path.basename(String(payload.sessionPath)) : "";
-      const samples = wantFile ? loadSpeedSamples(shared, wantFile, log) : [];
+      const samples = wantFile ? mergeSpeedSamples(loadSpeedSamples(shared, wantFile, log), liveSpeedSamples.get(wantFile) || []) : [];
       if (!samples.length) {
         // 兜底：会话还没采到（例如应用重载后当前会话不会重发 session_created），给全机最近的一条采样，
         // 并把 scope 说清。兜底值不做校正，由调用方标的。
@@ -677,6 +790,50 @@ export default class TokenTrackerPlugin {
       }
     });
 
+    // 工作台可见性租约：前端每 10 秒心跳续期，隐藏/dispose 撤租；过期自动清除。
+    // 从后台进入前台且距上次扫描超过 ensureScanAgeMs 时立即补扫一轮增量，避免看板先拿到旧数据；
+    // 引擎未 ready（首屏初始扫描还没完成）时不重复排队，交给初始扫描自己完成。
+    regHandler("token-tracker.presence", async (payload) => {
+      const reply = (ensured) => ({
+        foreground: foregroundMode,
+        ensured: !!ensured,
+        lastScan: shared.data?.lastScan || null,
+      });
+      const p = payload && typeof payload === "object" ? payload : null;
+      if (!p) return reply(false);
+      const leaseId = typeof p.leaseId === "string" ? p.leaseId.trim() : "";
+      if (!leaseId || leaseId.length > PRESENCE_LEASE_ID_MAX_LEN) return reply(false);
+      const now = Date.now();
+      prunePresenceLeases(now);
+      if (p.visible !== true) {
+        presenceLeases.delete(leaseId);
+        syncForegroundMode(now);
+        schedulePresencePrune();
+        return reply(false);
+      }
+      const wasForeground = presenceLeases.size > 0;
+      presenceLeases.set(leaseId, now + readScanTiming().presenceTtlMs);
+      schedulePresencePrune();
+      if (!wasForeground) {
+        foregroundMode = true;
+        rescheduleBatchForMode();
+      }
+      let ensured = false;
+      if (!wasForeground && shared.ready) {
+        const last = Date.parse(shared.data?.lastScan || "") || 0;
+        const stale = !(last > 0) || now - last > readScanTiming().ensureScanAgeMs;
+        if (stale) {
+          try {
+            await shared.scan(false);
+            ensured = true;
+          } catch (e) {
+            log?.warn?.("[token-tracker] 打开工作台补扫失败：", e?.message || e);
+          }
+        }
+      }
+      return reply(ensured);
+    });
+
     // 触发扫描（force 可选）
     regHandler("token-tracker.refresh", async (payload) => {
       const force = !!(payload && payload.force);
@@ -751,10 +908,8 @@ export default class TokenTrackerPlugin {
     regHandler("token-tracker.settings.read", () => settings.read());
     regHandler("token-tracker.settings.write", (payload) => {
       const result = settings.write(payload);
-      clearInterval(timer);
       interval = result.scanInterval * 1000;
-      timer = setInterval(() => shared.scan(false).catch(e => log.warn(e.message)), interval);
-      timer.unref?.();
+      restartScanTimer();
       // 扫描诊断的开关键在内存里留一份（见 recordScan 的注释）
       shared.scanLogAll = result.scanLogAll === true;
       shared.emitUpdated?.();
@@ -1624,6 +1779,57 @@ function refreshSpeedStats(store, shared, log) {
   if (shared && shared.data) shared.data._speedStats = speedStateView(state);
 }
 
+// 实时 token_usage 采样：calls 表尚未扫到时，靠这份内存采样也能算当前会话速度。
+// 字段与 loadSpeedSamples 同形，id 取 requestId；只在数据有效时加入，每会话与会话总数都有上限。
+function recordLiveSpeedSample(map, sessionPath, ev, tokens) {
+  if (!map || !sessionPath) return;
+  const fileName = path.basename(String(sessionPath));
+  if (!fileName) return;
+  const id = ev?.requestId != null ? String(ev.requestId) : "";
+  if (!id) return;
+  const durMs = Number(ev?.durationMs) || 0;
+  const out = Number(tokens?.out) || 0;
+  const reasoning = Number(tokens?.rsn) || 0;
+  if (!(durMs > 0) || !(out > 0) || !(reasoning >= 0)) return;
+  const ts = tsNum(ev?.endedAt) || tsNum(ev?.startedAt) || Date.now();
+  const sample = {
+    id, ts, durMs, out, reasoning,
+    model: ev?.modelId || "unknown",
+    provider: ev?.modelProvider || "",
+    tps: Math.round(out / (durMs / 1000)),
+    textTps: Math.round((out - reasoning) / (durMs / 1000)),
+  };
+  let list = map.get(fileName);
+  if (!list) {
+    if (map.size >= LIVE_SPEED_SESSIONS) {
+      const oldest = map.keys().next().value;
+      map.delete(oldest);
+    }
+    list = [];
+    map.set(fileName, list);
+  }
+  const existing = list.findIndex((s) => s.id === id);
+  if (existing >= 0) list.splice(existing, 1);
+  list.push(sample);
+  if (list.length > LIVE_SPEED_KEEP) list.splice(0, list.length - LIVE_SPEED_KEEP);
+}
+
+// DB 样本 + live 样本按 entry_id/requestId 去重合并；DB 已扫到的同一条不重复计。
+function mergeSpeedSamples(dbSamples, liveSamples) {
+  if (!liveSamples || !liveSamples.length) return dbSamples;
+  const seen = new Set();
+  for (const s of dbSamples) if (s?.id) seen.add(String(s.id));
+  const out = [...dbSamples];
+  for (const s of liveSamples) {
+    if (!s) continue;
+    const id = s.id != null ? String(s.id) : "";
+    if (id && seen.has(id)) continue;
+    if (id) seen.add(id);
+    out.push(s);
+  }
+  return out;
+}
+
 // 单会话速度采样：从 calls 表按文件名反查会话，再取这些会话的合格调用。
 function loadSpeedSamples(shared, wantFile, log) {
   const store = shared?.usageStore;
@@ -1634,7 +1840,7 @@ function loadSpeedSamples(shared, wantFile, log) {
     const keys = db.prepare("SELECT key FROM session_files WHERE file_name = ?").all(wantFile).map((r) => r.key);
     for (const key of keys) {
       const rows = db.prepare(
-        "SELECT at, duration_ms, output, reasoning, model, provider FROM calls " +
+        "SELECT entry_id, at, duration_ms, output, reasoning, model, provider FROM calls " +
         "WHERE session_key = ? AND failed = 0 AND has_usage = 1 AND duration_ms IS NOT NULL ORDER BY at ASC"
       ).all(key);
       for (const r of rows) {
@@ -1642,6 +1848,7 @@ function loadSpeedSamples(shared, wantFile, log) {
         const out = Number(r.output) || 0;
         const reasoning = Number(r.reasoning) || 0;
         samples.push({
+          id: r.entry_id || undefined,
           ts: Date.parse(r.at),
           durMs, out, reasoning,
           model: r.model || "unknown",
