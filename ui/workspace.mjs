@@ -261,8 +261,10 @@ export class WorkspaceApp {
       this.subscribeLifecycle(),
     );
     // 先上报可见性并等它完成（引擎可能因过期先补扫一轮），再拉首屏数据，避免看板先拿到旧数据。
-    await this.reportPresence(true);
-    this.startPresenceHeartbeat();
+    if (this.visible) {
+      await this.reportPresence(true);
+      this.startPresenceHeartbeat();
+    }
     await this.loadInputStatusPrefs();
     await this.initialLoad();
     this.startPolling();
