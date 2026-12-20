@@ -632,15 +632,25 @@ export default function (app, ctx) {
     const cache = ctx._tokenCache;
     const data = cache?.data || null;
     const out = {
+      store: "cache",
       tables: { sessions: null, turns: null, ledger: null },
       db: { bytes: null, walBytes: null, file: null },
       cache: { version: data?.version ?? null, lastScan: data?.lastScan ?? null, ready: !!cache?.ready },
       ledger: { rows: null, entries: null, file: null },
+      scanLog: { count: null },
       persist: cache?.persist?.stats || data?.persist || null,
       payload: null,
     };
     const hasStore = !!cache?.usageStore;
-    if (hasStore) out.persist = null;
+    if (hasStore) {
+      out.store = "usage";
+      out.persist = null;
+      // 新库没有旧 cache 的格式版本：体检里的版本报 usage.sqlite 自己的 schema 版本。
+      try {
+        const sv = Number(cache.usageStore.getSchemaVersion?.());
+        out.cache.version = Number.isFinite(sv) && sv > 0 ? sv : null;
+      } catch { out.cache.version = null; }
+    }
 
     if (hasStore) {
       // 新库（usage.sqlite）：表行数、库文件、账本条目都从这一个库数。
@@ -658,6 +668,7 @@ export default function (app, ctx) {
         );
         out.ledger.rows = out.tables.ledger;
         out.ledger.entries = countOf("SELECT COUNT(*) FROM ledger_entries");
+        out.scanLog.count = countOf("SELECT COUNT(*) FROM scan_log");
       }
       // 账本本身仍是宿主那份文件（新库里只有它的条目副本），能找到旧宿主账本就报路径，否则报文件名。
       const hostLedger = path.join(HOME, "usage-ledger.sqlite");

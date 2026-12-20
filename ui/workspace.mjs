@@ -1493,7 +1493,7 @@ export class WorkspaceApp {
     el.append(
       h("div", { className: "tt-diag-head" },
         h("span", { className: "tt-module-title" }, "体检"),
-        h("span", { className: "tt-module-meta", title: "这里的写入是把会话扫描结果写进本地库的写入量，与模型侧的提示缓存命中无关" }, "只读 · 本地扫描结果的库与落盘统计"),
+        h("span", { className: "tt-module-meta", title: "这里统计的是读取会话文件并写入本地库的过程，与模型侧的提示缓存命中无关" }, "只读 · 本地扫描结果与库统计"),
         h("button", { type: "button", className: "tt-btn ghost", onClick: () => this.loadDiagnostics({ bytes: !!this.diagData?.payload }) }, "刷新"),
       ),
       this.buildDiagnostics(),
@@ -1548,17 +1548,20 @@ export class WorkspaceApp {
       note ? h("span", { className: "tt-diag-sub", title: note }, note) : null,
     );
     const t = d.tables || {}, db = d.db || {}, c = d.cache || {}, lg = d.ledger || {}, p = d.persist || null;
+    const sl = d.scanLog || {}, usageStore = d.store === "usage";
     box.appendChild(h("div", { className: "tt-diag-grid" },
       row("sessions 行", fmtInt(t.sessions), "整表，含下面的账本行"),
       row("轮次行", fmtInt(t.turns), "turns 表（明细的来源）"),
       row("账本行", fmtInt(t.ledger), "宿主账本按天聚合"),
       row("库文件", fmtBytes(db.bytes), db.walBytes ? "另有 WAL " + fmtBytes(db.walBytes) : "含空闲页"),
-      row("缓存版本", c.version != null ? "v" + c.version : "—", c.scanning ? "正在扫描" : (c.ready === false ? "未就绪" : "已就绪")),
+      row(usageStore ? "库版本" : "缓存版本", c.version != null ? "v" + c.version : "—", c.scanning ? "正在扫描" : (c.ready === false ? "未就绪" : "已就绪")),
       row("最近扫描", c.lastScan ? formatDateTime(c.lastScan) : "—", this.snapshot?.updatedAt ? "快照 " + clockOf(this.snapshot.updatedAt) : ""),
       row("账本来源", lg.file || lg.source || "—", lg.entries != null ? fmtInt(lg.entries) + " 条" : ""),
-      p
-        ? row("累计写入", fmtInt(p.writes) + " 次 / " + fmtBytes(p.bytes), "今天 " + fmtInt(p.dayWrites) + " 次 / " + fmtBytes(p.dayBytes))
-        : row("落盘统计", "—", "引擎还没落过盘"),
+      usageStore
+        ? row("扫描日志", sl.count != null ? fmtInt(sl.count) + " 条" : "—", "每次扫描写一行；新库按行写入，不再整份落盘")
+        : (p
+          ? row("累计写入", fmtInt(p.writes) + " 次 / " + fmtBytes(p.bytes), "今天 " + fmtInt(p.dayWrites) + " 次 / " + fmtBytes(p.dayBytes))
+          : row("落盘统计", "—", "引擎还没落过盘")),
       p ? row("最近一次落盘", p.lastReason || "—", [
         p.lastAt ? timeAgo(new Date(p.lastAt).getTime()) : "",   // 多久之前：以前这行在实时那块，删了之后搬进来
         p.lastRows != null ? fmtInt(p.lastRows) + " 行 / " + fmtBytes(p.lastBytes) : "",
