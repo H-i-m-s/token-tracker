@@ -39,7 +39,8 @@ const SUMMARY_PENDING_INSERT_SQL = "INSERT OR IGNORE INTO summary_pending (day) 
 const SESSION_CALL_COUNT_SQL = "SELECT COUNT(*) AS n FROM calls WHERE session_key = ?";
 const TURN_OLD_ROW_SQL =
   "SELECT day, agent, type, model, provider, up_text AS upText, up_image AS upImage, " +
-  "down_text AS downText, down_media AS downMedia FROM turns WHERE session_key = ? AND seq = ?";
+  "down_text AS downText, down_media AS downMedia, up_system AS upSystem, up_tools AS upTools, " +
+  "up_conversation AS upConversation, up_requests AS upRequests FROM turns WHERE session_key = ? AND seq = ?";
 const SUMMARY_PENDING_HAS_SQL = "SELECT 1 AS hit FROM summary_pending LIMIT 1";
 const SUMMARY_PENDING_LIST_SQL = "SELECT day FROM summary_pending ORDER BY day";
 const META_LIST_PREFIX_SQL = "SELECT key, value FROM meta WHERE substr(key, 1, length(?)) = ?";
@@ -59,6 +60,10 @@ const TURN_UP_TEXT_IDX = TURN_COLS.indexOf("up_text");
 const TURN_UP_IMAGE_IDX = TURN_COLS.indexOf("up_image");
 const TURN_DOWN_TEXT_IDX = TURN_COLS.indexOf("down_text");
 const TURN_DOWN_MEDIA_IDX = TURN_COLS.indexOf("down_media");
+const TURN_UP_SYSTEM_IDX = TURN_COLS.indexOf("up_system");
+const TURN_UP_TOOLS_IDX = TURN_COLS.indexOf("up_tools");
+const TURN_UP_CONVERSATION_IDX = TURN_COLS.indexOf("up_conversation");
+const TURN_UP_REQUESTS_IDX = TURN_COLS.indexOf("up_requests");
 const CALL_DAY_IDX = CALL_COLS.indexOf("day");
 const CALL_HOUR_IDX = CALL_COLS.indexOf("hour");
 const CALL_AT_IDX = CALL_COLS.indexOf("at");
@@ -390,9 +395,16 @@ export function openUsageStore({ DatabaseSync = null, file, log = () => {}, conn
               day: old.day, agent: old.agent, bucket: bucketOfType(old.type), model: old.model, provider: old.provider,
               upText: numVal(old.upText), upImage: numVal(old.upImage),
               downText: numVal(old.downText), downMedia: numVal(old.downMedia),
+              upSystem: numVal(old.upSystem), upTools: numVal(old.upTools),
+              upConversation: numVal(old.upConversation), upRequests: numVal(old.upRequests),
             };
-            if (o.upText || o.upImage || o.downText || o.downMedia) {
-              trafficRows.push({ ...o, upText: -o.upText, upImage: -o.upImage, downText: -o.downText, downMedia: -o.downMedia });
+            if (o.upText || o.upImage || o.downText || o.downMedia ||
+                o.upSystem || o.upTools || o.upConversation || o.upRequests) {
+              trafficRows.push({
+                ...o,
+                upText: -o.upText, upImage: -o.upImage, downText: -o.downText, downMedia: -o.downMedia,
+                upSystem: -o.upSystem, upTools: -o.upTools, upConversation: -o.upConversation, upRequests: -o.upRequests,
+              });
             }
           }
           const n = {
@@ -400,8 +412,11 @@ export function openUsageStore({ DatabaseSync = null, file, log = () => {}, conn
             model: v[TURN_MODEL_IDX], provider: v[TURN_PROVIDER_IDX],
             upText: numVal(v[TURN_UP_TEXT_IDX]), upImage: numVal(v[TURN_UP_IMAGE_IDX]),
             downText: numVal(v[TURN_DOWN_TEXT_IDX]), downMedia: numVal(v[TURN_DOWN_MEDIA_IDX]),
+            upSystem: numVal(v[TURN_UP_SYSTEM_IDX]), upTools: numVal(v[TURN_UP_TOOLS_IDX]),
+            upConversation: numVal(v[TURN_UP_CONVERSATION_IDX]), upRequests: numVal(v[TURN_UP_REQUESTS_IDX]),
           };
-          if (n.upText || n.upImage || n.downText || n.downMedia) trafficRows.push(n);
+          if (n.upText || n.upImage || n.downText || n.downMedia ||
+              n.upSystem || n.upTools || n.upConversation || n.upRequests) trafficRows.push(n);
         }
         applyTrafficDeltasTx(db, trafficRows);
       }

@@ -172,6 +172,7 @@ test("buildUsageReport：返回形状与旧 build() 一致，summary / agents / 
 
   assert.deepEqual(Object.keys(rep).sort(), [
     "agentNames", "agents", "analytics", "daily", "details", "hourly", "modelOptions", "models", "providers", "summary",
+    "trafficBreakdown",
   ]);
   assert.deepEqual(rep.agentNames, AGENT_NAMES);
   assert.equal(rep.hourly, null, "range=all 不产出 hourly（旧 build 同）");
@@ -713,22 +714,25 @@ test("readTurnCallsFromStore：turns 行 + calls 表拼出旧 turn-calls 形状�
     filePath: sessionFile, fileExists: true,
     totalTokens: 1000, input: 800, output: 200, cacheRead: 600, cacheWrite: 50, reasoning: 10,
     calls: 2, failedCalls: 1, elapsedMs: 1500, truncated: false,
-    traffic: { upText: 100, upImage: 10, downText: 50, downMedia: 5, upload: 110, download: 55, total: 165 },
+    traffic: {
+      upText: 100, upImage: 10, downText: 50, downMedia: 5, upload: 110, download: 55, total: 165,
+      upSystem: 0, upTools: 0, upConversation: 0, upRequests: 0,
+    },
     callList: [
       {
         time: "2024-03-05T09:30:00", model: "mA", provider: "provA", input: 100, output: 80, cacheRead: 420, cacheWrite: 50, reasoning: 10,
         totalTokens: 600, failed: false, gapMs: 100,
-        traffic: { upText: 60, upImage: 5, downText: 30, upload: 65, download: 30 },
+        traffic: { upText: 60, upSystem: 0, upTools: 0, upConversation: 0, upImage: 5, downText: 30, upload: 65, download: 30 },
       },
       {
         time: "2024-03-05T09:40:00", model: "mA", provider: "provA", input: 100, output: 20, cacheRead: 180, cacheWrite: 0, reasoning: 0,
         totalTokens: 300, failed: false, gapMs: 200,
-        traffic: { upText: 40, upImage: 5, downText: 20, upload: 45, download: 20 },
+        traffic: { upText: 40, upSystem: 0, upTools: 0, upConversation: 0, upImage: 5, downText: 20, upload: 45, download: 20 },
       },
       {
         time: "2024-03-05T09:41:00", model: null, provider: null, input: 50, output: 0, cacheRead: 0, cacheWrite: 0, reasoning: 0,
         totalTokens: 50, failed: true, gapMs: null,
-        traffic: { upText: 0, upImage: 0, downText: 0, upload: 0, download: 0 },
+        traffic: { upText: 0, upSystem: 0, upTools: 0, upConversation: 0, upImage: 0, downText: 0, upload: 0, download: 0 },
       },
     ],
     fileSize: 1234, turnCount: 2,
@@ -741,7 +745,10 @@ test("readTurnCallsFromStore：turns 行 + calls 表拼出旧 turn-calls 形状�
   assert.equal(t2.callList[1].failed, false);
   assert.equal(t2.callList[1].totalTokens, 0);
   assert.equal(t2.elapsedMs, 800);
-  assert.deepEqual(t2.traffic, { upText: 20, upImage: 0, downText: 10, downMedia: 0, upload: 20, download: 10, total: 30 });
+  assert.deepEqual(t2.traffic, {
+    upText: 20, upImage: 0, downText: 10, downMedia: 0, upload: 20, download: 10, total: 30,
+    upSystem: 0, upTools: 0, upConversation: 0, upRequests: 0,
+  });
 
   // legacy 行没有 calls：ok:true + callList 空；文件不存在 → fileExists:false；fileSize / turnCount 从登记表与 turns 行数来
   const tb = readTurnCallsFromStore({ store, sessionKey: KEY_B, seq: 1, log });
@@ -751,7 +758,10 @@ test("readTurnCallsFromStore：turns 行 + calls 表拼出旧 turn-calls 形状�
     filePath: "/nonexistent/b.jsonl", fileExists: false,
     totalTokens: 2000, input: 1500, output: 500, cacheRead: 1200, cacheWrite: 0, reasoning: 0,
     calls: 3, failedCalls: 0, elapsedMs: null, truncated: false,
-    traffic: { upText: 200, upImage: 0, downText: 100, downMedia: 0, upload: 200, download: 100, total: 300 },
+    traffic: {
+      upText: 200, upImage: 0, downText: 100, downMedia: 0, upload: 200, download: 100, total: 300,
+      upSystem: 0, upTools: 0, upConversation: 0, upRequests: 0,
+    },
     callList: [],
     fileSize: 2048, turnCount: 1,
   });
@@ -772,7 +782,10 @@ test("readTurnCallsFromStore：turns 行 + calls 表拼出旧 turn-calls 形状�
     filePath: null, fileExists: false,
     totalTokens: 0, input: 0, output: 0, cacheRead: 0, cacheWrite: 0, reasoning: 0,
     calls: 0, failedCalls: 0, elapsedMs: null, truncated: false,
-    traffic: { upText: 0, upImage: 0, downText: 0, downMedia: 0, upload: 0, download: 0 },
+    traffic: {
+      upText: 0, upImage: 0, downText: 0, downMedia: 0, upload: 0, download: 0,
+      upSystem: 0, upTools: 0, upConversation: 0, upRequests: 0,
+    },
     callList: [], fileSize: null, turnCount: null,
   });
   store.close();

@@ -5,7 +5,7 @@
 import fs from "node:fs";
 import crypto from "node:crypto";
 import path from "node:path";
-import { SnapshotBuilder, SnapshotReader, SUMMARY_COLUMNS } from "./usage-snapshot.js";
+import { SnapshotBuilder, SnapshotReader, SUMMARY_COLUMNS, SNAPSHOT_VERSION } from "./usage-snapshot.js";
 import { SESSION_FILE_COLS, TURN_COLS, CALL_COLS, LEDGER_COLS } from "./usage-schema.js";
 import { createEmptyLogManifest, writeLogManifestAtomic } from "./usage-log-file.js";
 import { openLogUsageStore } from "./usage-log-store.js";
@@ -71,9 +71,16 @@ export function exportStoreToSnapshot({
   try {
     const hints = typeof store.getStorageExportHints === "function" ? store.getStorageExportHints() : null;
     if (hints?.snapshotDir && hints.changedSessions) {
-      oldSnapReader = new SnapshotReader(hints.snapshotDir, { log });
-      changedSessions = hints.changedSessions;
-      oldSnapReader.loadCallsIndex();
+      const candidate = new SnapshotReader(hints.snapshotDir, { log });
+      // 只复用当前版本（v2）的调用块：v1 块的行较短，直接搬运会让新快照 calls 行缺字段。
+      if (candidate.version === SNAPSHOT_VERSION) {
+        oldSnapReader = candidate;
+        changedSessions = hints.changedSessions;
+        oldSnapReader.loadCallsIndex();
+      } else {
+        candidate.close();
+        log?.info?.("[token-tracker] 旧快照版本 v" + candidate.version + " 的调用块不复用，按当前列宽重写");
+      }
     }
   } catch (e) {
     log?.warn?.("[token-tracker] 旧快照调用索引不可复用，改为全量重写：", e?.message || e);
@@ -197,11 +204,18 @@ export function verifySnapshotStore({
     try {
       const hints = typeof sourceStore.getStorageExportHints === "function" ? sourceStore.getStorageExportHints() : null;
       if (hints?.snapshotDir && hints.changedSessions) {
-        reuseOld = new SnapshotReader(hints.snapshotDir, { log });
-        reuseNew = new SnapshotReader(targetSnapDir, { log });
-        reuseChanged = hints.changedSessions;
-        reuseOld.loadCallsIndex();
-        reuseNew.loadCallsIndex();
+        const oldReader = new SnapshotReader(hints.snapshotDir, { log });
+        const newReader = new SnapshotReader(targetSnapDir, { log });
+        if (oldReader.version === SNAPSHOT_VERSION && newReader.version === SNAPSHOT_VERSION) {
+          reuseOld = oldReader;
+          reuseNew = newReader;
+          reuseChanged = hints.changedSessions;
+          reuseOld.loadCallsIndex();
+          reuseNew.loadCallsIndex();
+        } else {
+          oldReader.close();
+          newReader.close();
+        }
       }
     } catch (e) {
       log?.warn?.("[token-tracker] 快照核对无法复用调用块比较，改为逐会话加载：", e?.message || e);

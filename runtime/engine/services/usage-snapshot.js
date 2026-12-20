@@ -12,14 +12,39 @@ import fs from "node:fs";
 import path from "node:path";
 import zlib from "node:zlib";
 import crypto from "node:crypto";
+import { TURN_COLS, CALL_COLS } from "./usage-schema.js";
 
-export const SNAPSHOT_VERSION = 1;
+// v2：turns / traffic_daily 末尾加拆账与请求次数字段，calls 末尾加 up_system/up_tools/up_conversation。
+// 读端兼容 v1（短行尾部补 0 = 未测量）；写端只写 v2。
+export const SNAPSHOT_VERSION = 2;
+const SNAPSHOT_READABLE_VERSIONS = new Set([1, 2]);
 
 export const SUMMARY_COLUMNS = {
   usage_facts: ["day", "hour", "agent", "bucket", "model", "provider", "total", "input", "output", "cache_read", "cache_write", "assistant"],
-  traffic_daily: ["day", "agent", "bucket", "model", "provider", "up_text", "up_image", "down_text", "down_media"],
+  traffic_daily: [
+    "day", "agent", "bucket", "model", "provider", "up_text", "up_image", "down_text", "down_media",
+    "up_system", "up_tools", "up_conversation", "up_requests",
+  ],
   ledger_daily: ["day", "agent", "kind", "model", "provider", "total"],
 };
+
+const TURN_WIDTH = TURN_COLS.length;
+const CALL_WIDTH = CALL_COLS.length;
+const TRAFFIC_WIDTH = SUMMARY_COLUMNS.traffic_daily.length;
+
+// 旧行比当前列数短时尾部补 0（新增列都是 INTEGER NOT NULL DEFAULT 0，0 = 未测量）。
+function padRows(rows, width) {
+  if (!Array.isArray(rows)) return rows;
+  let changed = false;
+  const out = rows.map((row) => {
+    if (!Array.isArray(row) || row.length >= width) return row;
+    changed = true;
+    const next = row.slice();
+    while (next.length < width) next.push(0);
+    return next;
+  });
+  return changed ? out : rows;
+}
 
 const RECORD_BYTES = 20;
 
@@ -117,9 +142,9 @@ export class SnapshotBuilder {
     const body = {
       v: SNAPSHOT_VERSION,
       session_files: base.session_files || [],
-      turns: base.turns || [],
+      turns: padRows(base.turns || [], TURN_WIDTH),
       usage_facts: base.usage_facts || [],
-      traffic_daily: base.traffic_daily || [],
+      traffic_daily: padRows(base.traffic_daily || [], TRAFFIC_WIDTH),
       ledger_daily: base.ledger_daily || [],
       meta: base.meta || [],
     };
@@ -211,7 +236,8 @@ export class SnapshotReader {
     this.log = log;
     const metaFile = path.join(dir, "meta.json");
     this.meta = JSON.parse(fs.readFileSync(metaFile, "utf8"));
-    if (this.meta.v !== SNAPSHOT_VERSION) throw new Error("不支持的快照版本：" + this.meta.v);
+    if (!SNAPSHOT_READABLE_VERSIONS.has(this.meta.v)) throw new Error("不支持的快照版本：" + this.meta.v);
+    this.version = Number(this.meta.v);
     this.callsIndex = null;
     this.claimsFd = null;
     this.claimsIdsFd = null;
@@ -226,7 +252,10 @@ export class SnapshotReader {
   readBase() {
     const gz = fs.readFileSync(path.join(this.dir, "base.json.gz"));
     const obj = JSON.parse(zlib.gunzipSync(gz).toString("utf8"));
-    if (!obj || obj.v !== SNAPSHOT_VERSION) throw new Error("快照 base 版本不符");
+    if (!obj || !SNAPSHOT_READABLE_VERSIONS.has(obj.v)) throw new Error("快照 base 版本不符");
+    // v1 快照的行缺少尾部新字段：读取时补 0，旧快照不重建也能启动。
+    obj.turns = padRows(obj.turns, TURN_WIDTH);
+    obj.traffic_daily = padRows(obj.traffic_daily, TRAFFIC_WIDTH);
     return obj;
   }
 
@@ -249,7 +278,7 @@ export class SnapshotReader {
     const buf = Buffer.allocUnsafe(idx.bytes);
     fs.readSync(this.callsBlocksFd, buf, 0, idx.bytes, idx.offset);
     const rows = JSON.parse(zlib.gunzipSync(buf).toString("utf8"));
-    return Array.isArray(rows) ? rows : [];
+    return padRows(Array.isArray(rows) ? rows : [], CALL_WIDTH);
   }
 
   readSessionCallsRaw(key) {

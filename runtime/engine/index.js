@@ -10,6 +10,10 @@ import { openUsageStore, migrateLegacyStore } from "./services/usage-store.js";
 import { openLogUsageStore } from "./services/usage-log-store.js";
 import { migrateDataDirToSnapshot } from "./services/usage-snapshot-migrate.js";
 import { compactLogSegments } from "./services/usage-log-compact.js";
+import {
+  needsTrafficBackfill, backfillTrafficBreakdown, isTrafficBackfillDone,
+  markTrafficBackfillDone, trafficBackfillCompactMarkerPath, TRAFFIC_BACKFILL_META_KEY,
+} from "./services/traffic-backfill.js";
 // 同步逐行流式扫描单个会话文件（不把整份文件读进内存），产出登记、轮次与逐次调用。
 import {
   scanSessionStream, scanSessionIncremental, catchUpScanState, createSessionScanCache,
@@ -298,14 +302,20 @@ export default class TokenTrackerPlugin {
     }
 
     // 追加日志段积累到阈值时压成下一份不可变快照；校验通过才换入，失败继续使用原日志。
+    // 历史流量回填成功后会在 usage-log 下留 .compact-next-boot：下次启动（开 store 前）强制压缩成 v2 快照。
     try {
-      const comp = compactLogSegments({ DatabaseSync, dataDir, log });
+      const compactMarker = trafficBackfillCompactMarkerPath(dataDir);
+      const forceCompact = fs.existsSync(compactMarker);
+      const comp = compactLogSegments({ DatabaseSync, dataDir, log, ...(forceCompact ? { force: true } : {}) });
       if (comp?.compacted) {
-        log?.info?.("[token-tracker] 日志段已压缩为快照 " + comp.snapshotId + "：" + JSON.stringify({
+        log?.info?.("[token-tracker] 日志段已压缩为快照 " + comp.snapshotId + (forceCompact ? "（回填后强制压缩）" : "") + "：" + JSON.stringify({
           segments: comp.oldSegments, bytes: comp.oldBytes, counts: comp.counts, durationMs: comp.durationMs,
         }));
       } else if (comp && comp.ok === false) {
-        log?.warn?.("[token-tracker] 日志段压缩失败，继续使用原日志：" + (comp.error || ""));
+        log?.warn?.("[token-tracker] 日志段压缩失败，继续使用原日志" + (forceCompact ? "与压缩标记" : "") + "：" + (comp.error || ""));
+      } else if (forceCompact && comp?.ok && !comp.compacted && Number(comp?.stats?.segments) === 0) {
+        // 标记存在但已经没有任何日志段可压（无需再强压）：清掉标记，避免每次启动空转。
+        try { fs.rmSync(compactMarker, { force: true }); } catch {}
       }
     } catch (e) {
       log?.warn?.("[token-tracker] 日志段压缩异常，继续使用原日志：", e?.message || e);
@@ -381,7 +391,7 @@ export default class TokenTrackerPlugin {
     // 单会话请求先进入批次窗口：窗口内同一 key 只留最新 query 和一组 waiter，
     // 窗口结束时多个 key 一起入队，drain 里整批在一个 SQLite 写事务里提交。
     // 全量/增量整目录扫描会满足排着的单会话请求，批处理期间进来的请求继续进集合，直到清空。
-    const pending = { sessions: new Map(), full: null };
+    const pending = { sessions: new Map(), full: null, backfill: false };
     let scanning = null;
     let fallbackFullTimer = null;
     let batchTimer = null;
@@ -476,6 +486,48 @@ export default class TokenTrackerPlugin {
       clearPresencePruneTimer();
       presenceLeases.clear();
       foregroundMode = false;
+    }
+
+    // 旧历史（v1 快照 / 旧库）在新代码下读成未测量：待初始扫描跑完后，在队列空档里做一次源文件回填。
+    // 空库（没有会话行）无需扫描，直接标记完成；首次全量扫描可能重置 meta，扫完会再补一次标记。
+    let backfillEmptyRemarkPending = false;
+    if (!isTrafficBackfillDone(store)) {
+      if (needsTrafficBackfill(store)) {
+        pending.backfill = true;
+      } else {
+        try { markTrafficBackfillDone(store, { scanned: 0, skipped: 0, failed: 0 }); } catch (e) {
+          log?.warn?.("[token-tracker] 写历史流量回填标记失败：", e?.message || e);
+        }
+        backfillEmptyRemarkPending = true;
+      }
+    }
+
+    // 回填任务：全量重扫源文件，成功后才写 done 标记与下次强压标记。
+    async function runTrafficBackfill() {
+      if (scansDisposed) return;
+      try {
+        await backfillTrafficBreakdown({
+          store,
+          scanCache: shared._sessionScanCache,
+          writeScanStateMeta: writeScanStateMetaForKey,
+          dataDir,
+          log,
+          now: Date.now,
+          emit: (summary) => {
+            if (summary && summary.scanned > 0) {
+              const iso = new Date().toISOString();
+              try { store.setMeta("last_scan", iso); } catch {}
+              if (shared.data) shared.data.lastScan = iso;
+              try { refreshSpeedStats(store, shared, log); } catch (e) {
+                log?.warn?.("[token-tracker] 回填后刷新速度汇总失败：", e?.message || e);
+              }
+            }
+            shared.emitUpdated?.();
+          },
+        });
+      } catch (e) {
+        log?.warn?.("[token-tracker] 历史流量拆账回填异常：", e?.message || e);
+      }
     }
 
     function clearBatchTimer() {
@@ -611,7 +663,7 @@ export default class TokenTrackerPlugin {
     }
 
     async function drainScans() {
-      while (pending.full || pending.sessions.size) {
+      while (pending.full || pending.sessions.size || pending.backfill) {
         if (pending.full) {
           // 显式 scan / fullScan 到了，及时取消已经排在后面的兜底 timer，不让它再多跑一轮。
           clearFallbackFullScan();
@@ -625,7 +677,23 @@ export default class TokenTrackerPlugin {
           const t0 = Date.now();
           shared._lastScanTouched = null;
           try {
-            await scanAll(shared, log, force);
+            // 强制全量会 resetForFullScan 清掉 meta；先记住回填完成标记，扫完补回去（不丢已完成态）。
+            const backfillDoneBefore = isTrafficBackfillDone(store)
+              ? store.getMeta(TRAFFIC_BACKFILL_META_KEY, null) : null;
+            // 历史回填还没跑时，普通扫描不要清掉“找不到源文件”的旧 scan 行（回填要原样保留它们）。
+            await scanAll(shared, log, force, { keepMissing: pending.backfill });
+            if (backfillEmptyRemarkPending) {
+              backfillEmptyRemarkPending = false;
+              if (!isTrafficBackfillDone(store)) {
+                try { markTrafficBackfillDone(store, { scanned: 0, skipped: 0, failed: 0 }); } catch (e) {
+                  log?.warn?.("[token-tracker] 写历史流量回填标记失败：", e?.message || e);
+                }
+              }
+            } else if (backfillDoneBefore != null && !isTrafficBackfillDone(store)) {
+              try { store.setMeta(TRAFFIC_BACKFILL_META_KEY, backfillDoneBefore); } catch (e) {
+                log?.warn?.("[token-tracker] 恢复历史流量回填标记失败：", e?.message || e);
+              }
+            }
             // 旧数据全量重扫成功后，把旧存储文件移进 legacy-storage-* 留底（只做一次）。
             if (force && !legacyArchived && (migrationPendingAtBoot || legacyFilesPresent(dataDir))) {
               legacyArchived = true;
@@ -640,11 +708,19 @@ export default class TokenTrackerPlugin {
           }
           continue;
         }
-        const batch = [...pending.sessions.entries()].map(([key, entry]) => ({
-          key, query: entry.query, waiters: entry.waiters || [],
-        }));
-        pending.sessions.clear();
-        processSessionBatch(batch);
+        if (pending.sessions.size) {
+          const batch = [...pending.sessions.entries()].map(([key, entry]) => ({
+            key, query: entry.query, waiters: entry.waiters || [],
+          }));
+          pending.sessions.clear();
+          processSessionBatch(batch);
+          continue;
+        }
+        if (pending.backfill) {
+          pending.backfill = false;
+          await runTrafficBackfill();
+          continue;
+        }
       }
     }
 
@@ -705,7 +781,7 @@ export default class TokenTrackerPlugin {
         // 清空后的最后一探：队列在「while 判空」与「收尾」之间又进了东西时，
         // 那时 scanning 还是旧的，enqueueScans 只会把请求放进集合而没人去跑。
         // 返回这一轮，让调用方的 await 一直等到真的扫完。
-        if (pending.full || pending.sessions.size) return enqueueScans();
+        if (pending.full || pending.sessions.size || pending.backfill) return enqueueScans();
         return null;
       });
       scanning = run;
@@ -749,6 +825,7 @@ export default class TokenTrackerPlugin {
       batchQueue.clear();
       for (const entry of pending.sessions.values()) resolveEntryWaiters(entry, false);
       pending.sessions.clear();
+      pending.backfill = false;
     });
 
     // 周期兜底增量：前台按设置里的 scanInterval 跑；后台同一 timer 到点但距上次扫描
@@ -1560,9 +1637,10 @@ function syncLedger(shared, log, full) {
 
 // ─── 扫描：全量重建 / 增量 / 消失文件清理 ───
 
-async function scanAll(shared, log, force) {
+async function scanAll(shared, log, force, options = {}) {
   const store = shared.usageStore;
   const full = !!force;
+  const keepMissing = options.keepMissing === true;
   const touched = new Map(); // key -> { size, type }（本轮重写过）| null（摘掉的）
   // 目录枚举中遇到的所有 key（包含没变化跳过的）：扫完后据此清理消失的文件，不再逐行 existsSync。
   const seen = new Set();
@@ -1634,7 +1712,8 @@ async function scanAll(shared, log, force) {
   }
 
   // 消失的文件：只清扫描产出的行（legacy 行保留，缺失文件的旧统计不丢）。
-  for (const row of store.listSessionFiles()) {
+  // 历史流量回填待执行时（keepMissing），缺失文件的 scan 行先原样保留，交给回填任务跳过与记数。
+  if (!keepMissing) for (const row of store.listSessionFiles()) {
     if (row.origin !== "scan") continue;
     if (seen.has(row.key)) continue;
     store.transaction(() => {

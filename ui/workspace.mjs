@@ -16,7 +16,7 @@ import { getUnitSystem, setUnitSystem, unitsFromSnapshot } from "./units.mjs";
 import { getCurrency, setCurrency, setFxRate, getFxRate, currencyFromSnapshot } from "./currency.mjs";
 import { getFlowStack, setFlowStack, stackFromSnapshot } from "./flow-stack.mjs";
 import { DETAIL_SORTS, DETAIL_THRESHOLDS, viewRows, sumTokens, pageSlice, hitRate, decodeRows } from "./details-view.mjs";
-import { formatBytes, trafficOf, trafficSeries, trafficSegments, TRAFFIC_SEGMENTS, dateTicks, trafficAxisMax, trafficLine } from "./traffic.mjs";
+import { formatBytes, trafficOf, trafficSeries, trafficSegments, TRAFFIC_SEGMENTS, dateTicks, trafficAxisMax, trafficLine, trafficBreakdownOf, trafficBreakdownParts, trafficBreakdownBarLabel, trafficBreakdownEach, trafficBreakdownEachCell, trafficBreakdownTop } from "./traffic.mjs";
 import { createDateField, closeOpenDate } from "./custom-date.mjs";
 import { createViewGestures } from "./view-track.mjs";
 import { drawSparkline, drawRing, drawUsageChart, fmtTokensShort } from "./charts.mjs";
@@ -191,6 +191,67 @@ function buildTrafficChart(series) {
   });
   chart.addEventListener("mouseleave", hideHud);
   return chart;
+}
+
+// ── 流量视图的卡：「发往上游」（一次请求上传的字节组成）──
+// 结构参照 magpie 的请求上传组成卡：一句说明 + 比例条 + 图例 + 按 Agent / 模型的两栏表。
+// 数据（normalize 过的 trafficBreakdown）缺省时调用方不画这张卡。
+function buildUpCard(bd) {
+  const parts = trafficBreakdownParts(bd);
+  const bar = h("div", {
+    className: "tt-up-bar",
+    role: "img",
+    "aria-label": trafficBreakdownBarLabel(parts),
+  }, ...parts.map((p) => h("i", {
+    className: "tt-up-seg",
+    style: `background:var(${p.color});flex:0 1 ${(p.share * 100).toFixed(3)}%`,
+    title: p.title,
+  })));
+  const legend = h("div", { className: "tt-up-legend" }, ...parts.map((p) => h("span", { className: "tt-up-leg", title: p.title },
+    h("i", { className: "tt-up-dot", style: `background:var(${p.color})` }),
+    h("span", { className: "tt-up-leg-name" }, p.label),
+    h("b", { className: "tt-up-leg-bytes" }, formatBytes(p.value)),
+    h("span", { className: "tt-up-leg-pct" }, p.percentText),
+  )));
+  const list = (title, rows) => {
+    const top = trafficBreakdownTop(rows);
+    return h("section", { className: "tt-up-list" },
+      h("div", { className: "tt-up-list-title" }, title),
+      top.length
+        ? h("table", { className: "tt-up-table" },
+          h("thead", {}, h("tr", {},
+            h("th", { className: "nm" }, "名称"),
+            h("th", { className: "num" }, "已发送"),
+            h("th", { className: "num" }, "每个请求"),
+          )),
+          h("tbody", {}, ...top.map((row) => {
+            const name = row.name || "—";
+            return h("tr", {},
+              h("td", { className: "nm" },
+                h("span", { className: "tt-up-name", title: name === "—" ? undefined : name }, name),
+                h("i", { className: "tt-up-meter", style: `width:${Number(row.barPct.toFixed(1))}%` }),
+              ),
+              h("td", { className: "num" }, formatBytes(row.upBytes)),
+              h("td", { className: "num" }, trafficBreakdownEachCell(row)),
+            );
+          })),
+        )
+        : h("div", { className: "tt-up-list-empty" }, "—"),
+    );
+  };
+  return h("div", { className: "tt-up-card", "data-tt-select": "" },
+    h("div", { className: "tt-up-hd" },
+      h("span", { className: "tt-up-title" }, "发往上游"),
+      h("span", { className: "tt-up-each" }, trafficBreakdownEach(bd)),
+    ),
+    h("p", { className: "tt-up-note" }, "每个请求都会把整段对话连同系统提示词和工具定义重新发送一遍，所以一个请求的字节数随上下文增长。"),
+    bar,
+    legend,
+    h("div", { className: "tt-up-lists" },
+      list("Agent", bd.byAgent),
+      list("模型", bd.byModel),
+    ),
+  );
 }
 
 export class WorkspaceApp {
@@ -1885,6 +1946,7 @@ export class WorkspaceApp {
     const keepScroll = preserveScroll ? this.scrollBox(el).scrollTop : 0;
     const tr = trafficOf(this.dashboard?.summary?.traffic);
     const series = trafficSeries(this.dashboard?.daily);
+    const bd = trafficBreakdownOf(this.dashboard);
 
     const card = (label, value, sub) => h("div", { className: "tt-metric tt-traffic-card" },
       h("div", { className: "tt-metric-label" }, label),
@@ -1898,6 +1960,8 @@ export class WorkspaceApp {
         card("流量合计", formatBytes(tr.total), "上传 + 下载"),
       ),
     );
+    // 「发往上游」紧跟在三张数字卡之后、每日堆叠柱之前；数据里没这一块就不画卡。
+    if (bd) body.append(buildUpCard(bd));
     if (!this.dashboard) {
       body.append(h("div", { className: "tt-empty" }, "正在读取用量统计…"));
     } else if (!(tr.total > 0)) {

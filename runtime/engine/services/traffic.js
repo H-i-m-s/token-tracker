@@ -17,7 +17,9 @@
 //   · system 消息的 sections 与 toolsAdded 是每次请求都带上的系统提示与工具定义，
 //     按文件合计一次、加到每一次调用的上传里；链上遇到 system 节点时正文记 0，避免重复。
 //     多个 system 消息（运行中补发 cwd 变化 / 新增工具）各自只带增量，全部相加。
-//     会话文件不落完整系统提示与完整工具定义，每次调用另有 UNLOGGED_SYSTEM_BYTES 的基线。
+//     sections 的 JSON 字节归系统提示词（upSystem），toolsAdded 的 JSON 字节归工具定义
+//     （upTools），上下文链上的普通消息字节归会话内容（upConversation）。
+//     会话文件不落完整系统提示与完整工具定义，每次调用另有基线（见下方两个常量）。
 //   · 其他类型的节点（custom / custom_message / model_change …）不上传，记 0 但继续往上走。
 //   · compaction 把更早的历史压成 summary：走到它就把 summary 加上，再补上从
 //     compaction.parentId 到 firstKeptEntryId（含）那一段保留的尾部，然后停止；
@@ -43,7 +45,8 @@ import fs from "node:fs";
 
 const MEDIA_TYPES = new Set(["image-generation", "video-generation", "audio-generation"]);
 const ZERO = { text: 0, image: 0 };
-export const TRAFFIC_STATE_VERSION = 1;
+// v2：新增 upSystem / upTools / upConversation 拆账，累加器状态把 sysBytes 拆成 systemPromptBytes + toolsBytes。
+export const TRAFFIC_STATE_VERSION = 2;
 
 function isFiniteNum(v) {
   return typeof v === "number" && Number.isFinite(v);
@@ -63,8 +66,10 @@ function isParentId(v) {
 
 // 会话文件不落完整系统提示与完整工具定义：线上每次还带一份不落盘的基线。
 // 按实测，每调用 system ≈ 65 KB、tools ≈ 43 KB，会话里能数到的约 23 KB，差额约 85 KB。
+// 这里把原来的 85 KB 基线拆成系统提示词与工具定义两块：42 KB + 43 KB = 85 KB，总和与旧口径完全一致。
 // 属于估算项：Hana 改提示词或工具定义后会漂，改口径时重新量一次。
-const UNLOGGED_SYSTEM_BYTES = 85 * 1024;
+const UNLOGGED_SYSTEM_PROMPT_BYTES = 42 * 1024;
+const UNLOGGED_TOOLS_BYTES = 43 * 1024;
 
 // 每张图片在请求体里还要套一层 data URL 的键名与 mime 前缀（如
 // {"type":"image_url","image_url":{"url":"data:image/jpeg;base64,"…}}），约 80 字节；
@@ -219,7 +224,7 @@ function defaultFileSize(filePath) {
  * @returns {{
  *   add: (entry: object) => void,
  *   finish: () => {
- *     byCall: Map<string, { upText: number, upImage: number, downText: number, failed?: true }>,
+ *     byCall: Map<string, { upText: number, upSystem: number, upTools: number, upConversation: number, upImage: number, downText: number, failed?: true }>,
  *     media: Map<string, number>,
  *   },
  * }}
@@ -229,7 +234,9 @@ export function createSessionTrafficAccumulator(options = {}) {
   // fileSize 的缓存只活在一次 finish 里：同一个文件路径可能在不同回执中重复列出。
   let sizeCache = null;
 
-  let sysBytes = 0;
+  // 文件级合计：sections 归系统提示词、toolsAdded 归工具定义。
+  let systemPromptBytes = 0;
+  let toolsBytes = 0;
   // id → 轻量节点：只留 type / parentId / 代表对象字节 / compaction 摘要信息。
   // 同一文件里 id 重复时以先出现的为准（与旧实现 byId 一致），不抛错。
   const byId = new Map();
@@ -246,8 +253,8 @@ export function createSessionTrafficAccumulator(options = {}) {
 
     // system 消息的 sections + toolsAdded 按文件合计一次，加到每次调用上传里。
     if (e.type === "message" && e.message && e.message.role === "system") {
-      sysBytes += jsonBytes(e.message.sections);
-      sysBytes += jsonBytes(e.message.toolsAdded);
+      systemPromptBytes += jsonBytes(e.message.sections);
+      toolsBytes += jsonBytes(e.message.toolsAdded);
     }
 
     if (e.id != null && !byId.has(e.id)) {
@@ -387,11 +394,21 @@ export function createSessionTrafficAccumulator(options = {}) {
 
     // 每次调用（含失败尝试）：assistant、有效调用必须有 usage，失败尝试没有 usage 也计入。
     // 上下文从它自己的 parentId 起算，它自己的正文属于这次下载。
+    // 先算总 upText，再取整 system / tools，conversation = upText - system - tools：
+    // 三项之和恒等于 upText（不让各项四舍五入后凑不回总数）。
     const byCall = new Map();
     for (const c of calls) {
       const ctx = contextFrom(c.parentId);
+      const upText = Math.round(
+        systemPromptBytes + toolsBytes + UNLOGGED_SYSTEM_PROMPT_BYTES + UNLOGGED_TOOLS_BYTES + ctx.text
+      );
+      const upSystem = Math.round(systemPromptBytes + UNLOGGED_SYSTEM_PROMPT_BYTES);
+      const upTools = Math.round(toolsBytes + UNLOGGED_TOOLS_BYTES);
       const value = {
-        upText: Math.round(sysBytes + UNLOGGED_SYSTEM_BYTES + ctx.text),
+        upText,
+        upSystem,
+        upTools,
+        upConversation: upText - upSystem - upTools,
         upImage: Math.round(ctx.image),
         downText: Math.round(c.contentBytes + c.output * SSE_ENVELOPE_BYTES_PER_TOKEN),
       };
@@ -434,7 +451,8 @@ export function createSessionTrafficAccumulator(options = {}) {
     }
     return {
       version: TRAFFIC_STATE_VERSION,
-      sysBytes: isFiniteNum(sysBytes) ? sysBytes : 0,
+      systemPromptBytes: isFiniteNum(systemPromptBytes) ? systemPromptBytes : 0,
+      toolsBytes: isFiniteNum(toolsBytes) ? toolsBytes : 0,
       byId: nodes,
       calls: calls.map((c) => ({
         id: c.id,
@@ -455,7 +473,7 @@ export function createSessionTrafficAccumulator(options = {}) {
     try {
       if (!saved || typeof saved !== "object" || Array.isArray(saved)) return false;
       if (saved.version !== TRAFFIC_STATE_VERSION) return false;
-      if (!isFiniteNum(saved.sysBytes)) return false;
+      if (!isFiniteNum(saved.systemPromptBytes) || !isFiniteNum(saved.toolsBytes)) return false;
       if (!Array.isArray(saved.byId) || !Array.isArray(saved.calls) || !Array.isArray(saved.mediaEntries)) return false;
 
       const nextById = new Map();
@@ -505,7 +523,8 @@ export function createSessionTrafficAccumulator(options = {}) {
         nextMediaEntries.push({ id: rec.id, paths });
       }
 
-      sysBytes = saved.sysBytes;
+      systemPromptBytes = saved.systemPromptBytes;
+      toolsBytes = saved.toolsBytes;
       byId.clear();
       for (const [id, node] of nextById) byId.set(id, node);
       calls.length = 0;
@@ -527,7 +546,7 @@ export function createSessionTrafficAccumulator(options = {}) {
  * @param {Array<object>} entries 已 JSON.parse 的会话 entry 数组
  * @param {{ getFileSize?: (filePath: string) => number }} [options]
  * @returns {{
- *   byCall: Map<string, { upText: number, upImage: number, downText: number, failed?: true }>,
+ *   byCall: Map<string, { upText: number, upSystem: number, upTools: number, upConversation: number, upImage: number, downText: number, failed?: true }>,
  *   media: Map<string, number>,
  * }}
  */

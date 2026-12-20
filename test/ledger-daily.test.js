@@ -82,11 +82,11 @@ function downgradeToV3(file) {
   } finally { db.close(); }
 }
 
-test("新库直接是 schema v4：ledger_daily 主键/非空/WITHOUT ROWID、维护触发器齐全", SKIP, () => {
+test("新库直接是 schema v5：ledger_daily 主键/非空/WITHOUT ROWID、维护触发器齐全", SKIP, () => {
   const { file, store } = newStore();
   try {
-    assert.equal(SCHEMA_VERSION, 4);
-    assert.equal(store.getSchemaVersion(), 4);
+    assert.equal(SCHEMA_VERSION, 5);
+    assert.equal(store.getSchemaVersion(), 5);
     const cols = allRows(file, "PRAGMA table_info(ledger_daily)");
     assert.deepEqual(cols.map((c) => c.name), ["day", "agent", "kind", "model", "provider", "total"]);
     for (const c of cols) assert.equal(Number(c.notnull), 1, c.name + " 必须 NOT NULL");
@@ -120,8 +120,9 @@ test("v3 → v4 升级：从 ledger_entries 一次性回填，版本写 4，触�
   const cap = { info: (...a) => logs.push(a.join(" ")), warn: (...a) => logs.push(a.join(" ")), error() {} };
   const migrated = openUsageStore({ DatabaseSync, file, log: cap });
   try {
-    assert.equal(migrated.getSchemaVersion(), 4);
+    assert.equal(migrated.getSchemaVersion(), 5);
     assert.ok(logs.some((l) => l.includes("schema 升级 3 → 4")), "升级要留日志");
+    assert.ok(logs.some((l) => l.includes("schema 升级 4 → 5")), "v3 库要顺序升到 v5");
     assert.deepEqual(ledgerDailyRows(file), [
       { day: "2024-01-01", agent: "a", kind: "memory", model: "m1", provider: "p1", total: 25 },
       { day: "2024-01-01", agent: "a", kind: "utility", model: "m2", provider: "p2", total: 7 },
@@ -167,7 +168,7 @@ test("v3 → v4 升级失败：事务回滚、版本不写 4、不留半截触�
   }
   const fixed = openUsageStore({ DatabaseSync, file, log });
   try {
-    assert.equal(fixed.getSchemaVersion(), 4);
+    assert.equal(fixed.getSchemaVersion(), 5);
     assert.deepEqual(ledgerDailyRows(file), [
       { day: "2024-01-01", agent: "a", kind: "memory", model: "m1", provider: "p1", total: 10 },
       { day: "2024-01-01", agent: "a", kind: "utility", model: "m2", provider: "p2", total: 7 },

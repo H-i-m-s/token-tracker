@@ -4,7 +4,7 @@ import { queryTurns, queryTurnSizes, queryTraffic } from "../services/turns-stor
 import { readTurnCalls } from "../services/turn-calls.js";
 // 新存储层（usage.sqlite）的查询入口：cache.usageStore 存在时，看板各数据入口走这里；
 // 不存在时保留下面原有的 sessions 内存路径（旧测试与旧缓存仍走那条）。
-import { buildUsageReport, buildUsageDetails, readTurnCallsFromStore } from "../services/usage-report.js";
+import { buildUsageReport, buildUsageDetails, readTurnCallsFromStore, emptyTrafficBreakdown } from "../services/usage-report.js";
 import { forEachLedgerEntry } from "../services/ledger-source.js";
 import fs from "node:fs";
 import path from "node:path";
@@ -1197,6 +1197,18 @@ function collectTraffic({ sessions, dateFilter, filters, turnsStore, dayFrom, da
   return { total: shapeTraffic(total), today: shapeTraffic(byDay.get(today)), byDay };
 }
 
+// 旧无 store 路径没有拆账与请求次数：结构稳定地给出零值分项，上传字节全部记作未测量。
+function legacyTrafficBreakdown(total) {
+  const b = emptyTrafficBreakdown();
+  const upText = Number(total?.upText) || 0, upImage = Number(total?.upImage) || 0;
+  b.upText = upText;
+  b.upImage = upImage;
+  b.upBytes = upText + upImage;
+  b.parts.images = upImage;
+  b.parts.unmeasured = upText;
+  return b;
+}
+
 /**
  * @param {object|null} priceTable 已读好的价格表。由 _buildDashboardData 传入，
  *   避免同一请求内重复读盘。省略时（测试、单独调用）自己读一份作兵底。
@@ -1511,6 +1523,7 @@ function build(cache, range = "all", filters = {}, fxRate = null, turnsStore = n
     agents, models, modelOptions, providers: allProviderList, daily, hourly,
     // 明细改成服务端分页：只发当前页，行数组编码 + 列名（前端 decodeRows 解回对象）。
     details,
+    trafficBreakdown: legacyTrafficBreakdown(traffic.total),
   };
 }
 

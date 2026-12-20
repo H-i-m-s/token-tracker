@@ -11,7 +11,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { rebuildSummaryAllTx } from "./usage-summary.js";
 
-export const SCHEMA_VERSION = 4;
+export const SCHEMA_VERSION = 5;
 
 // session_key → 53 位稳定指纹（同一套双散列口径见 entry-owner.js 的 hashEntryId）。
 // 空 / null 按 "" 算：归属表不再存 session_key 原文（40 万行重复 87 字符太贵）。
@@ -56,6 +56,10 @@ const V3_TABLE_SQL = [
      up_image INTEGER NOT NULL DEFAULT 0,
      down_text INTEGER NOT NULL DEFAULT 0,
      down_media INTEGER NOT NULL DEFAULT 0,
+     up_system INTEGER NOT NULL DEFAULT 0,
+     up_tools INTEGER NOT NULL DEFAULT 0,
+     up_conversation INTEGER NOT NULL DEFAULT 0,
+     up_requests INTEGER NOT NULL DEFAULT 0,
      PRIMARY KEY (day, agent, bucket, model, provider)
    ) WITHOUT ROWID`,
   `CREATE TABLE IF NOT EXISTS summary_pending (
@@ -169,6 +173,10 @@ export const SCHEMA_SQL = [
      down_media INTEGER NOT NULL DEFAULT 0,
      elapsed_ms INTEGER,
      origin TEXT NOT NULL DEFAULT 'scan',
+     up_system INTEGER NOT NULL DEFAULT 0,
+     up_tools INTEGER NOT NULL DEFAULT 0,
+     up_conversation INTEGER NOT NULL DEFAULT 0,
+     up_requests INTEGER NOT NULL DEFAULT 0,
      PRIMARY KEY (session_key, seq)
    )`,
   `CREATE INDEX IF NOT EXISTS turns_at ON turns(at)`,
@@ -199,6 +207,9 @@ export const SCHEMA_SQL = [
      gap_ms INTEGER,
      duration_ms INTEGER,
      cost REAL NOT NULL DEFAULT 0,
+     up_system INTEGER NOT NULL DEFAULT 0,
+     up_tools INTEGER NOT NULL DEFAULT 0,
+     up_conversation INTEGER NOT NULL DEFAULT 0,
      PRIMARY KEY (session_key, call_no)
    )`,
   `CREATE INDEX IF NOT EXISTS calls_day ON calls(day)`,
@@ -375,7 +386,38 @@ export function migrateSchemaV3ToV4(db, log = () => {}) {
   return rows;
 }
 
-// 建库（父目录不存在则创建）并建表；旧库在这里按版本顺序一次性升级到 v4。
+// v4 → v5：turns / traffic_daily 末尾加 up_system / up_tools / up_conversation / up_requests，
+// calls 末尾加 up_system / up_tools / up_conversation。老行靠 DEFAULT 0 补齐——0 表示“未测量”，
+// 不伪造拆分（旧 traffic_daily 的 up_text 等既有值原样保留）。单事务，失败回滚且不写 5。
+const V5_ADD_COLUMNS = [
+  ["turns", "up_system"], ["turns", "up_tools"], ["turns", "up_conversation"], ["turns", "up_requests"],
+  ["calls", "up_system"], ["calls", "up_tools"], ["calls", "up_conversation"],
+  ["traffic_daily", "up_system"], ["traffic_daily", "up_tools"], ["traffic_daily", "up_conversation"], ["traffic_daily", "up_requests"],
+];
+
+export function migrateSchemaV4ToV5(db, log = () => {}) {
+  let added = 0;
+  db.exec("BEGIN");
+  try {
+    for (const [table, col] of V5_ADD_COLUMNS) {
+      const have = tableColumns(db, table);
+      if (!have.size) continue; // 表不存在时交给随后的 applySchema 建最新表
+      if (have.has(col)) continue;
+      db.exec(`ALTER TABLE ${table} ADD COLUMN ${col} INTEGER NOT NULL DEFAULT 0`);
+      added += 1;
+    }
+    db.prepare(META_SET_SQL).run("schema_version", JSON.stringify(5));
+    db.exec("COMMIT");
+  } catch (e) {
+    try { db.exec("ROLLBACK"); } catch {}
+    throw e;
+  }
+  log?.info?.("[token-tracker] usage.sqlite schema 升级 4 → 5：新增流量拆账列 " + added + " 个（旧数据记 0 = 未测量）");
+  try { db.exec("PRAGMA wal_checkpoint(TRUNCATE)"); } catch {}
+  return added;
+}
+
+// 建库（父目录不存在则创建）并建表；旧库在这里按版本顺序一次性升级到 v5。
 export function openDatabase(DatabaseSync, file, log = () => {}) {
   fs.mkdirSync(path.dirname(file), { recursive: true });
   const db = new DatabaseSync(file);
@@ -389,6 +431,9 @@ export function openDatabase(DatabaseSync, file, log = () => {}) {
   }
   if (readSchemaVersion(db) === 3) {
     migrateSchemaV3ToV4(db, log);
+  }
+  if (readSchemaVersion(db) === 4) {
+    migrateSchemaV4ToV5(db, log);
   }
   applySchema(db);
   // 打开时把上一次运行可能留下的 WAL 收掉（连接刚建、尚无并发读，截断失败就留给自动 checkpoint）。
@@ -471,6 +516,7 @@ export const TURN_COLS = [
   "session_key", "seq", "at", "day", "agent", "type", "provider", "model", "total",
   "input", "output", "cache_read", "cache_write", "reasoning", "calls", "failed_calls",
   "up_text", "up_image", "down_text", "down_media", "elapsed_ms", "origin",
+  "up_system", "up_tools", "up_conversation", "up_requests",
 ];
 export const TURN_INSERT_SQL = insertSql("turns", TURN_COLS);
 // 增量续扫：按主键 (session_key, seq) upsert 新增/变的轮次，旧轮次不动。
@@ -482,6 +528,7 @@ export const CALL_COLS = [
   "session_key", "turn_no", "call_no", "entry_id", "at", "day", "hour", "agent", "type",
   "provider", "model", "failed", "has_usage", "input", "output", "cache_read", "cache_write", "reasoning",
   "total", "up_text", "up_image", "down_text", "gap_ms", "duration_ms", "cost",
+  "up_system", "up_tools", "up_conversation",
 ];
 export const CALL_INSERT_SQL = insertSql("calls", CALL_COLS);
 
@@ -545,6 +592,10 @@ export function turnValues(turn, sessionKey, index = 0) {
     num(t.downMedia),
     numOrNull(t.elapsedMs),
     originOf(t.origin),
+    num(t.upSystem),
+    num(t.upTools),
+    num(t.upConversation),
+    num(t.upRequests),
   ];
 }
 
@@ -582,6 +633,9 @@ export function callValues(call, sessionKey, index = 0) {
     numOrNull(c.gapMs),
     numOrNull(c.durationMs),
     num(c.cost),
+    num(c.upSystem),
+    num(c.upTools),
+    num(c.upConversation),
   ];
 }
 
@@ -622,7 +676,7 @@ export function ledgerValues(row) {
 export default {
   SCHEMA_VERSION, SCHEMA_SQL, META_GET_SQL, META_SET_SQL,
   configureDatabase, applySchema, openDatabase, readMeta, writeMeta,
-  hashSessionKey, migrateSchemaV1ToV2, migrateSchemaV2ToV3, migrateSchemaV3ToV4,
+  hashSessionKey, migrateSchemaV1ToV2, migrateSchemaV2ToV3, migrateSchemaV3ToV4, migrateSchemaV4ToV5,
   localDay, localHour,
   SESSION_FILE_COLS, SESSION_FILE_INSERT_SQL, sessionFileValues,
   TURN_COLS, TURN_INSERT_SQL, TURN_UPSERT_SQL, turnValues,

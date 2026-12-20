@@ -9,9 +9,12 @@
 import fs from "node:fs";
 import path from "node:path";
 import zlib from "node:zlib";
+import { TURN_COLS, CALL_COLS } from "./usage-schema.js";
 
 export const LOG_FRAME_MAGIC = Buffer.from("TTLF", "ascii");
-export const LOG_FRAME_VERSION = 1;
+// v2：turns / calls 行变长（尾部新增上传拆账列）。旧 v1 帧仍可读，短行按列数补 0。
+export const LOG_FRAME_VERSION = 2;
+const LOG_FRAME_READABLE_VERSIONS = new Set([1, 2]);
 export const LOG_FRAME_HEADER_SIZE = 24;
 export const LOG_FRAME_MAX_PAYLOAD = 64 * 1024 * 1024;
 export const LOG_SEGMENT_DEFAULT_MAX_BYTES = 4 * 1024 * 1024;
@@ -26,6 +29,49 @@ const CRC_TABLE = (() => {
   }
   return table;
 })();
+
+const TURN_WIDTH = TURN_COLS.length;
+const CALL_WIDTH = CALL_COLS.length;
+
+// 行比当前列数短（旧帧/旧侧车里落盘的旧结构）时尾部补 0：新增列都是 INTEGER NOT NULL DEFAULT 0。
+function padRow(row, width) {
+  if (!Array.isArray(row) || row.length >= width) return row;
+  const out = row.slice();
+  while (out.length < width) out.push(0);
+  return out;
+}
+
+function padRows(rows, width) {
+  if (!Array.isArray(rows)) return rows;
+  let changed = false;
+  const out = rows.map((row) => {
+    const next = padRow(row, width);
+    if (next !== row) changed = true;
+    return next;
+  });
+  return changed ? out : rows;
+}
+
+/** 把操作里的 turns / calls 行补齐到当前列宽；旧帧与旧轻量侧车共用这一份。 */
+export function normalizeLogOps(ops) {
+  if (!Array.isArray(ops)) return ops;
+  let changed = false;
+  const out = ops.map((op) => {
+    if (!op || typeof op !== "object") return op;
+    let next = op;
+    if (Array.isArray(op.turns)) {
+      const turns = padRows(op.turns, TURN_WIDTH);
+      if (turns !== op.turns) next = { ...next, turns };
+    }
+    if (Array.isArray(op.calls)) {
+      const calls = padRows(op.calls, CALL_WIDTH);
+      if (calls !== op.calls) next = { ...next, calls };
+    }
+    if (next !== op) changed = true;
+    return next;
+  });
+  return changed ? out : ops;
+}
 
 export function crc32Buffer(buf) {
   let crc = 0xffffffff;
@@ -55,7 +101,7 @@ export function decodeLogFrame(buf, offset = 0) {
   if (!buf || buf.length - offset < LOG_FRAME_HEADER_SIZE) return { ok: false, reason: "truncated_header" };
   if (!buf.subarray(offset, offset + 4).equals(LOG_FRAME_MAGIC)) return { ok: false, reason: "bad_magic" };
   const version = buf.readUInt32LE(offset + 4);
-  if (version !== LOG_FRAME_VERSION) return { ok: false, reason: "bad_version" };
+  if (!LOG_FRAME_READABLE_VERSIONS.has(version)) return { ok: false, reason: "bad_version" };
   const seq = buf.readUInt32LE(offset + 12);
   const length = buf.readUInt32LE(offset + 16);
   const crc = buf.readUInt32LE(offset + 20);
@@ -74,7 +120,7 @@ export function decodeLogFrame(buf, offset = 0) {
   return {
     ok: true,
     seq,
-    ops: obj.ops,
+    ops: normalizeLogOps(obj.ops),
     bytes: LOG_FRAME_HEADER_SIZE + length,
   };
 }
@@ -203,7 +249,7 @@ export function newLogSegmentName(generation, id, now = Date.now()) {
 }
 
 export default {
-  encodeLogFrame, decodeLogFrame, readLogSegment, appendFramesToFile, truncateLogFile,
+  encodeLogFrame, decodeLogFrame, normalizeLogOps, readLogSegment, appendFramesToFile, truncateLogFile,
   createEmptyLogManifest, readLogManifest, writeLogManifestAtomic, logManifestPath,
   segmentFilePath, newLogSegmentName,
 };

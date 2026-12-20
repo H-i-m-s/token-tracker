@@ -14,8 +14,11 @@ const bytes = (s) => Buffer.byteLength(s, "utf8");
 const jsonBytes = (v) => Buffer.byteLength(JSON.stringify(v), "utf8");
 const b64 = (n) => Math.ceil(n / 3) * 4;
 
-// 与 traffic.js 里同名的三个常量（不导出，测试按口径手算同一份）。
-const UNLOGGED_SYSTEM_BYTES = 85 * 1024;
+// 与 traffic.js 里同名的常量（不导出，测试按口径手算同一份）。
+// 旧的 85 KB 基线现已拆成系统提示词 42 KB + 工具定义 43 KB，总和不变。
+const UNLOGGED_SYSTEM_PROMPT_BYTES = 42 * 1024;
+const UNLOGGED_TOOLS_BYTES = 43 * 1024;
+const UNLOGGED_SYSTEM_BYTES = UNLOGGED_SYSTEM_PROMPT_BYTES + UNLOGGED_TOOLS_BYTES;
 const IMAGE_ENVELOPE_BYTES = 80;
 const SSE_ENVELOPE_BYTES_PER_TOKEN = 120;
 
@@ -40,6 +43,14 @@ function compaction(id, parentId, summary, firstKeptEntryId, extra = {}) {
 
 function sysBytesOf(entry) {
   return jsonBytes(entry.message.sections) + jsonBytes(entry.message.toolsAdded);
+}
+
+// 上传拆账预期：sections → 系统提示词，toolsAdded → 工具定义，上下文消息 → 会话内容。
+function upExpected(sysEntry_, convBytes) {
+  const upSystem = jsonBytes(sysEntry_.message.sections) + UNLOGGED_SYSTEM_PROMPT_BYTES;
+  const upTools = jsonBytes(sysEntry_.message.toolsAdded) + UNLOGGED_TOOLS_BYTES;
+  const upText = upSystem + upTools + convBytes;
+  return { upText, upSystem, upTools, upConversation: upText - upSystem - upTools };
 }
 
 // ── 与 traffic.js 同形的代表对象 / 字节公式 ──
@@ -82,7 +93,6 @@ test("简单链：第二笔调用的上下文是 system + 它之前的全部消�
   // 故意不按行序传：上下文只能沿 parentId 走，不能靠数组顺序
   const { byCall, media } = computeSessionTraffic([a2, tr1, a1, u1, sys]);
 
-  const s = sysBytesOf(sys);
   const u1Up = upBytes("user", [textBlock("你好，世界")]);
   const a1Up = upBytes("assistant", [thinkBlock("先想一下"), textBlock("调用工具"), callBlock("read", { path: "D:/Agent/readme.md" })]);
   const tr1Up = upBytes("toolResult", [textBlock("文件内容：42")], "call_1");
@@ -97,12 +107,18 @@ test("简单链：第二笔调用的上下文是 system + 它之前的全部消�
   );
 
   assert.equal(byCall.size, 2);
-  assert.deepEqual(byCall.get("a1"), { upText: s + UNLOGGED_SYSTEM_BYTES + u1Up, upImage: 0, downText: a1Down });
+  assert.deepEqual(byCall.get("a1"), { ...upExpected(sys, u1Up), upImage: 0, downText: a1Down });
   assert.deepEqual(byCall.get("a2"), {
-    upText: s + UNLOGGED_SYSTEM_BYTES + u1Up + a1Up + tr1Up,
+    ...upExpected(sys, u1Up + a1Up + tr1Up),
     upImage: 0,
     downText: a2Down,
   });
+  // 拆账三项之和恒等于总上传文本；两个基线常量之和仍是旧的 85 KB。
+  for (const v of byCall.values()) {
+    assert.equal(v.upSystem + v.upTools + v.upConversation, v.upText);
+  }
+  assert.equal(UNLOGGED_SYSTEM_PROMPT_BYTES + UNLOGGED_TOOLS_BYTES, UNLOGGED_SYSTEM_BYTES);
+  assert.equal(UNLOGGED_SYSTEM_BYTES, 85 * 1024, "拆开后的两个常量之和仍是旧的 85 KB 基线");
   assert.equal(media.size, 0);
 });
 
@@ -139,6 +155,11 @@ test("多模态：图片按 base64/内联 data + data URL 外壳计入 upImage�
   const img3 = bytes("QUJDREVGRw==") + IMAGE_ENVELOPE_BYTES;
   assert.equal(byCall.get("a1").upImage, img1);
   assert.equal(byCall.get("a2").upImage, img1 + img2 + img3);
+  assert.equal(
+    byCall.get("a1").upSystem + byCall.get("a1").upTools + byCall.get("a1").upConversation,
+    byCall.get("a1").upText,
+    "图片不进拆账，三项之和仍等于 upText",
+  );
   assert.equal(
     byCall.get("a2").upText,
     s + UNLOGGED_SYSTEM_BYTES + u1Up + a1Up + tr1Up,
@@ -327,26 +348,26 @@ test("失败尝试也进 byCall（带 failed:true），上传与成功调用同�
   // 失败尝试全部进 byCall；没有 usage 的成功调用（a-nousage）仍不进
   assert.deepEqual([...byCall.keys()], ["a-err", "a-flag", "a-msg", "a-ok"]);
   assert.deepEqual(byCall.get("a-err"), {
-    upText: s + UNLOGGED_SYSTEM_BYTES + u1Up,
+    ...upExpected(sys, u1Up),
     upImage: 0,
     downText: downBytes(bytes("失败输出"), { input: 10 }), // output 未报 → 只剩正文
     failed: true,
   });
   assert.deepEqual(byCall.get("a-flag"), {
-    upText: s + UNLOGGED_SYSTEM_BYTES + u1Up + errUp,
+    ...upExpected(sys, u1Up + errUp),
     upImage: 0,
     downText: downBytes(bytes("标志失败"), DEFAULT_USAGE),
     failed: true,
   });
   assert.deepEqual(byCall.get("a-msg"), {
-    upText: s + UNLOGGED_SYSTEM_BYTES + u1Up + errUp + flagUp,
+    ...upExpected(sys, u1Up + errUp + flagUp),
     upImage: 0,
     downText: downBytes(bytes("消息失败"), DEFAULT_USAGE),
     failed: true,
   });
   // 成功调用的上下文照常包含失败尝试的正文
   assert.deepEqual(byCall.get("a-ok"), {
-    upText: s + UNLOGGED_SYSTEM_BYTES + u1Up + errUp + flagUp + msgUp + noUsageUp + u2Up,
+    ...upExpected(sys, u1Up + errUp + flagUp + msgUp + noUsageUp + u2Up),
     upImage: 0,
     downText: downBytes(bytes("成功回答"), DEFAULT_USAGE),
   });
@@ -360,7 +381,7 @@ test("失败尝试没有 usage：仍进 byCall，下载只算正文内容字节�
 
   const { byCall } = computeSessionTraffic([sys, u1, f]);
   assert.deepEqual(byCall.get("f"), {
-    upText: sysBytesOf(sys) + UNLOGGED_SYSTEM_BYTES + upBytes("user", [textBlock("问")]),
+    ...upExpected(sys, upBytes("user", [textBlock("问")])),
     upImage: 0,
     downText: bytes("断了"),
     failed: true,

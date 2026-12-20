@@ -622,7 +622,8 @@ test("轮次详情：/turn 从新库读，callList 带 traffic，汇总与 turns
     assert.equal(expFailed.failed, true, "byCall 里失败尝试带 failed 标记");
     assert.ok(expFailed.upText > 0 && expFailed.downText > 0, "失败尝试的流量非零");
     assert.deepEqual(failed.traffic, {
-      upText: expFailed.upText, upImage: expFailed.upImage, downText: expFailed.downText,
+      upText: expFailed.upText, upSystem: expFailed.upSystem, upTools: expFailed.upTools, upConversation: expFailed.upConversation,
+      upImage: expFailed.upImage, downText: expFailed.downText,
       upload: expFailed.upText + expFailed.upImage, download: expFailed.downText,
     });
     const okCalls = turns[1].callList.filter((c) => !c.failed);
@@ -635,7 +636,10 @@ test("轮次详情：/turn 从新库读，callList 带 traffic，汇总与 turns
 
     // 空壳（缺文件）同样有全 0 traffic
     const gone = readTurnCalls({ session: { type: "desktop", filePath: path.join(sessDir, "nope.jsonl") }, seq: 1 });
-    assert.deepEqual(gone.traffic, { upText: 0, upImage: 0, downText: 0, downMedia: 0, upload: 0, download: 0 });
+    assert.deepEqual(gone.traffic, {
+      upText: 0, upSystem: 0, upTools: 0, upConversation: 0, upImage: 0,
+      downText: 0, downMedia: 0, upload: 0, download: 0, upRequests: 0,
+    });
   } finally { dispose(); }
 });
 
@@ -707,7 +711,8 @@ test("失败尝试：流量进 conv、turns 行与天桶；token / 模型 / dail
     assert.equal(turn.totalTokens, 120, "轮次 token 合计不含失败尝试");
     const failedCall = turn.callList.find((c) => c.failed);
     assert.deepEqual(failedCall.traffic, {
-      upText: expBad.upText, upImage: expBad.upImage, downText: expBad.downText,
+      upText: expBad.upText, upSystem: expBad.upSystem, upTools: expBad.upTools, upConversation: expBad.upConversation,
+      upImage: expBad.upImage, downText: expBad.downText,
       upload: expBad.upText + expBad.upImage, download: expBad.downText,
     });
     assert.equal(turn.traffic.upText, conv.up_text);
@@ -779,4 +784,113 @@ test("mock：summary.traffic 与每日 traffic 齐全；shapeDashboard 原样过
   assert.deepEqual(shaped.summary.traffic, s, "summary.traffic 原样过桥");
   assert.deepEqual(shaped.daily, mock.daily, "每日行（含 traffic）原样过桥");
   assert.equal(shapeDashboard({ summary: {} }).summary.traffic, null, "上游没给就是 null");
+});
+
+// ───────────────────────────── 9. 上传拆账落库与 trafficBreakdown ─────────────────────────────
+
+test("上传拆账：turns / calls / traffic_daily 带新列与 upRequests；dashboard 顶层 trafficBreakdown", async () => {
+  resetSessions();
+  const sys = sysEntry("bd-sys", { preamble: "系统" }, [{ name: "read" }]);
+  const u1 = userEntry("bd-u1", "bd-sys", T(0, 5), "第一问");
+  const a1 = callEntry("bd-a1", "bd-u1", T(1), [{ type: "text", text: "第一答" }]);
+  const u2 = userEntry("bd-u2", "bd-a1", T(2), "第二问");
+  // 失败且无 usage：仍是一次上传（byCall 有值）
+  const bad = callEntry("bd-bad", "bd-u2", T(2, 30), [{ type: "text", text: "失败输出" }], {
+    usage: undefined, stopReason: "error", model: "mB", provider: "p2",
+  });
+  const a2 = callEntry("bd-a2", "bd-bad", T(3), [{ type: "text", text: "第二答" }]);
+  const entries = [sys, u1, a1, u2, bad, a2];
+  const fn = "2026-12-01T10-00-00-000Z_breakdown.jsonl";
+  writeJsonl(sessDir, fn, entries);
+
+  const { shared, ctx, dispose } = await boot();
+  try {
+    const key = `hanako::desktop::::${fn}`;
+    const exp = computeSessionTraffic(entries).byCall;
+    const rows = turnsOf(shared, key);
+    assert.equal(rows.length, 2);
+
+    const idsByTurn = [["bd-a1"], ["bd-bad", "bd-a2"]];
+    for (let i = 0; i < 2; i += 1) {
+      const row = rows[i];
+      let upText = 0, upSystem = 0, upTools = 0, upConversation = 0, upImage = 0, requests = 0;
+      for (const id of idsByTurn[i]) {
+        const raw = exp.get(id);
+        assert.ok(raw, "调用应进 byCall: " + id);
+        upText += raw.upText; upSystem += raw.upSystem; upTools += raw.upTools;
+        upConversation += raw.upConversation; upImage += raw.upImage;
+        if (raw.upText + raw.upImage > 0) requests += 1;
+      }
+      assert.equal(row.up_text, upText);
+      assert.equal(row.up_system, upSystem);
+      assert.equal(row.up_tools, upTools);
+      assert.equal(row.up_conversation, upConversation);
+      assert.equal(row.up_requests, requests, "turn 级 upRequests 按有上传的调用计数");
+      assert.equal(row.up_system + row.up_tools + row.up_conversation, row.up_text, "拆账之和恒等于 upText");
+      assert.equal(row.up_image, upImage);
+    }
+    assert.equal(rows[0].up_requests, 1);
+    assert.equal(rows[1].up_requests, 2, "失败调用也算一次请求");
+
+    // calls 行带拆账三项
+    const calls = callsOf(shared, key);
+    assert.equal(calls.length, 3);
+    for (const c of calls) {
+      const raw = exp.get(c.entry_id);
+      assert.equal(c.up_system, raw.upSystem);
+      assert.equal(c.up_tools, raw.upTools);
+      assert.equal(c.up_conversation, raw.upConversation);
+      assert.equal(c.up_text, raw.upText);
+    }
+
+    // traffic_daily 行带拆账四项
+    const td = shared.usageStore.open().prepare(
+      "SELECT * FROM traffic_daily WHERE day = ? AND agent = ? AND bucket = ? AND model = ? AND provider = ?"
+    ).get(DAY, "hanako", "desktop", "mA", "p1");
+    assert.ok(td, "当天汇总行");
+    let eUpText = 0, eUpSystem = 0, eUpTools = 0, eUpConversation = 0, eUpImage = 0, eReq = 0;
+    for (const raw of exp.values()) {
+      eUpText += raw.upText; eUpSystem += raw.upSystem; eUpTools += raw.upTools;
+      eUpConversation += raw.upConversation; eUpImage += raw.upImage;
+      if (raw.upText + raw.upImage > 0) eReq += 1;
+    }
+    assert.equal(td.up_text, eUpText);
+    assert.equal(td.up_image, eUpImage);
+    assert.equal(td.up_system, eUpSystem);
+    assert.equal(td.up_tools, eUpTools);
+    assert.equal(td.up_conversation, eUpConversation);
+    assert.equal(td.up_requests, eReq);
+
+    // 看板顶层 trafficBreakdown：与同一份数据一致
+    const d = await ctx._buildDashboardData({ range: "all" }, OPTS);
+    const tb = d.trafficBreakdown;
+    const upBytes = eUpText + eUpImage;
+    assert.equal(tb.upText, eUpText);
+    assert.equal(tb.upImage, eUpImage);
+    assert.equal(tb.upBytes, upBytes);
+    assert.equal(tb.requests, eReq);
+    assert.equal(tb.perRequest, upBytes / eReq);
+    assert.deepEqual(tb.parts, {
+      conversation: eUpConversation, tools: eUpTools, system: eUpSystem,
+      images: eUpImage, unmeasured: 0,
+    });
+    assert.deepEqual(tb.byAgent, [
+      { id: "hanako", name: "Hanako", upBytes, requests: eReq, perRequest: upBytes / eReq },
+    ]);
+    assert.deepEqual(tb.byModel, [
+      { id: "mA", name: "mA", upBytes, requests: eReq, perRequest: upBytes / eReq },
+    ]);
+    // summary.traffic 顶层字段不变
+    assert.deepEqual(Object.keys(d.summary.traffic).sort(), [
+      "downMedia", "downText", "download", "today", "total", "upImage", "upText", "upload",
+    ]);
+
+    // 筛选不会把拆账算错：按 agent 筛不到 other 时仍一致
+    const filtered = await ctx._buildDashboardData({ range: "all", agent: "other" }, OPTS);
+    assert.deepEqual(filtered.trafficBreakdown.parts, { conversation: 0, tools: 0, system: 0, images: 0, unmeasured: 0 });
+    assert.equal(filtered.trafficBreakdown.requests, 0);
+    assert.equal(filtered.trafficBreakdown.perRequest, 0);
+    assert.deepEqual(filtered.trafficBreakdown.byAgent, []);
+    assert.deepEqual(filtered.trafficBreakdown.byModel, []);
+  } finally { dispose(); }
 });

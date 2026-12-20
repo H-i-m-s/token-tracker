@@ -126,6 +126,132 @@ export function trafficTip(day) {
   ].filter(Boolean).join("\n");
 }
 
+// ── 「发往上游」：一次请求上传的字节组成 ─────────────────────────────────
+// 数据来自 dashboard.trafficBreakdown（后端聚合，可能暂缺）：
+//   { upBytes, upText, upImage, requests, perRequest,
+//     parts: { conversation, tools, system, images, unmeasured },
+//     byAgent: [{ id, name, upBytes, requests, perRequest }],
+//     byModel: [{ id, name, upBytes, requests, perRequest }] }
+// 数值一律按字节兜底（缺省 / 脏值按 0）；没有这一块或总上传为 0 时返回 null，界面据此不画卡。
+
+// 比例条与图例共用的五段，顺序固定；color 是 CSS 变量名（值在 token-tracker.css 的主题变量里）。
+export const UP_PART_SEGMENTS = [
+  { key: "conversation", label: "会话内容", color: "--tt-blue" },
+  { key: "tools", label: "工具定义", color: "--tt-orange" },
+  { key: "system", label: "系统提示词", color: "--tt-green" },
+  { key: "images", label: "图片", color: "--tt-red" },
+  { key: "unmeasured", label: "未测量", color: "--tt-t4", hint: "旧数据或无法估算的部分，未拆分" },
+];
+
+function countOf(value) {
+  const v = Number(value);
+  return Number.isFinite(v) && v > 0 ? v : 0;
+}
+
+function breakdownRows(rows) {
+  const list = Array.isArray(rows) ? rows : [];
+  return list
+    .filter((row) => row && typeof row === "object")
+    .map((row) => {
+      const id = row.id == null ? "" : String(row.id);
+      const name = row.name == null ? "" : String(row.name);
+      return {
+        id,
+        name: name || id,
+        upBytes: bytesOf(row.upBytes),
+        requests: countOf(row.requests),
+        perRequest: bytesOf(row.perRequest),
+      };
+    });
+}
+
+/** dashboard.trafficBreakdown 的规范化。缺失、不是对象或 upBytes <= 0 时返回 null。 */
+export function trafficBreakdownOf(dashboard) {
+  const raw = dashboard?.trafficBreakdown;
+  if (!raw || typeof raw !== "object") return null;
+  const upBytes = bytesOf(raw.upBytes);
+  if (!(upBytes > 0)) return null;
+  const parts = raw.parts && typeof raw.parts === "object" ? raw.parts : {};
+  return {
+    upBytes,
+    upText: bytesOf(raw.upText),
+    upImage: bytesOf(raw.upImage),
+    requests: countOf(raw.requests),
+    perRequest: bytesOf(raw.perRequest),
+    parts: {
+      conversation: bytesOf(parts.conversation),
+      tools: bytesOf(parts.tools),
+      system: bytesOf(parts.system),
+      images: bytesOf(parts.images),
+      unmeasured: bytesOf(parts.unmeasured),
+    },
+    byAgent: breakdownRows(raw.byAgent),
+    byModel: breakdownRows(raw.byModel),
+  };
+}
+
+// 占比的展示文本：四舍五入到整百分比；非零但不足 1% 写「<1%」。
+function shareText(value, whole) {
+  const pct = (value / whole) * 100;
+  if (pct < 1) return "<1%";
+  return `${Math.round(pct)}%`;
+}
+
+/**
+ * 比例条与图例共用的分段：只保留 >0 的项，顺序同 UP_PART_SEGMENTS。
+ * share 是占总上传（upBytes）的比例，画条时交给 flex-grow 按比例分配；
+ * percentText 是图例上那句；title 是悬停浮层文案（名称、字节、占比，未测量再附一句说明）。
+ */
+export function trafficBreakdownParts(bd) {
+  if (!bd || !(bd.upBytes > 0)) return [];
+  const out = [];
+  for (const seg of UP_PART_SEGMENTS) {
+    const value = bytesOf(bd.parts?.[seg.key]);
+    if (!(value > 0)) continue;
+    const share = value / bd.upBytes;
+    const percentText = shareText(value, bd.upBytes);
+    const title = [`${seg.label}：${formatBytes(value)}（${percentText}）`, seg.hint].filter(Boolean).join("\n");
+    out.push({ ...seg, value, share, percentText, title });
+  }
+  return out;
+}
+
+/** 整条比例条的读屏描述（没有分段时给空串）。 */
+export function trafficBreakdownBarLabel(parts) {
+  const list = Array.isArray(parts) ? parts : [];
+  if (!list.length) return "";
+  return "发往上游的组成：" + list.map((p) => `${p.label} ${formatBytes(p.value)}（${p.percentText}）`).join("，");
+}
+
+/** 卡片头部右侧那句：「每个请求约 X」；没发过请求或没有均值时写「每个请求约 —」（版式保持稳定）。 */
+export function trafficBreakdownEach(bd) {
+  if (!bd || !(bd.requests > 0) || !(bd.perRequest > 0)) return "每个请求约 —";
+  return `每个请求约 ${formatBytes(bd.perRequest)}`;
+}
+
+/** 表里「每个请求」一格：确实发过请求且均值有效才给字节数，否则「—」。 */
+export function trafficBreakdownEachCell(row) {
+  if (!row || !(row.requests > 0) || !(row.perRequest > 0)) return "—";
+  return formatBytes(row.perRequest);
+}
+
+/**
+ * 两栏表用的行：丢掉零字节的行，按 upBytes 降序（同值保持原顺序），至多 limit 行。
+ * barPct 是行内细条宽度，以本表最大值为 100。
+ */
+export function trafficBreakdownTop(rows, limit = 8) {
+  const sorted = (Array.isArray(rows) ? rows : [])
+    .filter((row) => row && bytesOf(row.upBytes) > 0)
+    .sort((a, b) => bytesOf(b.upBytes) - bytesOf(a.upBytes));
+  if (!sorted.length) return [];
+  const max = bytesOf(sorted[0].upBytes);
+  const cap = Math.max(1, Math.floor(Number(limit) || 1));
+  return sorted.slice(0, cap).map((row) => {
+    const upBytes = bytesOf(row.upBytes);
+    return { ...row, upBytes, barPct: (upBytes / max) * 100 };
+  });
+}
+
 /**
  * 横轴日期刻度的下标抽稀：至多约 maxLabels 个，首日必标；末日离上一个刻度够远才补，
  * 太近就不补（免得两个标签叠在一起）。

@@ -97,7 +97,7 @@ function splitTurns(text) {
         calls: 0, failedCalls: 0,
         firstTs: evTs, lastTs: evTs,
         callList: [], callIds: [], mediaIds: pendingMediaIds,
-        traffic: { upText: 0, upImage: 0, downText: 0, downMedia: 0 },
+        traffic: { upText: 0, upSystem: 0, upTools: 0, upConversation: 0, upImage: 0, downText: 0, downMedia: 0, upRequests: 0 },
       };
       pendingMediaIds = [];
     }
@@ -146,6 +146,9 @@ function splitTurns(text) {
 
   // 流量：整份文件按 traffic.js 口径算一次（上下文、system、compaction、媒体大小），再回填到各轮。
   const { byCall, media } = computeSessionTraffic(entries);
+  const zeroCallTraffic = () => ({
+    upText: 0, upSystem: 0, upTools: 0, upConversation: 0, upImage: 0, downText: 0, upload: 0, download: 0,
+  });
   for (const t of turns) {
     for (let i = 0; i < t.callList.length; i++) {
       const id = t.callIds[i];
@@ -153,11 +156,20 @@ function splitTurns(text) {
       // 没有 id 的调用不进 byCall：给全 0，不拿相邻调用的数字充数。
       // 失败尝试同样在 byCall 里（带 failed 标记）：「失败」不等于「没发出」，字节照计。
       t.callList[i].traffic = raw
-        ? { upText: raw.upText, upImage: raw.upImage, downText: raw.downText, upload: raw.upText + raw.upImage, download: raw.downText }
-        : { upText: 0, upImage: 0, downText: 0, upload: 0, download: 0 };
-      t.traffic.upText += t.callList[i].traffic.upText;
-      t.traffic.upImage += t.callList[i].traffic.upImage;
-      t.traffic.downText += t.callList[i].traffic.downText;
+        ? {
+          upText: raw.upText, upSystem: raw.upSystem, upTools: raw.upTools, upConversation: raw.upConversation,
+          upImage: raw.upImage, downText: raw.downText, upload: raw.upText + raw.upImage, download: raw.downText,
+        }
+        : zeroCallTraffic();
+      const tr = t.callList[i].traffic;
+      t.traffic.upText += tr.upText;
+      t.traffic.upSystem += tr.upSystem;
+      t.traffic.upTools += tr.upTools;
+      t.traffic.upConversation += tr.upConversation;
+      t.traffic.upImage += tr.upImage;
+      t.traffic.downText += tr.downText;
+      // 每次调用只要有上传（文本或图片）就算一次请求。
+      if (tr.upText + tr.upImage > 0) t.traffic.upRequests += 1;
     }
     for (const id of t.mediaIds) t.traffic.downMedia += (id != null && media.get(id)) || 0;
   }
@@ -167,7 +179,10 @@ function splitTurns(text) {
 function finalizeTurn(t) {
   const elapsedMs = (Number.isFinite(t.firstTs) && Number.isFinite(t.lastTs)) ? (t.lastTs - t.firstTs) : null;
   const truncated = t.callList.length > CALL_LIMIT;
-  const tr = t.traffic || { upText: 0, upImage: 0, downText: 0, downMedia: 0 };
+  const tr = t.traffic || {
+    upText: 0, upSystem: 0, upTools: 0, upConversation: 0, upImage: 0,
+    downText: 0, downMedia: 0, upRequests: 0,
+  };
   return {
     ok: true,
     seq: null,
@@ -182,7 +197,11 @@ function finalizeTurn(t) {
     calls: t.calls, failedCalls: t.failedCalls,
     elapsedMs,
     truncated,
-    traffic: { upText: tr.upText, upImage: tr.upImage, downText: tr.downText, downMedia: tr.downMedia, upload: tr.upText + tr.upImage, download: tr.downText + tr.downMedia },
+    traffic: {
+      upText: tr.upText, upSystem: tr.upSystem, upTools: tr.upTools, upConversation: tr.upConversation,
+      upImage: tr.upImage, downText: tr.downText, downMedia: tr.downMedia,
+      upload: tr.upText + tr.upImage, download: tr.downText + tr.downMedia, upRequests: tr.upRequests || 0,
+    },
     callList: truncated ? t.callList.slice(0, CALL_LIMIT) : t.callList,
   };
 }
@@ -203,7 +222,10 @@ function emptyShell(seq, kind, filePath, fileExists) {
     calls: 0, failedCalls: 0,
     elapsedMs: null,
     truncated: false,
-    traffic: { upText: 0, upImage: 0, downText: 0, downMedia: 0, upload: 0, download: 0 },
+    traffic: {
+      upText: 0, upSystem: 0, upTools: 0, upConversation: 0, upImage: 0,
+      downText: 0, downMedia: 0, upload: 0, download: 0, upRequests: 0,
+    },
     callList: [],
     fileSize: null, turnCount: null,
   };

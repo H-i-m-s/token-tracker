@@ -336,13 +336,16 @@ test("新库：_readTurnCalls 走 readTurnCallsFromStore，返回形状与旧一
   assert.equal(t1.elapsedMs, 1500);
   assert.equal(t1.turnCount, 2);
   assert.equal(t1.truncated, false);
-  assert.deepEqual(t1.traffic, { upText: 100, upImage: 10, downText: 50, downMedia: 5, upload: 110, download: 55, total: 165 });
+  assert.deepEqual(t1.traffic, {
+    upText: 100, upImage: 10, downText: 50, downMedia: 5, upload: 110, download: 55, total: 165,
+    upSystem: 0, upTools: 0, upConversation: 0, upRequests: 0,
+  });
   assert.equal(t1.callList.length, 3);
   assert.deepEqual(t1.callList[0], {
     time: `${TODAY}T12:00:00`, model: "mA", provider: "provA",
     input: 100, output: 80, cacheRead: 420, cacheWrite: 50, reasoning: 10, totalTokens: 600,
     failed: false, gapMs: 100,
-    traffic: { upText: 60, upImage: 5, downText: 30, upload: 65, download: 30 },
+    traffic: { upText: 60, upSystem: 0, upTools: 0, upConversation: 0, upImage: 5, downText: 30, upload: 65, download: 30 },
   });
   assert.equal(t1.callList[2].failed, true, "失败调用仍在逐次列表里（带 failed 标记）");
 
@@ -400,7 +403,7 @@ test("新库：_buildDiagnostics 从 usage.sqlite 数表行数 / 分组账本 / 
   assert.equal(d.db.walBytes, fs.existsSync(file + "-wal") ? fs.statSync(file + "-wal").size : 0);
 
   assert.equal(d.store, "usage");
-  assert.deepEqual(d.cache, { version: 4, lastScan: "2026-12-19T01:00:00.000Z", ready: true });
+  assert.deepEqual(d.cache, { version: 5, lastScan: "2026-12-19T01:00:00.000Z", ready: true });
   assert.deepEqual(d.scanLog, { count: 0 }, "新库体检报扫描日志行数");
   assert.equal(d.persist, null, "新路 persist 给 null（旧持久化统计不属于新库）");
   assert.equal(d.payload, null, "不点「量一次」就不重算整份看板");

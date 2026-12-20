@@ -336,7 +336,7 @@ function report(store, extra = {}) {
   });
 }
 
-test("v2 → v3 升级：单事务建表回填、版本 4、失败整体回滚且不写 3", SKIP, () => {
+test("v2 → v3 升级：单事务建表回填、版本 5、失败整体回滚且不写 3", SKIP, () => {
   const { file, store } = seedFixture();
   store.close();
   // 回到 v2 结构：删掉预聚合表与 v4 账本小表，版本号改回 2（真实数据保留在明细表）
@@ -353,9 +353,10 @@ test("v2 → v3 升级：单事务建表回填、版本 4、失败整体回滚�
   const migrated = openUsageStore({ DatabaseSync, file, log: cap });
   try {
     assert.equal(migrated.getSchemaVersion(), SCHEMA_VERSION);
-    assert.equal(migrated.getSchemaVersion(), 4);
+    assert.equal(migrated.getSchemaVersion(), 5);
     assert.ok(logs.some((l) => l.includes("schema 升级 2 → 3")), "升级要留日志");
     assert.ok(logs.some((l) => l.includes("schema 升级 3 → 4")), "v2 库要顺序升到 v4");
+    assert.ok(logs.some((l) => l.includes("schema 升级 4 → 5")), "v2 库要顺序升到 v5");
     assert.equal(scalar(file, "SELECT COUNT(*) AS n FROM summary_pending"), 0, "回填后不残留 pending");
 
     const facts = allRows(file, "SELECT * FROM usage_facts ORDER BY day, hour, agent, bucket, model, provider");
@@ -428,7 +429,7 @@ test("v2 → v3 升级：单事务建表回填、版本 4、失败整体回滚�
   }
   const fixed = openUsageStore({ DatabaseSync, file: failFile, log });
   try {
-    assert.equal(fixed.getSchemaVersion(), 4);
+    assert.equal(fixed.getSchemaVersion(), 5);
     assert.equal(scalar(failFile, "SELECT COUNT(*) AS n FROM usage_facts"), 1, "清障后重试回填成功");
     assert.equal(scalar(failFile, "SELECT total FROM usage_facts"), 10);
   } finally { fixed.close(); }
@@ -600,7 +601,7 @@ test("迁移路径也填充汇总：migrateLegacyStore 归档账本", SKIP, asyn
   assert.equal(res.migrated, true);
   const s = openUsageStore({ DatabaseSync, file: target, log });
   try {
-    assert.equal(s.getSchemaVersion(), 4);
+    assert.equal(s.getSchemaVersion(), 5);
     assert.equal(s.hasPendingSummary(), false);
     const facts = allRows(target, "SELECT * FROM usage_facts ORDER BY day, hour");
     assert.equal(facts.length, 2, "迁移后汇总已回填");

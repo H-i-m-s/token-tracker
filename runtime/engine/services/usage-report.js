@@ -170,6 +170,27 @@ function shapeTraffic(t) {
   return { upText, upImage, downText, downMedia, upload, download, total: upload + download };
 }
 
+// 发往上游客流量的拆账：看板顶层新增字段，不改 summary.traffic / daily 的形状。
+// 旧数据没有分项（全 0）也没记请求次数：unmeasured = upText（未测量部分）。
+export function emptyTrafficBreakdown() {
+  return {
+    upBytes: 0, upText: 0, upImage: 0, requests: 0, perRequest: 0,
+    parts: { conversation: 0, tools: 0, system: 0, images: 0, unmeasured: 0 },
+    byAgent: [], byModel: [],
+  };
+}
+
+// 轮次详情的 traffic：原四个流量字段 + 派生合计，再带上游拆账与请求次数。
+function shapeTurnTraffic(t) {
+  return {
+    ...shapeTraffic(t),
+    upSystem: num(t?.upSystem),
+    upTools: num(t?.upTools),
+    upConversation: num(t?.upConversation),
+    upRequests: num(t?.upRequests),
+  };
+}
+
 // 连接级预编译语句缓存：同一个 DatabaseSync 对象上的同名 SQL 只 prepare 一次。
 // close() 之后再 open() 会拿到新的连接对象，旧缓存随 WeakMap 自动失效。
 const stmtCache = new WeakMap();
@@ -541,6 +562,59 @@ export function buildUsageReport({
       if (day) trByDay.set(day, { upText, upImage, downText, downMedia });
     });
 
+  // 流量拆账（顶层 trafficBreakdown）：同一套 range + 四个筛选直接聚合 traffic_daily。
+  // 只统计上传字节 > 0 的分组；requests=0 时 perRequest 给 0；无流量时结构稳定地给零值。
+  const tbTotals = one(db,
+    "SELECT COALESCE(SUM(d.up_text), 0) AS up_text, COALESCE(SUM(d.up_image), 0) AS up_image, " +
+    "COALESCE(SUM(d.up_system), 0) AS up_system, COALESCE(SUM(d.up_tools), 0) AS up_tools, " +
+    "COALESCE(SUM(d.up_conversation), 0) AS up_conversation, COALESCE(SUM(d.up_requests), 0) AS up_requests " +
+    "FROM traffic_daily d" + trw.sql,
+    trw.params);
+  const tbByAgent = [];
+  eachRow(db,
+    "SELECT d.agent AS id, SUM(d.up_text + d.up_image) AS up_bytes, SUM(d.up_requests) AS requests " +
+    "FROM traffic_daily d" + trw.sql + " GROUP BY d.agent",
+    trw.params,
+    (r) => {
+      const upBytes = num(r.up_bytes), requests = num(r.requests);
+      if (upBytes <= 0) return;
+      const id = r.id == null ? "" : String(r.id);
+      tbByAgent.push({ id, name: names[id] || id, upBytes, requests, perRequest: requests > 0 ? upBytes / requests : 0 });
+    });
+  tbByAgent.sort((a, b) => b.upBytes - a.upBytes || compareText(a.id, b.id));
+  const tbByModel = [];
+  eachRow(db,
+    "SELECT d.model AS id, SUM(d.up_text + d.up_image) AS up_bytes, SUM(d.up_requests) AS requests " +
+    "FROM traffic_daily d" + trw.sql + " GROUP BY d.model",
+    trw.params,
+    (r) => {
+      const upBytes = num(r.up_bytes), requests = num(r.requests);
+      if (upBytes <= 0) return;
+      const id = r.id == null ? "" : String(r.id);
+      tbByModel.push({ id, name: id, upBytes, requests, perRequest: requests > 0 ? upBytes / requests : 0 });
+    });
+  tbByModel.sort((a, b) => b.upBytes - a.upBytes || compareText(a.id, b.id));
+  const tbUpText = num(tbTotals?.up_text), tbUpImage = num(tbTotals?.up_image);
+  const tbSystem = num(tbTotals?.up_system), tbTools = num(tbTotals?.up_tools);
+  const tbConversation = num(tbTotals?.up_conversation), tbRequests = num(tbTotals?.up_requests);
+  const tbUpBytes = tbUpText + tbUpImage;
+  const trafficBreakdown = {
+    upBytes: tbUpBytes,
+    upText: tbUpText,
+    upImage: tbUpImage,
+    requests: tbRequests,
+    perRequest: tbRequests > 0 ? tbUpBytes / tbRequests : 0,
+    parts: {
+      conversation: tbConversation,
+      tools: tbTools,
+      system: tbSystem,
+      images: tbUpImage,
+      unmeasured: Math.max(tbUpText - (tbConversation + tbTools + tbSystem), 0),
+    },
+    byAgent: tbByAgent,
+    byModel: tbByModel,
+  };
+
   const daily = [...dailyAgg.keys()].sort().map((d) => {
     const x = dailyAgg.get(d);
     return {
@@ -789,6 +863,7 @@ export function buildUsageReport({
     daily,
     hourly,
     details,
+    trafficBreakdown,
   };
 }
 
@@ -820,7 +895,10 @@ function emptyShell(seq, kind, filePath, fileExists) {
     calls: 0, failedCalls: 0,
     elapsedMs: null,
     truncated: false,
-    traffic: { upText: 0, upImage: 0, downText: 0, downMedia: 0, upload: 0, download: 0 },
+    traffic: {
+      upText: 0, upImage: 0, downText: 0, downMedia: 0, upload: 0, download: 0,
+      upSystem: 0, upTools: 0, upConversation: 0, upRequests: 0,
+    },
     callList: [],
     fileSize: null,
     turnCount: null,
@@ -838,7 +916,11 @@ function callRowToCall(c) {
     totalTokens: num(c.total),
     failed: Number(c.failed) === 1,
     gapMs: c.gap_ms == null ? null : Number(c.gap_ms),
-    traffic: { upText, upImage, downText, upload: upText + upImage, download: downText },
+    traffic: {
+      upText,
+      upSystem: num(c.up_system), upTools: num(c.up_tools), upConversation: num(c.up_conversation),
+      upImage, downText, upload: upText + upImage, download: downText,
+    },
   };
 }
 
@@ -896,7 +978,10 @@ export function readTurnCallsFromStore({ store, sessionKey, seq, log = () => {} 
       calls: num(turn.calls), failedCalls: num(turn.failed_calls),
       elapsedMs: turn.elapsed_ms == null ? null : Number(turn.elapsed_ms),
       truncated,
-      traffic: shapeTraffic({ upText: turn.up_text, upImage: turn.up_image, downText: turn.down_text, downMedia: turn.down_media }),
+      traffic: shapeTurnTraffic({
+        upText: turn.up_text, upImage: turn.up_image, downText: turn.down_text, downMedia: turn.down_media,
+        upSystem: turn.up_system, upTools: turn.up_tools, upConversation: turn.up_conversation, upRequests: turn.up_requests,
+      }),
       callList,
       fileSize: sf ? Number(sf.size) : null,
       turnCount,
@@ -909,5 +994,5 @@ export function readTurnCallsFromStore({ store, sessionKey, seq, log = () => {} 
 
 export default {
   buildUsageReport, buildUsageDetails, readTurnCallsFromStore,
-  toList, resolveDateRange, normalizeReportFilters, encodeRows, ROW_COLS,
+  toList, resolveDateRange, normalizeReportFilters, encodeRows, ROW_COLS, emptyTrafficBreakdown,
 };

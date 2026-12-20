@@ -224,10 +224,10 @@ function buildV1Database(file) {
 
 // ───────────────────────────── 存储层 ─────────────────────────────
 
-test("新库建表：十一张表、索引齐全、schema_version=4、WAL；meta 按 JSON 读写", SKIP, () => {
+test("新库建表：十一张表、索引齐全、schema_version=5、WAL；meta 按 JSON 读写", SKIP, () => {
   const file = path.join(tempDir(), "usage.sqlite");
   const store = openUsageStore({ DatabaseSync, file, log });
-  assert.equal(store.getSchemaVersion(), 4);
+  assert.equal(store.getSchemaVersion(), 5);
 
   const tables = all(file, "SELECT name FROM sqlite_master WHERE type = 'table'").map((r) => r.name);
   for (const t of ["meta", "session_files", "turns", "calls", "ledger_entries", "entry_claims", "scan_log", "usage_facts", "traffic_daily", "summary_pending", "ledger_daily"]) {
@@ -261,6 +261,7 @@ test("新库建表：十一张表、索引齐全、schema_version=4、WAL；meta
     "session_key", "turn_no", "call_no", "entry_id", "at", "day", "hour", "agent", "type",
     "provider", "model", "failed", "has_usage", "input", "output", "cache_read", "cache_write", "reasoning",
     "total", "up_text", "up_image", "down_text", "gap_ms", "duration_ms", "cost",
+    "up_system", "up_tools", "up_conversation",
   ]);
   const hasUsageCol = callCols.find((c) => c.name === "has_usage");
   assert.equal(hasUsageCol.notnull, 1);
@@ -276,7 +277,7 @@ test("新库建表：十一张表、索引齐全、schema_version=4、WAL；meta
 
   // 再打开：幂等、不抛，值还在
   const again = openUsageStore({ DatabaseSync, file, log });
-  assert.equal(again.getSchemaVersion(), 4);
+  assert.equal(again.getSchemaVersion(), 5);
   assert.equal(again.getMeta("last_scan"), "2026-12-19T00:00:00.000Z");
   assert.deepEqual(again.getMeta("agent_names"), { hanako: "小花" });
   assert.equal(again.getMeta("migration_pending"), 1);
@@ -329,6 +330,7 @@ test("replaceSession：turns / calls 列值正确、缺失值给默认、session
       total: 1200, input: 1000, output: 200, cache_read: 400, cache_write: 50, reasoning: 10,
       calls: 2, failed_calls: 1, up_text: 300, up_image: 20, down_text: 500, down_media: 40,
       elapsed_ms: 1500, origin: "scan",
+      up_system: 0, up_tools: 0, up_conversation: 0, up_requests: 0,
     },
     {
       session_key: key, seq: 2, at: "2026-12-01T09:30:00", day: "2026-12-01",
@@ -336,6 +338,7 @@ test("replaceSession：turns / calls 列值正确、缺失值给默认、session
       total: 800, input: null, output: null, cache_read: null, cache_write: null, reasoning: null,
       calls: null, failed_calls: 0, up_text: 0, up_image: 0, down_text: 0, down_media: 0,
       elapsed_ms: null, origin: "scan",
+      up_system: 0, up_tools: 0, up_conversation: 0, up_requests: 0,
     },
   ]);
 
@@ -346,18 +349,21 @@ test("replaceSession：turns / calls 列值正确、缺失值给默认、session
       agent: "hanako", type: "channel", provider: "anthropic", model: "claude", failed: 0, has_usage: 1,
       input: 10, output: 2, cache_read: 3, cache_write: 1, reasoning: 0, total: 12,
       up_text: 5, up_image: 1, down_text: 7, gap_ms: 120, duration_ms: 800, cost: 0.01,
+      up_system: 0, up_tools: 0, up_conversation: 0,
     },
     {
       session_key: key, turn_no: 1, call_no: 2, entry_id: "e-fail", at: "2026-12-01T09:00:00", day: "2026-12-01", hour: 9,
       agent: "hanako", type: "channel", provider: "anthropic", model: "claude", failed: 1, has_usage: 1,
       input: 100, output: 0, cache_read: 0, cache_write: 0, reasoning: 0, total: 100,
       up_text: 0, up_image: 0, down_text: 0, gap_ms: null, duration_ms: null, cost: 0,
+      up_system: 0, up_tools: 0, up_conversation: 0,
     },
     {
       session_key: key, turn_no: 2, call_no: 3, entry_id: null, at: "2026-12-01T09:29:00", day: "2026-12-01", hour: 9,
       agent: "hanako", type: "channel", provider: "", model: "", failed: 0, has_usage: 0,
       input: 0, output: 0, cache_read: 0, cache_write: 0, reasoning: 0, total: 5,
       up_text: 0, up_image: 0, down_text: 0, gap_ms: null, duration_ms: null, cost: 0,
+      up_system: 0, up_tools: 0, up_conversation: 0,
     },
   ]);
 
@@ -499,7 +505,7 @@ test("v1 → v2 升级：entry_claims 改存 owner 指纹、旧索引清理、�
   const cap = { info: (...a) => logs.push(a.join(" ")), warn: (...a) => logs.push(a.join(" ")), error() {} };
   const store = openUsageStore({ DatabaseSync, file, log: cap });
   try {
-    assert.equal(store.getSchemaVersion(), 4);
+    assert.equal(store.getSchemaVersion(), 5);
     assert.ok(logs.some((l) => l.includes("schema 升级 1 → 2")), "升级要留日志");
 
     const cols = all(file, "PRAGMA table_info(entry_claims)");
@@ -533,7 +539,7 @@ test("v1 → v2 升级：entry_claims 改存 owner 指纹、旧索引清理、�
     // 再打开幂等：版本仍为 4、不重跑升级、行数不变
     logs.length = 0;
     const again = openUsageStore({ DatabaseSync, file, log: cap });
-    assert.equal(again.getSchemaVersion(), 4);
+    assert.equal(again.getSchemaVersion(), 5);
     assert.ok(!logs.some((l) => l.includes("schema 升级")), "第二次打开不重跑升级");
     assert.equal(all(file, "SELECT COUNT(*) AS n FROM entry_claims")[0].n, 4);
 
@@ -575,7 +581,7 @@ test("v1 → v2 升级失败：整事务回滚，版本号不写 2，旧表与�
   fix.close();
   const store = openUsageStore({ DatabaseSync, file, log });
   try {
-    assert.equal(store.getSchemaVersion(), 4);
+    assert.equal(store.getSchemaVersion(), 5);
     assert.deepEqual(all(file, "PRAGMA table_info(entry_claims)").map((c) => c.name), ["entry_id", "owner"]);
     assert.equal(all(file, "SELECT COUNT(*) AS n FROM entry_claims")[0].n, 4);
   } finally {
@@ -711,7 +717,7 @@ test("migrateLegacyStore：sessions / turns / meta / archive 全量迁移，旧�
   assert.deepEqual(leftover(dir, ".migrating"), []);
 
   const store = openUsageStore({ DatabaseSync, file: target, log });
-  assert.equal(store.getSchemaVersion(), 4);
+  assert.equal(store.getSchemaVersion(), 5);
   assert.equal(store.getMeta("migration_pending"), 1);
   assert.equal(store.getMeta("archive_updated_at"), "2026-12-11T22:33:44.000Z", "最后一条 meta 的 updatedAt 为准");
   assert.equal(store.getMeta("last_scan"), "2026-12-10T11:22:33.000Z");
@@ -749,6 +755,7 @@ test("migrateLegacyStore：sessions / turns / meta / archive 全量迁移，旧�
       total: 1200, input: 1000, output: 200, cache_read: 400, cache_write: null, reasoning: null,
       calls: 2, failed_calls: 0, up_text: 300, up_image: 20, down_text: 500, down_media: 40,
       elapsed_ms: null, origin: "legacy",
+      up_system: 0, up_tools: 0, up_conversation: 0, up_requests: 0,
     },
     {
       session_key: SESSION_KEY_1, seq: 2, at: "2026-12-01T09:00:00", day: "2026-12-01",
@@ -756,6 +763,7 @@ test("migrateLegacyStore：sessions / turns / meta / archive 全量迁移，旧�
       total: 800, input: 700, output: 100, cache_read: null, cache_write: null, reasoning: null,
       calls: 1, failed_calls: 0, up_text: 10, up_image: 0, down_text: 20, down_media: 0,
       elapsed_ms: null, origin: "legacy",
+      up_system: 0, up_tools: 0, up_conversation: 0, up_requests: 0,
     },
     {
       session_key: SESSION_KEY_2, seq: 1, at: "2026-12-02T10:00:00", day: "2026-12-02",
@@ -763,6 +771,7 @@ test("migrateLegacyStore：sessions / turns / meta / archive 全量迁移，旧�
       total: 500, input: 400, output: 100, cache_read: 50, cache_write: null, reasoning: null,
       calls: 1, failed_calls: 0, up_text: 0, up_image: 0, down_text: 0, down_media: 0,
       elapsed_ms: null, origin: "legacy",
+      up_system: 0, up_tools: 0, up_conversation: 0, up_requests: 0,
     },
   ]);
 
@@ -863,7 +872,7 @@ test("旧 cache 整体读不了：不拦迁移（skippedCache:true），照常�
   assert.deepEqual(leftover(dir, ".migrating"), []);
 
   const store = openUsageStore({ DatabaseSync, file: target, log });
-  assert.equal(store.getSchemaVersion(), 4);
+  assert.equal(store.getSchemaVersion(), 5);
   assert.equal(store.getMeta("migration_pending"), 1);
   assert.equal(store.getMeta("archive_updated_at"), "2026-12-11T22:33:44.000Z");
   assert.deepEqual(store.listSessionFiles(), []);
@@ -912,7 +921,7 @@ test("迁移中断：目标已存在不碰；临时库残留先清再建；写�
   assert.ok(fs.existsSync(targetB));
   assert.deepEqual(leftover(dir, ".migrating"), []);
   const s = openUsageStore({ DatabaseSync, file: targetB, log });
-  assert.equal(s.getSchemaVersion(), 4);
+  assert.equal(s.getSchemaVersion(), 5);
   assert.equal(s.countLedgerEntries(), 3);
   assert.equal(s.listSessionFiles().length, 2);
   assert.equal(s.getMeta("migration_pending"), 1);

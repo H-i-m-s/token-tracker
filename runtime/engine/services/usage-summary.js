@@ -22,8 +22,9 @@ const FACT_INSERT_SQL =
   "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
 
 const TRAFFIC_INSERT_SQL =
-  "INSERT INTO traffic_daily (day, agent, bucket, model, provider, up_text, up_image, down_text, down_media) " +
-  "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)";
+  "INSERT INTO traffic_daily (day, agent, bucket, model, provider, up_text, up_image, down_text, down_media, " +
+  "up_system, up_tools, up_conversation, up_requests) " +
+  "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
 
 const LEDGER_DAILY_INSERT_SQL =
   "INSERT INTO ledger_daily (day, agent, kind, model, provider, total) VALUES (?, ?, ?, ?, ?, ?)";
@@ -37,15 +38,19 @@ const FACT_UPSERT_SQL =
   "assistant = assistant + excluded.assistant";
 
 const TRAFFIC_UPSERT_SQL =
-  "INSERT INTO traffic_daily (day, agent, bucket, model, provider, up_text, up_image, down_text, down_media) " +
-  "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) " +
+  "INSERT INTO traffic_daily (day, agent, bucket, model, provider, up_text, up_image, down_text, down_media, " +
+  "up_system, up_tools, up_conversation, up_requests) " +
+  "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) " +
   "ON CONFLICT(day, agent, bucket, model, provider) DO UPDATE SET " +
   "up_text = up_text + excluded.up_text, up_image = up_image + excluded.up_image, " +
-  "down_text = down_text + excluded.down_text, down_media = down_media + excluded.down_media";
+  "down_text = down_text + excluded.down_text, down_media = down_media + excluded.down_media, " +
+  "up_system = up_system + excluded.up_system, up_tools = up_tools + excluded.up_tools, " +
+  "up_conversation = up_conversation + excluded.up_conversation, up_requests = up_requests + excluded.up_requests";
 
 const TRAFFIC_DELETE_IF_ZERO_SQL =
   "DELETE FROM traffic_daily WHERE day = ? AND agent = ? AND bucket = ? AND model = ? AND provider = ? " +
-  "AND up_text = 0 AND up_image = 0 AND down_text = 0 AND down_media = 0";
+  "AND up_text = 0 AND up_image = 0 AND down_text = 0 AND down_media = 0 " +
+  "AND up_system = 0 AND up_tools = 0 AND up_conversation = 0 AND up_requests = 0";
 
 // 类型 → 事实/流量桶；与 BUCKET_EXPR 同映射。
 export function bucketOfType(type) {
@@ -121,7 +126,7 @@ function addFact(map, day, hour, agent, bucket, model, provider, total, input, o
   e.cache_read += num(cacheRead); e.cache_write += num(cacheWrite); e.assistant += num(assistant);
 }
 
-function addTraffic(map, day, agent, bucket, model, provider, upText, upImage, downText, downMedia) {
+function addTraffic(map, day, agent, bucket, model, provider, upText, upImage, downText, downMedia, upSystem, upTools, upConversation, upRequests) {
   const d = text(day);
   const a = text(agent);
   const b = text(bucket);
@@ -133,11 +138,14 @@ function addTraffic(map, day, agent, bucket, model, provider, upText, upImage, d
     e = {
       day: d, agent: a, bucket: b, model: m, provider: p,
       up_text: 0, up_image: 0, down_text: 0, down_media: 0,
+      up_system: 0, up_tools: 0, up_conversation: 0, up_requests: 0,
     };
     map.set(key, e);
   }
   e.up_text += num(upText); e.up_image += num(upImage);
   e.down_text += num(downText); e.down_media += num(downMedia);
+  e.up_system += num(upSystem); e.up_tools += num(upTools);
+  e.up_conversation += num(upConversation); e.up_requests += num(upRequests);
 }
 
 function addLedger(map, day, agent, kind, model, provider, total) {
@@ -161,6 +169,16 @@ function scopeCond(alias, days, hasWhere) {
     sql: (hasWhere ? " AND " : " WHERE ") + `${alias}.day IN (` + days.map(() => "?").join(",") + ")",
     params: days.slice(),
   };
+}
+
+// 拆账列只在 v5 库里存在；v2→v3 重建路径可能面对还没升到 v5 的旧 turns 表，缺列时按 0 计（未测量）。
+function turnsHaveBreakdown(db) {
+  try {
+    const cols = new Set(db.prepare("PRAGMA table_info(turns)").all().map((r) => String(r.name)));
+    return cols.has("up_system") && cols.has("up_tools") && cols.has("up_conversation") && cols.has("up_requests");
+  } catch {
+    return false;
+  }
 }
 
 // days === null 全量；否则只读取这些 day 的原始行并返回对应汇总 Map。
@@ -232,16 +250,21 @@ function buildSummaryScope(db, days) {
   // 4) 流量：只来自 turns
   {
     const w = scopeCond("t", days, false);
+    const breakdownCols = turnsHaveBreakdown(db)
+      ? "SUM(t.up_system) AS up_system, SUM(t.up_tools) AS up_tools, " +
+        "SUM(t.up_conversation) AS up_conversation, SUM(t.up_requests) AS up_requests "
+      : "0 AS up_system, 0 AS up_tools, 0 AS up_conversation, 0 AS up_requests ";
     const st = db.prepare(
       "SELECT t.day AS day, t.agent AS agent, " + BUCKET_EXPR("t") + " AS bucket, " +
       "t.model AS model, t.provider AS provider, SUM(t.up_text) AS up_text, SUM(t.up_image) AS up_image, " +
-      "SUM(t.down_text) AS down_text, SUM(t.down_media) AS down_media " +
+      "SUM(t.down_text) AS down_text, SUM(t.down_media) AS down_media, " + breakdownCols +
       "FROM turns t" + w.sql +
       " GROUP BY t.day, t.agent, " + BUCKET_EXPR("t") + ", t.model, t.provider",
     );
     for (const r of st.iterate(...w.params)) {
       addTraffic(traffic, r.day, r.agent, r.bucket, r.model, r.provider,
-        r.up_text, r.up_image, r.down_text, r.down_media);
+        r.up_text, r.up_image, r.down_text, r.down_media,
+        r.up_system, r.up_tools, r.up_conversation, r.up_requests);
     }
   }
 
@@ -260,9 +283,11 @@ function insertMaps(db, facts, traffic, ledger) {
   let trafficRows = 0;
   for (const e of traffic.values()) {
     // 全零流量组不落行（看板按缺省 0 展示）；增量加减后归零也会删行，保证两边表形态一致。
-    if (!e.up_text && !e.up_image && !e.down_text && !e.down_media) continue;
+    if (!e.up_text && !e.up_image && !e.down_text && !e.down_media &&
+        !e.up_system && !e.up_tools && !e.up_conversation && !e.up_requests) continue;
     insT.run(e.day, e.agent, e.bucket, e.model, e.provider,
-      e.up_text, e.up_image, e.down_text, e.down_media);
+      e.up_text, e.up_image, e.down_text, e.down_media,
+      e.up_system, e.up_tools, e.up_conversation, e.up_requests);
     trafficRows += 1;
   }
   let ledgerRows = 0;
@@ -297,8 +322,8 @@ export function applyFactDeltasTx(db, rows) {
 }
 
 /**
- * 事务内把流量增减量按主键 UPSERT 累加；任何键四列归零就删行（与全量重建跳过全零组一致）。
- * rows: {day,agent,bucket,model,provider,upText,upImage,downText,downMedia}（值可负）
+ * 事务内把流量增减量按主键 UPSERT 累加；任何键八列归零就删行（与全量重建跳过全零组一致）。
+ * rows: {day,agent,bucket,model,provider,upText,upImage,downText,downMedia,upSystem,upTools,upConversation,upRequests}（值可负）
  */
 export function applyTrafficDeltasTx(db, rows) {
   if (!Array.isArray(rows) || !rows.length) return 0;
@@ -307,9 +332,12 @@ export function applyTrafficDeltasTx(db, rows) {
   let n = 0;
   for (const r of rows) {
     const upText = num(r.upText), upImage = num(r.upImage), downText = num(r.downText), downMedia = num(r.downMedia);
-    if (!upText && !upImage && !downText && !downMedia) continue;
+    const upSystem = num(r.upSystem), upTools = num(r.upTools), upConversation = num(r.upConversation), upRequests = num(r.upRequests);
+    if (!upText && !upImage && !downText && !downMedia &&
+        !upSystem && !upTools && !upConversation && !upRequests) continue;
     const day = text(r.day), agent = text(r.agent), bucket = text(r.bucket), model = text(r.model), provider = text(r.provider);
-    up.run(day, agent, bucket, model, provider, upText, upImage, downText, downMedia);
+    up.run(day, agent, bucket, model, provider, upText, upImage, downText, downMedia,
+      upSystem, upTools, upConversation, upRequests);
     del.run(day, agent, bucket, model, provider);
     n += 1;
   }

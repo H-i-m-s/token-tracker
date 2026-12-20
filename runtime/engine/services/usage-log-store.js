@@ -16,7 +16,7 @@ import { loadSqliteDriver } from "./cache-store.js";
 import { SnapshotReader, SUMMARY_COLUMNS } from "./usage-snapshot.js";
 import { openUsageStore } from "./usage-store.js";
 import {
-  applySchema, openDatabase, hashSessionKey,
+  SCHEMA_VERSION, applySchema, openDatabase, hashSessionKey,
   SESSION_FILE_COLS, sessionFileValues,
   TURN_COLS, turnValues,
   CALL_COLS, callValues,
@@ -24,13 +24,12 @@ import {
 } from "./usage-schema.js";
 import { applyFactDeltasTx, applyTrafficDeltasTx, bucketOfType } from "./usage-summary.js";
 import {
-  encodeLogFrame, decodeLogFrame, readLogSegment, appendFramesToFile, truncateLogFile,
+  encodeLogFrame, decodeLogFrame, normalizeLogOps, readLogSegment, appendFramesToFile, truncateLogFile,
   readLogManifest, writeLogManifestAtomic, logManifestPath,
   createEmptyLogManifest, segmentFilePath, newLogSegmentName,
   LOG_SEGMENT_DEFAULT_MAX_BYTES,
 } from "./usage-log-file.js";
 
-const SCHEMA_VERSION = 4;
 const SPEED_STATE_KEY = "speed_stats_v1";
 const SPEED_STATE_VERSION = 1;
 
@@ -71,6 +70,15 @@ function dayOfLocal(ts) {
 // ── 单会话对汇总的贡献 ──
 // 与 usage-summary.js 同一口径：calls 合格行进 usage_facts；该会话没有任何 calls 时，
 // turns 按 legacy 口径进 usage_facts；所有 turns 都进 traffic_daily。
+const TURN_UP_TEXT_IDX = TURN_COLS.indexOf("up_text");
+const TURN_UP_IMAGE_IDX = TURN_COLS.indexOf("up_image");
+const TURN_DOWN_TEXT_IDX = TURN_COLS.indexOf("down_text");
+const TURN_DOWN_MEDIA_IDX = TURN_COLS.indexOf("down_media");
+const TURN_UP_SYSTEM_IDX = TURN_COLS.indexOf("up_system");
+const TURN_UP_TOOLS_IDX = TURN_COLS.indexOf("up_tools");
+const TURN_UP_CONVERSATION_IDX = TURN_COLS.indexOf("up_conversation");
+const TURN_UP_REQUESTS_IDX = TURN_COLS.indexOf("up_requests");
+
 function buildContribution(turnParams, callParams) {
   const facts = new Map();
   const traffic = new Map();
@@ -85,15 +93,21 @@ function buildContribution(turnParams, callParams) {
     e.total += num(total); e.input += num(input); e.output += num(output);
     e.cacheRead += num(cacheRead); e.cacheWrite += num(cacheWrite); e.assistant += num(assistant);
   };
-  const addTraffic = (day, agent, type, model, provider, upText, upImage, downText, downMedia) => {
+  const addTraffic = (day, agent, type, model, provider, upText, upImage, downText, downMedia, upSystem, upTools, upConversation, upRequests) => {
     const d = text(day), a = text(agent), b = bucketOfType(type), m = text(model), p = text(provider);
     const key = d + "\u0000" + a + "\u0000" + b + "\u0000" + m + "\u0000" + p;
     let e = traffic.get(key);
     if (!e) {
-      e = { day: d, agent: a, bucket: b, model: m, provider: p, upText: 0, upImage: 0, downText: 0, downMedia: 0 };
+      e = {
+        day: d, agent: a, bucket: b, model: m, provider: p,
+        upText: 0, upImage: 0, downText: 0, downMedia: 0,
+        upSystem: 0, upTools: 0, upConversation: 0, upRequests: 0,
+      };
       traffic.set(key, e);
     }
     e.upText += num(upText); e.upImage += num(upImage); e.downText += num(downText); e.downMedia += num(downMedia);
+    e.upSystem += num(upSystem); e.upTools += num(upTools);
+    e.upConversation += num(upConversation); e.upRequests += num(upRequests);
   };
   for (const v of callParams) {
     if (Number(v[11]) !== 0 || Number(v[12]) !== 1) continue;
@@ -109,7 +123,9 @@ function buildContribution(turnParams, callParams) {
     }
   }
   for (const v of turnParams) {
-    addTraffic(v[3], v[4], v[5], v[7], v[6], v[16], v[17], v[18], v[19]);
+    addTraffic(v[3], v[4], v[5], v[7], v[6],
+      v[TURN_UP_TEXT_IDX], v[TURN_UP_IMAGE_IDX], v[TURN_DOWN_TEXT_IDX], v[TURN_DOWN_MEDIA_IDX],
+      v[TURN_UP_SYSTEM_IDX], v[TURN_UP_TOOLS_IDX], v[TURN_UP_CONVERSATION_IDX], v[TURN_UP_REQUESTS_IDX]);
   }
   return { facts: [...facts.values()], traffic: [...traffic.values()] };
 }
@@ -117,7 +133,11 @@ function buildContribution(turnParams, callParams) {
 function signedContrib(contrib, sign) {
   return {
     facts: contrib.facts.map((e) => ({ ...e, total: e.total * sign, input: e.input * sign, output: e.output * sign, cacheRead: e.cacheRead * sign, cacheWrite: e.cacheWrite * sign, assistant: e.assistant * sign })),
-    traffic: contrib.traffic.map((e) => ({ ...e, upText: e.upText * sign, upImage: e.upImage * sign, downText: e.downText * sign, downMedia: e.downMedia * sign })),
+    traffic: contrib.traffic.map((e) => ({
+      ...e,
+      upText: e.upText * sign, upImage: e.upImage * sign, downText: e.downText * sign, downMedia: e.downMedia * sign,
+      upSystem: e.upSystem * sign, upTools: e.upTools * sign, upConversation: e.upConversation * sign, upRequests: e.upRequests * sign,
+    })),
   };
 }
 
@@ -282,12 +302,17 @@ export function openLogUsageStore({
         `CREATE TEMP VIEW traffic_daily AS
          SELECT day,agent,bucket,model,provider,
                 SUM(up_text) AS up_text, SUM(up_image) AS up_image,
-                SUM(down_text) AS down_text, SUM(down_media) AS down_media
-         FROM (SELECT day,agent,bucket,model,provider,up_text,up_image,down_text,down_media FROM arch.traffic_daily
+                SUM(down_text) AS down_text, SUM(down_media) AS down_media,
+                SUM(up_system) AS up_system, SUM(up_tools) AS up_tools,
+                SUM(up_conversation) AS up_conversation, SUM(up_requests) AS up_requests
+         FROM (SELECT day,agent,bucket,model,provider,up_text,up_image,down_text,down_media,
+                      up_system,up_tools,up_conversation,up_requests FROM arch.traffic_daily
                UNION ALL
-               SELECT day,agent,bucket,model,provider,up_text,up_image,down_text,down_media FROM main.traffic_daily)
+               SELECT day,agent,bucket,model,provider,up_text,up_image,down_text,down_media,
+                      up_system,up_tools,up_conversation,up_requests FROM main.traffic_daily)
          GROUP BY day,agent,bucket,model,provider
-         HAVING SUM(up_text)!=0 OR SUM(up_image)!=0 OR SUM(down_text)!=0 OR SUM(down_media)!=0`
+         HAVING SUM(up_text)!=0 OR SUM(up_image)!=0 OR SUM(down_text)!=0 OR SUM(down_media)!=0
+             OR SUM(up_system)!=0 OR SUM(up_tools)!=0 OR SUM(up_conversation)!=0 OR SUM(up_requests)!=0`
       );
       readerConn.exec(
         `CREATE TEMP VIEW ledger_daily AS
@@ -444,6 +469,8 @@ export function openLogUsageStore({
     try {
       const obj = JSON.parse(zlib.gunzipSync(fs.readFileSync(fp)).toString("utf8"));
       if (!obj || obj.v !== 1 || !Array.isArray(obj.ops)) return null;
+      // 旧侧车里的 turns / calls 行可能仍是旧列宽：回放前按当前列数补 0。
+      obj.ops = normalizeLogOps(obj.ops);
       return obj;
     } catch (e) {
       log?.warn?.("[token-tracker] 段轻量索引损坏，改读原段：", e?.message || e);
@@ -630,7 +657,11 @@ export function openLogUsageStore({
     const tm = new Map();
     const fk = (e) => e.day + "\u0000" + e.hour + "\u0000" + e.agent + "\u0000" + e.bucket + "\u0000" + e.model + "\u0000" + e.provider;
     const tk = (e) => e.day + "\u0000" + e.agent + "\u0000" + e.bucket + "\u0000" + e.model + "\u0000" + e.provider;
-    const FIELDS = ["total", "input", "output", "cacheRead", "cacheWrite", "assistant", "upText", "upImage", "downText", "downMedia"];
+    const FIELDS = [
+      "total", "input", "output", "cacheRead", "cacheWrite", "assistant",
+      "upText", "upImage", "downText", "downMedia",
+      "upSystem", "upTools", "upConversation", "upRequests",
+    ];
     const add = (map, key, e, sign) => {
       let cur = map.get(key);
       if (!cur) {
@@ -647,7 +678,8 @@ export function openLogUsageStore({
     for (const e of oldC.traffic || []) add(tm, tk(e), e, -1);
     return {
       facts: [...fm.values()].filter((e) => e.total || e.input || e.output || e.cacheRead || e.cacheWrite || e.assistant),
-      traffic: [...tm.values()].filter((e) => e.upText || e.upImage || e.downText || e.downMedia),
+      traffic: [...tm.values()].filter((e) => e.upText || e.upImage || e.downText || e.downMedia ||
+        e.upSystem || e.upTools || e.upConversation || e.upRequests),
     };
   }
 

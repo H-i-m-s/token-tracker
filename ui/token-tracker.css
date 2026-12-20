@@ -2218,9 +2218,50 @@ tr[data-turn-row] > td:first-child { white-space: nowrap; }
 .tt-traffic-axes { position: absolute; inset: 0; pointer-events: none; font: 10px/1 var(--font-mono); color: var(--tt-t3); }
 .tt-traffic-axes span { position: absolute; white-space: nowrap; }
 .tt-traffic-foot { font-size: 9.5px; color: var(--tt-t4); font-variant-numeric: tabular-nums; }
+/* 「发往上游」卡：一次请求上传的字节构成（说明 + 比例条 + 图例 + 按 Agent / 模型的两栏表）。
+   配色只用主题变量：会话 --tt-blue、工具 --tt-orange、系统 --tt-green、图片 --tt-red、
+   未测量 --tt-t4（灰）；色点与比例条的变量取自 traffic.mjs 的 UP_PART_SEGMENTS，两处同一个来源。 */
+.tt-up-card {
+  margin-top: 12px;
+  padding: 12px 14px;
+  border: 1px solid var(--tt-b1);
+  border-radius: var(--tt-radius-inner);
+  background: var(--tt-card);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+.tt-up-hd { display: flex; align-items: baseline; justify-content: space-between; gap: 4px 10px; flex-wrap: wrap; }
+.tt-up-title { font-size: 11px; font-weight: 600; color: var(--tt-em); letter-spacing: 0.015em; }
+.tt-up-each { font-size: 10px; color: var(--tt-t3); font-variant-numeric: tabular-nums; }
+.tt-up-note { font-size: 10px; line-height: 1.45; color: var(--tt-t3); }
+.tt-up-bar { display: flex; gap: 2px; height: 8px; border-radius: 4px; overflow: hidden; background: var(--tt-row); }
+/* 段宽按占总上传（upBytes）的比例给；flex-shrink 只用来让 2px 的间隙不把最后一段挤出条外。
+  分段之和不足 100% 时剩下的部分露轨道底色 —— 分母始终是 upBytes，不是已测到的分项之和。 */
+.tt-up-seg { display: block; min-width: 2px; }
+.tt-up-legend { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 14px; font-size: 10px; color: var(--tt-t2); font-variant-numeric: tabular-nums; }
+.tt-up-leg { display: inline-flex; align-items: center; gap: 5px; white-space: nowrap; }
+.tt-up-dot { display: inline-block; width: 8px; height: 8px; border-radius: 2px; flex: 0 0 auto; }
+.tt-up-leg-bytes { font-weight: 600; color: var(--tt-t1); }
+.tt-up-leg-pct { color: var(--tt-t3); }
+.tt-up-lists { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px 20px; min-width: 0; }
+.tt-up-list { min-width: 0; display: flex; flex-direction: column; gap: 4px; }
+.tt-up-list-title { font-size: 10px; font-weight: 600; color: var(--tt-t2); letter-spacing: 0.02em; }
+.tt-up-list-empty { font-size: 10px; color: var(--tt-t3); padding: 2px 0; }
+.tt-up-table { width: 100%; border-collapse: collapse; table-layout: fixed; font-size: 10px; }
+.tt-up-table th { font-weight: 500; color: var(--tt-t3); text-align: left; padding: 3px 0 4px; border-bottom: 1px solid var(--tt-b1); white-space: nowrap; }
+.tt-up-table td { padding: 4px 0; border-bottom: 1px solid var(--tt-row); vertical-align: top; color: var(--tt-t1); }
+.tt-up-table tr:last-child td { border-bottom: 0; }
+.tt-up-table th.num { width: 56px; text-align: right; }
+.tt-up-table td.num { text-align: right; white-space: nowrap; font-variant-numeric: tabular-nums; color: var(--tt-num); }
+.tt-up-table td.nm { padding-right: 10px; min-width: 0; }
+.tt-up-name { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tt-up-meter { display: block; height: 2px; margin-top: 3px; border-radius: 1px; background: var(--tt-blue); opacity: .55; }
 @media (max-width: 650px) {
   .tt-traffic-cards { grid-template-columns: minmax(0, 1fr); }
   .tt-traffic-chart { height: 200px; }
+  .tt-up-lists { grid-template-columns: minmax(0, 1fr); }
 }
 
 /* 消费明细轮次详情：每轮汇总里的一条 fact + 逐次调用表的一列「上传 X · 下载 Y」。

@@ -24,7 +24,8 @@ import { createSessionTrafficAccumulator } from "./traffic.js";
 
 const DEFAULT_CHUNK_SIZE = 1024 * 1024;
 export const SCAN_STATE_LIMIT = 16;
-export const SCAN_STATE_VERSION = 1;
+// v2：轮次/调用新增上传拆账（upSystem / upTools / upConversation）与轮级 upRequests。
+export const SCAN_STATE_VERSION = 2;
 const FINGERPRINT_WINDOW = 4096;
 const NEWLINE = 0x0a;
 
@@ -108,6 +109,7 @@ const TURN_ROW_KEYS = [
   "total", "input", "output", "cacheRead", "cacheWrite", "reasoning",
   "calls", "failedCalls", "upText", "upImage", "downText", "downMedia",
   "elapsedMs", "origin",
+  "upSystem", "upTools", "upConversation", "upRequests",
 ];
 
 const SCAN_STATE_KEYS = [
@@ -146,6 +148,10 @@ function cloneScanTurn(t) {
     upImage: t.upImage,
     downText: t.downText,
     downMedia: t.downMedia,
+    upSystem: t.upSystem,
+    upTools: t.upTools,
+    upConversation: t.upConversation,
+    upRequests: t.upRequests,
     elapsedMs: Number.isFinite(t.elapsedMs) ? t.elapsedMs : null,
     _firstTs: Number.isFinite(t._firstTs) ? t._firstTs : null,
     _lastTs: Number.isFinite(t._lastTs) ? t._lastTs : null,
@@ -200,6 +206,9 @@ export function serializeScanState(state) {
     lastByCall: state.lastByCall
       ? [...state.lastByCall].map(([id, v]) => [scanIdKeyOrNull(id), {
         upText: v.upText,
+        upSystem: v.upSystem,
+        upTools: v.upTools,
+        upConversation: v.upConversation,
         upImage: v.upImage,
         downText: v.downText,
         ...(v.failed ? { failed: true } : {}),
@@ -269,6 +278,10 @@ export function restoreScanState(saved) {
         upImage: reqNum(t.upImage),
         downText: reqNum(t.downText),
         downMedia: reqNum(t.downMedia),
+        upSystem: reqNum(t.upSystem),
+        upTools: reqNum(t.upTools),
+        upConversation: reqNum(t.upConversation),
+        upRequests: reqNum(t.upRequests),
         elapsedMs: t.elapsedMs === null ? null : reqNum(t.elapsedMs),
         _firstTs: t._firstTs === null ? NaN : reqNum(t._firstTs),
         _lastTs: t._lastTs === null ? NaN : reqNum(t._lastTs),
@@ -302,6 +315,10 @@ export function restoreScanState(saved) {
         upImage: reqNum(r.upImage),
         downText: reqNum(r.downText),
         downMedia: reqNum(r.downMedia),
+        upSystem: reqNum(r.upSystem),
+        upTools: reqNum(r.upTools),
+        upConversation: reqNum(r.upConversation),
+        upRequests: reqNum(r.upRequests),
         elapsedMs: r.elapsedMs === null ? null : reqNum(r.elapsedMs),
         origin: reqStr(r.origin),
       };
@@ -317,6 +334,9 @@ export function restoreScanState(saved) {
         if (!isKey(id) || !isObj(v)) return null;
         const value = {
           upText: reqNum(v.upText),
+          upSystem: reqNum(v.upSystem),
+          upTools: reqNum(v.upTools),
+          upConversation: reqNum(v.upConversation),
           upImage: reqNum(v.upImage),
           downText: reqNum(v.downText),
         };
@@ -387,13 +407,19 @@ function turnRowsEqual(a, b) {
 
 function makeTurnRow(turn, keyByConfig, byCall, media) {
   let upText = 0, upImage = 0, downText = 0;
+  let upSystem = 0, upTools = 0, upConversation = 0, upRequests = 0;
   for (const id of turn._callIds || []) {
     if (id == null) continue;
     const raw = byCall.get(id);
     if (!raw) continue;
     upText += raw.upText;
+    upSystem += raw.upSystem;
+    upTools += raw.upTools;
+    upConversation += raw.upConversation;
     upImage += raw.upImage;
     downText += raw.downText;
+    // 每次调用只要有上传（文本或图片）就算一次请求。
+    if (raw.upText + raw.upImage > 0) upRequests += 1;
   }
   let downMedia = 0;
   for (const id of turn._mediaIds || []) {
@@ -422,6 +448,10 @@ function makeTurnRow(turn, keyByConfig, byCall, media) {
     upImage,
     downText,
     downMedia,
+    upSystem,
+    upTools,
+    upConversation,
+    upRequests,
     elapsedMs,
     origin: "scan",
   };
@@ -432,7 +462,9 @@ function oldTrafficChanged(prevByCall, prevMedia, byCall, media) {
     for (const [id, a] of prevByCall) {
       const b = byCall.get(id);
       if (!b) return true;
-      if (a.upText !== b.upText || a.upImage !== b.upImage || a.downText !== b.downText || !!a.failed !== !!b.failed) {
+      if (a.upText !== b.upText || a.upSystem !== b.upSystem || a.upTools !== b.upTools ||
+          a.upConversation !== b.upConversation || a.upImage !== b.upImage || a.downText !== b.downText ||
+          !!a.failed !== !!b.failed) {
         return true;
       }
     }
@@ -522,6 +554,10 @@ function createParser(state, config, { claim, mode }) {
         upImage: 0,
         downText: 0,
         downMedia: 0,
+        upSystem: 0,
+        upTools: 0,
+        upConversation: 0,
+        upRequests: 0,
         elapsedMs: null,
         _firstTs: evTs,
         _lastTs: evTs,
@@ -592,6 +628,9 @@ function createParser(state, config, { claim, mode }) {
         reasoning: u ? tokVal(u.reasoning) : 0,
         total: u ? (u.totalTokens ?? (input + output)) : 0,
         upText: 0,
+        upSystem: 0,
+        upTools: 0,
+        upConversation: 0,
         upImage: 0,
         downText: 0,
         gapMs: gap,
@@ -614,6 +653,9 @@ function createParser(state, config, { claim, mode }) {
       const raw = c.entryId != null ? byCall.get(c.entryId) : null;
       if (raw) {
         c.upText = raw.upText;
+        c.upSystem = raw.upSystem;
+        c.upTools = raw.upTools;
+        c.upConversation = raw.upConversation;
         c.upImage = raw.upImage;
         c.downText = raw.downText;
       }
