@@ -58,7 +58,6 @@ export const DETAIL_PAGE_MAX = 200;
 const DETAIL_SORT_KEYS = new Set(["time", "tokens", "uncached", "hit"]);
 const CALL_LIMIT = 400;
 const LEDGER_STAT_KINDS = ["memory", "utility"];
-const TRAFFIC_KEYS = ["upText", "upImage", "downText", "downMedia"];
 const BUCKET_SUM_KEY = {
   desktop: "totalDesktop", channel: "totalChannel", bridge: "totalBridge",
   background: "totalBackground", sub: "totalSub", ledger: "totalLedger",
@@ -179,11 +178,14 @@ function stmt(db, sql) {
   return s;
 }
 function all(db, sql, params = []) {
-  return stmt(db, sql).all(...params).map((r) => ({ ...r }));
+  return stmt(db, sql).all(...params);
 }
 function one(db, sql, params = []) {
-  const r = stmt(db, sql).get(...params);
-  return r ? { ...r } : null;
+  return stmt(db, sql).get(...params) || null;
+}
+// 逐行流式消费：不攒数组、不复制行对象（回调只读字段）。
+function eachRow(db, sql, params = [], fn) {
+  for (const r of stmt(db, sql).iterate(...params)) fn(r);
 }
 
 // ── SQL 片段 / WHERE 构造（所有筛选值一律占位符，不拼字符串） ──
@@ -294,16 +296,16 @@ function collectDetailsSql({ db, F, dayFrom, dayTo, agentNames, allRows = false 
 
   let page = 1;
   let totalPages = 1;
-  let rows;
+  const objectRows = [];
   if (allRows) {
-    rows = all(db, baseSelect + " ORDER BY " + orderBy, params);
+    eachRow(db, baseSelect + " ORDER BY " + orderBy, params, (r) => objectRows.push(toDetailRow(r, agentNames)));
   } else {
     const want = Math.max(1, Math.floor(Number(F.page)) || 1);
     totalPages = Math.max(1, Math.ceil(total / pageSize));
     page = Math.min(want, totalPages);
-    rows = all(db, baseSelect + " ORDER BY " + orderBy + " LIMIT ? OFFSET ?", [...params, pageSize, (page - 1) * pageSize]);
+    eachRow(db, baseSelect + " ORDER BY " + orderBy + " LIMIT ? OFFSET ?", [...params, pageSize, (page - 1) * pageSize],
+      (r) => objectRows.push(toDetailRow(r, agentNames)));
   }
-  const objectRows = rows.map((r) => toDetailRow(r, agentNames));
   return {
     details: {
       total, sumTokens, page, pageSize, totalPages, sortKey, order, minTokens,
@@ -345,71 +347,64 @@ export function buildUsageReport({
 
   // 1a) calls 事实：day × hour × agent × 类型桶 × model × provider
   const cw = callsWhere({ dayFrom, dayTo, F });
-  const callRows = all(db,
+  // 1b) legacy 兜底：会话在 calls 表里没有任何行 → 它的 turns 行补进来（同一会话不会被 calls 与 turns 双算）
+  const legacyWhere = (tw.sql ? tw.sql + " AND " : " WHERE ") +
+    "NOT EXISTS (SELECT 1 FROM calls c WHERE c.session_key = t.session_key)";
+  // 1c) 账本事实：kind 只取 memory / utility
+  const lw = ledgerWhere({ dayFrom, dayTo, F });
+
+  // 合并成两张事实表：dayFacts（day 级，所有汇总的底）与 hourFacts（hour 有效的那些，hourly / 热图 / 分时价用）。
+  // 三路事实查询逐行流式进 Map，不把查询结果攒成数组。
+  const dayFacts = new Map();  // key day\0agent\0bucket\0model\0provider
+  const hourFacts = new Map(); // key day\0hour\0agent\0bucket\0model\0provider
+  const addFact = (day, hour, agent, bucket, model, provider, total, input, output, cacheRead, cacheWrite, assistantCount) => {
+    const tail = agent + "\u0000" + bucket + "\u0000" + model + "\u0000" + provider;
+    const dk = day + "\u0000" + tail;
+    let d = dayFacts.get(dk);
+    if (!d) {
+      d = { day, agent, bucket, model, provider, total: 0, input: 0, output: 0, cacheRead: 0, cacheWrite: 0, assistantCount: 0 };
+      dayFacts.set(dk, d);
+    }
+    d.total += total; d.input += input; d.output += output;
+    d.cacheRead += cacheRead; d.cacheWrite += cacheWrite; d.assistantCount += assistantCount;
+    if (hour == null || !Number.isFinite(hour)) return;
+    const hh = Math.floor(hour);
+    const hk = day + "\u0000" + hh + "\u0000" + tail;
+    let h = hourFacts.get(hk);
+    if (!h) {
+      h = { day, hour: hh, agent, bucket, model, provider, total: 0, input: 0, output: 0, cacheRead: 0, cacheWrite: 0, assistantCount: 0 };
+      hourFacts.set(hk, h);
+    }
+    h.total += total; h.input += input; h.output += output;
+    h.cacheRead += cacheRead; h.cacheWrite += cacheWrite; h.assistantCount += assistantCount;
+  };
+  eachRow(db,
     "SELECT c.day AS day, c.hour AS hour, c.agent AS agent, " + bucketExpr("c") + " AS bucket, " +
     "c.model AS model, c.provider AS provider, SUM(c.total) AS total, SUM(c.input) AS input, " +
     "SUM(c.output) AS output, SUM(c.cache_read) AS cache_read, SUM(c.cache_write) AS cache_write, COUNT(*) AS assistant " +
     "FROM calls c" + cw.sql + " GROUP BY c.day, c.hour, c.agent, " + bucketExpr("c") + ", c.model, c.provider",
-    cw.params);
-
-  // 1b) legacy 兜底：会话在 calls 表里没有任何行 → 它的 turns 行补进来（同一会话不会被 calls 与 turns 双算）
-  const legacyWhere = (tw.sql ? tw.sql + " AND " : " WHERE ") +
-    "NOT EXISTS (SELECT 1 FROM calls c WHERE c.session_key = t.session_key)";
-  const legacyRows = all(db,
+    cw.params,
+    (r) => addFact(r.day ?? "", r.hour == null ? null : num(r.hour), r.agent ?? "", r.bucket, r.model ?? "", r.provider ?? "",
+      num(r.total), num(r.input), num(r.output), num(r.cache_read), num(r.cache_write), num(r.assistant)));
+  eachRow(db,
     "SELECT t.day AS day, t.at AS at, t.agent AS agent, " + bucketExpr("t") + " AS bucket, " +
     "t.model AS model, t.provider AS provider, SUM(t.total) AS total, " +
     "SUM(MAX(COALESCE(t.input, 0) - COALESCE(t.cache_read, 0), 0)) AS input, SUM(COALESCE(t.output, 0)) AS output, " +
     "SUM(COALESCE(t.cache_read, 0)) AS cache_read, SUM(COALESCE(t.cache_write, 0)) AS cache_write, " +
     "SUM(COALESCE(t.calls, 0)) AS assistant FROM turns t" + legacyWhere +
     " GROUP BY t.day, t.at, t.agent, " + bucketExpr("t") + ", t.model, t.provider",
-    tw.params);
-
-  // 1c) 账本事实：kind 只取 memory / utility
-  const lw = ledgerWhere({ dayFrom, dayTo, F });
-  const lRows = lw ? all(db,
-    "SELECT l.day AS day, l.hour AS hour, l.agent AS agent, l.model AS model, l.provider AS provider, l.kind AS kind, " +
-    "SUM(l.total) AS total, " + LEDGER_INPUT_SQL + " AS input, SUM(l.output) AS output, " +
-    "SUM(l.cache_read) AS cache_read, SUM(l.cache_write) AS cache_write, COUNT(*) AS n " +
-    "FROM ledger_entries l" + lw.sql + " GROUP BY l.day, l.hour, l.agent, l.model, l.provider, l.kind",
-    lw.params) : [];
-
-  // 合并成两张事实表：dayFacts（day 级，所有汇总的底）与 hourFacts（hour 有效的那些，hourly / 热图 / 分时价用）。
-  const zeroQty = () => ({ total: 0, input: 0, output: 0, cacheRead: 0, cacheWrite: 0, assistantCount: 0 });
-  const addQtyTo = (e, q) => {
-    e.total += q.total; e.input += q.input; e.output += q.output;
-    e.cacheRead += q.cacheRead; e.cacheWrite += q.cacheWrite; e.assistantCount += q.assistantCount;
-  };
-  const dayFacts = new Map();  // key day\0agent\0bucket\0model\0provider
-  const hourFacts = new Map(); // key day\0hour\0agent\0bucket\0model\0provider
-  const addFact = (day, hour, agent, bucket, model, provider, q) => {
-    const dk = day + "\u0000" + agent + "\u0000" + bucket + "\u0000" + model + "\u0000" + provider;
-    let d = dayFacts.get(dk);
-    if (!d) { d = { day, agent, bucket, model, provider, ...zeroQty() }; dayFacts.set(dk, d); }
-    addQtyTo(d, q);
-    if (hour == null || !Number.isFinite(hour)) return;
-    const hh = Math.floor(hour);
-    const hk = day + "\u0000" + hh + "\u0000" + agent + "\u0000" + bucket + "\u0000" + model + "\u0000" + provider;
-    let h = hourFacts.get(hk);
-    if (!h) { h = { day, hour: hh, agent, bucket, model, provider, ...zeroQty() }; hourFacts.set(hk, h); }
-    addQtyTo(h, q);
-  };
-  for (const r of callRows) {
-    addFact(r.day ?? "", r.hour == null ? null : num(r.hour), r.agent ?? "", r.bucket, r.model ?? "", r.provider ?? "", {
-      total: num(r.total), input: num(r.input), output: num(r.output),
-      cacheRead: num(r.cache_read), cacheWrite: num(r.cache_write), assistantCount: num(r.assistant),
-    });
-  }
-  for (const r of legacyRows) {
-    addFact(r.day ?? "", localHourOf(r.at), r.agent ?? "", r.bucket, r.model ?? "", r.provider ?? "", {
-      total: num(r.total), input: num(r.input), output: num(r.output),
-      cacheRead: num(r.cache_read), cacheWrite: num(r.cache_write), assistantCount: num(r.assistant),
-    });
-  }
-  for (const r of lRows) {
-    addFact(r.day ?? "", r.hour == null ? null : num(r.hour), r.agent ?? "", "ledger", r.model ?? "", r.provider ?? "", {
-      total: num(r.total), input: num(r.input), output: num(r.output),
-      cacheRead: num(r.cache_read), cacheWrite: num(r.cache_write), assistantCount: num(r.n),
-    });
+    tw.params,
+    (r) => addFact(r.day ?? "", localHourOf(r.at), r.agent ?? "", r.bucket, r.model ?? "", r.provider ?? "",
+      num(r.total), num(r.input), num(r.output), num(r.cache_read), num(r.cache_write), num(r.assistant)));
+  if (lw) {
+    eachRow(db,
+      "SELECT l.day AS day, l.hour AS hour, l.agent AS agent, l.model AS model, l.provider AS provider, l.kind AS kind, " +
+      "SUM(l.total) AS total, " + LEDGER_INPUT_SQL + " AS input, SUM(l.output) AS output, " +
+      "SUM(l.cache_read) AS cache_read, SUM(l.cache_write) AS cache_write, COUNT(*) AS n " +
+      "FROM ledger_entries l" + lw.sql + " GROUP BY l.day, l.hour, l.agent, l.model, l.provider, l.kind",
+      lw.params,
+      (r) => addFact(r.day ?? "", r.hour == null ? null : num(r.hour), r.agent ?? "", "ledger", r.model ?? "", r.provider ?? "",
+        num(r.total), num(r.input), num(r.output), num(r.cache_read), num(r.cache_write), num(r.n)));
   }
 
   // 由 dayFacts 派生 summary / daily / agents / models
@@ -461,18 +456,20 @@ export function buildUsageReport({
   }
 
   // 流量（旧 collectTraffic）：只来自 turns，按同一套 range + 四个筛选
-  const trRows = all(db,
-    "SELECT t.day AS day, SUM(t.up_text) AS up_text, SUM(t.up_image) AS up_image, " +
-    "SUM(t.down_text) AS down_text, SUM(t.down_media) AS down_media FROM turns t" + tw.sql + " GROUP BY t.day",
-    tw.params);
   const trTotal = { upText: 0, upImage: 0, downText: 0, downMedia: 0 };
   const trByDay = new Map();
-  for (const r of trRows) {
-    const day = r.day ?? "";
-    const t = { upText: num(r.up_text), upImage: num(r.up_image), downText: num(r.down_text), downMedia: num(r.down_media) };
-    for (const k of TRAFFIC_KEYS) trTotal[k] += t[k];
-    if (day) trByDay.set(day, t);
-  }
+  eachRow(db,
+    "SELECT t.day AS day, SUM(t.up_text) AS up_text, SUM(t.up_image) AS up_image, " +
+    "SUM(t.down_text) AS down_text, SUM(t.down_media) AS down_media FROM turns t" + tw.sql + " GROUP BY t.day",
+    tw.params,
+    (r) => {
+      const upText = num(r.up_text), upImage = num(r.up_image);
+      const downText = num(r.down_text), downMedia = num(r.down_media);
+      trTotal.upText += upText; trTotal.upImage += upImage;
+      trTotal.downText += downText; trTotal.downMedia += downMedia;
+      const day = r.day ?? "";
+      if (day) trByDay.set(day, { upText, upImage, downText, downMedia });
+    });
 
   const daily = [...dailyAgg.keys()].sort().map((d) => {
     const x = dailyAgg.get(d);
@@ -496,18 +493,18 @@ export function buildUsageReport({
     if (id === "") return;
     moMap.set(id, (moMap.get(id) || 0) + num(total));
   };
-  for (const r of all(db, "SELECT c.model AS model, SUM(c.total) AS total FROM calls c" + moCw.sql + " GROUP BY c.model", moCw.params)) {
+  eachRow(db, "SELECT c.model AS model, SUM(c.total) AS total FROM calls c" + moCw.sql + " GROUP BY c.model", moCw.params, (r) => {
     addModelOption(r.model ?? "", r.total);
-  }
+  });
   const moLegacyWhere = (moTw.sql ? moTw.sql + " AND " : " WHERE ") +
     "NOT EXISTS (SELECT 1 FROM calls c WHERE c.session_key = t.session_key)";
-  for (const r of all(db, "SELECT t.model AS model, SUM(t.total) AS total FROM turns t" + moLegacyWhere + " GROUP BY t.model", moTw.params)) {
+  eachRow(db, "SELECT t.model AS model, SUM(t.total) AS total FROM turns t" + moLegacyWhere + " GROUP BY t.model", moTw.params, (r) => {
     addModelOption(r.model ?? "", r.total);
-  }
+  });
   if (moLw) {
-    for (const r of all(db, "SELECT l.model AS model, SUM(l.total) AS total FROM ledger_entries l" + moLw.sql + " GROUP BY l.model", moLw.params)) {
+    eachRow(db, "SELECT l.model AS model, SUM(l.total) AS total FROM ledger_entries l" + moLw.sql + " GROUP BY l.model", moLw.params, (r) => {
       addModelOption(r.model ?? "", r.total);
-    }
+    });
   }
   const modelOptions = [...moMap.entries()].sort((a, b) => b[1] - a[1]).map(([id]) => ({ id }));
 
@@ -520,22 +517,19 @@ export function buildUsageReport({
     if (!p) { p = { provider, model, totalTokens: 0, count: 0 }; provMap.set(k, p); }
     p.totalTokens += num(totalTokens); p.count += num(count);
   };
-  for (const r of all(db,
+  eachRow(db,
     "SELECT c.provider AS provider, c.model AS model, SUM(c.total) AS total, COUNT(*) AS cnt " +
-    "FROM calls c WHERE c.failed = 0 AND c.has_usage = 1 AND c.provider <> '' GROUP BY c.provider, c.model")) {
-    addProvider(r.provider, r.model ?? "", r.total, r.cnt);
-  }
-  for (const r of all(db,
+    "FROM calls c WHERE c.failed = 0 AND c.has_usage = 1 AND c.provider <> '' GROUP BY c.provider, c.model", [],
+    (r) => addProvider(r.provider, r.model ?? "", r.total, r.cnt));
+  eachRow(db,
     "SELECT t.provider AS provider, t.model AS model, SUM(t.total) AS total, SUM(COALESCE(t.calls, 0)) AS cnt " +
     "FROM turns t WHERE t.provider <> '' AND NOT EXISTS (SELECT 1 FROM calls c WHERE c.session_key = t.session_key) " +
-    "GROUP BY t.provider, t.model")) {
-    addProvider(r.provider, r.model ?? "", r.total, r.cnt);
-  }
-  for (const r of all(db,
+    "GROUP BY t.provider, t.model", [],
+    (r) => addProvider(r.provider, r.model ?? "", r.total, r.cnt));
+  eachRow(db,
     "SELECT l.provider AS provider, l.model AS model, SUM(l.total) AS total, COUNT(*) AS n FROM ledger_entries l " +
-    `WHERE l.kind IN ('${LEDGER_STAT_KINDS.join("','")}') AND l.provider <> '' GROUP BY l.provider, l.model`)) {
-    addProvider(r.provider, r.model ?? "", r.total, r.n);
-  }
+    `WHERE l.kind IN ('${LEDGER_STAT_KINDS.join("','")}') AND l.provider <> '' GROUP BY l.provider, l.model`, [],
+    (r) => addProvider(r.provider, r.model ?? "", r.total, r.n));
   const providers = [...provMap.values()].sort((a, b) => b.totalTokens - a.totalTokens);
 
   // ── 今日 / 单日按小时汇总（旧 build 只在 range=today 或 from===to 时给） ──
@@ -708,9 +702,13 @@ export function buildUsageReport({
   }
   const sessionCount = num(scTurns?.n) + scLedger;
 
-  // 单轮大小分布：同一筛选集的全部 turns（不吃 minTokens / 排序 / 分页）
-  const turnPairs = all(db, "SELECT t.model AS model, t.total AS totalTokens FROM turns t" + tw.sql, tw.params)
-    .map((r) => ({ model: r.model ?? "", totalTokens: num(r.totalTokens) }));
+  // 单轮大小分布：同一筛选集的全部 turns（不吃 minTokens / 排序 / 分页）。
+  // 逐行取最小对象，不先 .all() 再整体 map（避免同时留两份行数组）。
+  const turnPairs = [];
+  eachRow(db, "SELECT t.model AS model, t.total AS totalTokens FROM turns t" + tw.sql, tw.params, (r) => {
+    turnPairs.push({ model: r.model ?? "", totalTokens: num(r.totalTokens) });
+  });
+  const turnSize = summarizeTurns(turnPairs);
 
   const analytics = {
     granularity: "hour",
@@ -723,7 +721,7 @@ export function buildUsageReport({
     modelHours: [...mhMap.values()].sort((a, b) => b.totalTokens - a.totalTokens),
     hourlyTotal: heatmap.reduce((s, r) => s + r.totalTokens, 0),
     dailyTotal: analyticsDaily.reduce((s, r) => s + r.totalTokens, 0),
-    turnSize: summarizeTurns(turnPairs),
+    turnSize,
   };
 
   // 明细（默认第 1 页 50 条）
