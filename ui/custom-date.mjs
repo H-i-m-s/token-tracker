@@ -100,7 +100,6 @@ export function createDateRangePicker(options = {}) {
 
   let open = false;
   let hideTimer = null;
-  let focusIso = "";      // 重画后要还焦点的那个日期
 
   const activeValue = () => (target === "from" ? from : to);
   const otherValue = () => (target === "from" ? to : from);
@@ -113,6 +112,65 @@ export function createDateRangePicker(options = {}) {
     // 高亮标在锚点上（开在哪一格就亮哪一格），不是当前正在改的那一端。
     chipFrom.classList.toggle("open", open && anchor === "from");
     chipTo.classList.toggle("open", open && anchor === "to");
+  }
+
+  // 日历网格：按格子位置就地更新，不重建节点。
+  //
+  // 为什么要就地更新：重建会把按钮换掉，而「双击某天」靠的是同一元素上连续两次点击。
+  // 节点一换，第一次点击的对象就消失了，双击凑不齐，也就成了单击。
+  // 另一个好处：选中状态变化时焦点不丢，不用额外补焦点。
+  const cellNodes = [];   // 与 cells 一一对应（空白格也是节点，只是不能点）
+  let cellIsos = [];     // 当前网格对应的日期序列（空白为 ""），用来判断有没有换月
+  let gridBuilt = false;
+
+  function buildGrid(cells) {
+    const weekdayRow = WEEKDAYS.map((w) => {
+      const span = doc.createElement("span");
+      span.className = "tt-date-weekday";
+      span.textContent = w;
+      return span;
+    });
+    const nodes = cells.map((d) => {
+      if (!d) {
+        const blank = doc.createElement("span");
+        blank.className = "tt-date-day blank";
+        return blank;
+      }
+      const iso = toISO(d);
+      const btn = doc.createElement("button");
+      btn.type = "button";
+      btn.className = "tt-date-day";
+      btn.dataset.date = iso;
+      btn.textContent = String(d.getDate());
+      btn.setAttribute("aria-label", iso);
+      btn.setAttribute("title", "单击选为区间一端，双击只看这一天");
+      btn.addEventListener("click", (e) => { e.stopPropagation(); pick(iso); });
+      // 双击某天 = 只看这一天：区间缩成单日并立即应用。
+      //
+      // 双击前浏览器会先派发两次 click，那两次已经把区间选成了同一天
+      // （开始=那天、结束=那天），这里只是把当前端拨回「开始」并通知外面应用。
+      btn.addEventListener("dblclick", (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        pickSingle(iso);
+      });
+      // 键盘回车 = 选中这天，并立即应用（与应用日期按钮等价）。
+      // preventDefault 是为了拦下浏览器默认的按钮激活：否则回车会先派发一次 click，
+      // 再走 keydown 这条路，选中与应用各来一遍。
+      btn.addEventListener("keydown", (e) => {
+        if (e.key !== "Enter") return;
+        e.preventDefault();
+        e.stopPropagation();
+        pick(iso);
+        if (typeof options.onApply === "function") options.onApply({ from, to });
+      });
+      return btn;
+    });
+    grid.replaceChildren(...weekdayRow, ...nodes);
+    cellNodes.length = 0;
+    cellNodes.push(...nodes);
+    cellIsos = cells.map((d) => (d ? toISO(d) : ""));
+    gridBuilt = true;
   }
 
   function renderCalendar() {
@@ -129,63 +187,47 @@ export function createDateRangePicker(options = {}) {
     for (let d = 1; d <= days; d++) cells.push(new Date(view.getFullYear(), view.getMonth(), d));
     while (cells.length % 7 !== 0) cells.push(null);
 
-    const weekdayRow = WEEKDAYS.map((w) => {
-      const span = doc.createElement("span");
-      span.className = "tt-date-weekday";
-      span.textContent = w;
-      return span;
-    });
+    // 换了月才重建网格；同一月内只改标记与文案。
+    // 比较的是日期序列本身：空白格也要算进去，否则每月天数不同时会算错。
+    const isos = cells.map((d) => (d ? toISO(d) : ""));
+    const monthChanged = !gridBuilt
+      || isos.length !== cellIsos.length
+      || isos.some((iso, i) => iso !== cellIsos[i]);
+    if (monthChanged) {
+      buildGrid(cells);
+    }
 
-    const dayNodes = cells.map((d) => {
-      if (!d) {
-        const blank = doc.createElement("span");
-        blank.className = "tt-date-day blank";
-        return blank;
+    for (let i = 0; i < cells.length; i++) {
+      const btn = cellNodes[i];
+      if (!btn || !cells[i]) continue;
+      const iso = cellIsos[i];
+      const isActive = iso === active;
+      btn.classList.toggle("selected", isActive);
+      btn.classList.toggle("selected-alt", !isActive && iso === other);
+      btn.classList.toggle("today", !isActive && iso !== other && iso === today);
+      if (isActive) btn.setAttribute("aria-pressed", "true");
+      else btn.removeAttribute("aria-pressed");
+      if (!isActive && iso === other) btn.setAttribute("aria-label", iso + "（区间另一端）");
+      else if (!isActive && iso === today) btn.setAttribute("aria-current", "date");
+      else {
+        btn.setAttribute("aria-label", iso);
+        if (!isActive) btn.removeAttribute("aria-current");
       }
-      const iso = toISO(d);
-      const btn = doc.createElement("button");
-      btn.type = "button";
-      btn.className = "tt-date-day";
-      btn.dataset.date = iso;
-      btn.textContent = String(d.getDate());
-      btn.setAttribute("aria-label", iso);
-      if (iso === active) {
-        btn.classList.add("selected");
-        btn.setAttribute("aria-pressed", "true");
-      } else if (iso === other) {
-        // 区间另一端：虚线框，与当前端区分开。
-        btn.classList.add("selected-alt");
-        btn.setAttribute("aria-label", iso + "（区间另一端）");
-      } else if (iso === today) {
-        btn.classList.add("today");
-        btn.setAttribute("aria-current", "date");
-      }
-      btn.addEventListener("click", (e) => { e.stopPropagation(); pick(iso); });
-      // 键盘回车 = 选中这天，并立即应用（与应用日期按钮等价）。
-      // preventDefault 是为了拦下浏览器默认的按钮激活：否则回车会先派发一次 click，
-      // 再走 keydown 这条路，选中与应用各来一遍。
-      btn.addEventListener("keydown", (e) => {
-        if (e.key !== "Enter") return;
-        e.preventDefault();
-        e.stopPropagation();
-        pick(iso);
-        if (typeof options.onApply === "function") options.onApply({ from, to });
-      });
-      return btn;
-    });
-
-    grid.replaceChildren(...weekdayRow, ...dayNodes);
-    // 重画后把焦点还给同一天：否则点完一天，焦点就丢了，
-    // 接着按回车（想应用）根本不知道落在哪儿。
-    if (focusIso) {
-      const again = Array.from(grid.querySelectorAll(".tt-date-day")).find((b) => b.dataset.date === focusIso);
-      if (again && typeof again.focus === "function") again.focus();
-      focusIso = "";
     }
   }
 
+  // 双击某天：只看这一天。区间缩成单日，起止都是那天。
+  function pickSingle(iso) {
+    from = iso;
+    to = iso;
+    target = "from";
+    renderChips();
+    if (open) renderCalendar();
+    onChange(from, to);
+    if (typeof options.onSingle === "function") options.onSingle({ from, to });
+  }
+
   function pick(iso) {
-    focusIso = iso;
     if (target === "from") {
       from = iso;
       // 结束还空着就先补成同一天（单日区间）；已有的结束早于开始时两头顶齐，不留倒挂区间。

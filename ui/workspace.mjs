@@ -1113,7 +1113,13 @@ export class WorkspaceApp {
       this.state.patch({ range: "all", from, to });
     };
     // 日历里按回车 = 选中这一天并立即应用（与应用日期按钮等价）。
-    const picker = createDateRangePicker({ from: state.from, to: state.to, onApply: applyDates });
+    // 双击某一天 = 只看这一天：区间缩成单日，起止都是那天。
+    const picker = createDateRangePicker({
+      from: state.from,
+      to: state.to,
+      onApply: applyDates,
+      onSingle: applyDates,
+    });
     const apply = h("button", { className: "tt-pill", onClick: () => applyDates() }, "应用日期");
     // 回车等价于点「应用日期」：焦点在面板里按回车即可生效。
     const datesPanel = h("div", { className: "tt-board-dates" }, picker.chipFrom, h("span", {}, "至"), picker.chipTo, apply);

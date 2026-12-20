@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { beforeEach } from "node:test";
 
 // 轻量假 DOM：只补齐 ui/custom-date.mjs 用到的那几个口子
 // （createElement / classList / dataset / replaceChildren / body.appendChild / 事件）。
@@ -35,6 +36,8 @@ class FakeNode {
   }
   setAttribute(k, v) { this.attrs[k] = String(v); }
   getAttribute(k) { return k in this.attrs ? this.attrs[k] : null; }
+  removeAttribute(k) { delete this.attrs[k]; }
+  hasAttribute(k) { return k in this.attrs; }
   append(...nodes) { for (const n of nodes) this.appendChild(n); }
   appendChild(n) { if (!n) return n; n.parent = this; this.children.push(n); return n; }
   removeChild(n) {
@@ -107,8 +110,13 @@ globalThis.window = win;
 
 const { createDateRangePicker } = await import("../ui/custom-date.mjs");
 
+// 每个用例前把 body 里的残留弹层清掉：弹层挂在 body 上，不清会串到下一个用例。
+beforeEach(() => { body.children.length = 0; });
+
 const daysOf = (picker) => {
-  const popup = doc.body.children.find((c) => c.className === "tt-date-popup");
+  // body 里可能堆着前几个用例留下的弹层，取最后一个（就是当前这个）。
+  const popups = doc.body.children.filter((c) => c.className === "tt-date-popup");
+  const popup = popups[popups.length - 1];
   return popup.querySelectorAll(".tt-date-day").filter((b) => b.dataset.date);
 };
 const clickDay = (picker, iso) => {
@@ -117,7 +125,10 @@ const clickDay = (picker, iso) => {
   btn.dispatch("click", { target: btn });
   return btn;
 };
-const openPopup = () => doc.body.children.find((c) => c.className === "tt-date-popup");
+const openPopup = () => {
+  const popups = doc.body.children.filter((c) => c.className === "tt-date-popup");
+  return popups[popups.length - 1];
+};
 
 test("起止日期共用一个日历：选完开始不收日历，另一端自动接上", () => {
   const picker = createDateRangePicker({ from: "", to: "", document: doc });
@@ -211,14 +222,28 @@ test("日历里按回车：选中这一天并立即应用", () => {
   assert.equal(applied.to, "2026-12-09");
 });
 
-test("选完日期重画日历后，焦点还留在那一天上（回车才不会跑掉）", () => {
-  const picker = createDateRangePicker({ from: "", to: "", document: doc });
+test("双击某一天：区间缩成单日并立即应用", () => {
+  let applied = null;
+  const picker = createDateRangePicker({
+    from: "2026-12-01",
+    to: "2026-12-20",
+    document: doc,
+    onSingle: (r) => { applied = r; },
+  });
   picker.open("from");
   const btn = daysOf(picker).find((b) => b.dataset.date === "2026-12-09");
-  btn.dispatch("click", { target: btn });
-  // 重画后新造的那一天拿到了焦点
+  btn.dispatch("dblclick", { target: btn });
+  assert.deepEqual(picker.getRange(), { from: "2026-12-09", to: "2026-12-09" });
+  assert.deepEqual(applied, { from: "2026-12-09", to: "2026-12-09" }, "双击即应用");
+});
+
+test("双击用的按钮节点不被重建：同一天按钮是同一个对象", () => {
+  const picker = createDateRangePicker({ from: "", to: "", document: doc });
+  picker.open("from");
+  const before = daysOf(picker).find((b) => b.dataset.date === "2026-12-09");
+  clickDay(picker, "2026-12-09");
   const after = daysOf(picker).find((b) => b.dataset.date === "2026-12-09");
-  assert.equal(after.focused, true, "重画后焦点回到同一天");
+  assert.equal(before, after, "选中后按钮没被换掉，双击才凑得齐");
 });
 
 test("日历开着时点另一格：先收起面板，重新点那一格才从那一端开始", () => {
