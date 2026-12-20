@@ -2116,35 +2116,31 @@ async function fetchOpenCodeGoQuota(apiConfig) {
 function esc(v) { return String(v).replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;"); }
 function cnToday(){return CN_DAY.format(new Date())}
 
-// 「今日用量」的新库口径：calls 的有效调用（failed=0 AND has_usage=1）+ 账本（memory/utility），
+// 「今日用量」的新库口径：直接读预汇总 usage_facts（calls 有效调用 + 无 calls 的 legacy 轮次 + 账本
+// memory/utility，口径与看板 range=today 的 summary 一致），不再每次刷新按天扫 calls / ledger_entries。
 // 字段形状与旧 widget 从 sessions.dailyBreakdown 累出来的 todayData 一致；
-// todayAgentCount = 当日有效调用或账本里出现过的不同 agent 数。
+// todayAgentCount = 当日汇总里出现过的不同 agent 数。
 function todayUsageFromStore(store, today) {
+  try {
+    if (typeof store.hasPendingSummary === "function" && store.hasPendingSummary()) store.flushPendingSummary();
+  } catch {}
   const db = store.open();
   const n = (v) => Number(v) || 0;
-  const callRow = db.prepare(
+  const row = db.prepare(
     "SELECT COALESCE(SUM(input), 0) AS input, COALESCE(SUM(output), 0) AS output, " +
     "COALESCE(SUM(cache_read), 0) AS cacheRead, COALESCE(SUM(total), 0) AS totalTokens, " +
-    "COUNT(*) AS assistantCount FROM calls WHERE day = ? AND failed = 0 AND has_usage = 1"
-  ).get(today) || {};
-  // 账本 input 是归档原值；与旧 scanLedger / buildUsageReport 同口径：cache_read>0 且 input>=cache_read 时减去 cache_read。
-  const ledgerRow = db.prepare(
-    "SELECT COALESCE(SUM(CASE WHEN cache_read > 0 AND input >= cache_read THEN input - cache_read ELSE input END), 0) AS input, " +
-    "COALESCE(SUM(output), 0) AS output, COALESCE(SUM(cache_read), 0) AS cacheRead, " +
-    "COALESCE(SUM(total), 0) AS totalTokens, COUNT(*) AS assistantCount " +
-    "FROM ledger_entries WHERE day = ? AND kind IN ('memory','utility')"
+    "COALESCE(SUM(assistant), 0) AS assistantCount FROM usage_facts WHERE day = ?"
   ).get(today) || {};
   const agents = db.prepare(
-    "SELECT DISTINCT agent FROM calls WHERE day = ? AND failed = 0 AND has_usage = 1 " +
-    "UNION SELECT DISTINCT agent FROM ledger_entries WHERE day = ? AND kind IN ('memory','utility')"
-  ).all(today, today);
+    "SELECT DISTINCT agent FROM usage_facts WHERE day = ?"
+  ).all(today);
   return {
     todayData: {
-      input: n(callRow.input) + n(ledgerRow.input),
-      output: n(callRow.output) + n(ledgerRow.output),
-      cacheRead: n(callRow.cacheRead) + n(ledgerRow.cacheRead),
-      totalTokens: n(callRow.totalTokens) + n(ledgerRow.totalTokens),
-      assistantCount: n(callRow.assistantCount) + n(ledgerRow.assistantCount),
+      input: n(row.input),
+      output: n(row.output),
+      cacheRead: n(row.cacheRead),
+      totalTokens: n(row.totalTokens),
+      assistantCount: n(row.assistantCount),
     },
     agentCount: agents.length,
   };
