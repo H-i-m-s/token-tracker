@@ -264,6 +264,38 @@ const DETAIL_SORT_SQL = {
   hit: "CASE WHEN t.input IS NOT NULL AND t.input > 0 THEN CAST(t.cache_read AS REAL) / t.input ELSE NULL END",
 };
 
+// 明细行的 SELECT 列：buildUsageReport 的合并扫描与 collectDetailsSql 共用同一份。
+const DETAIL_SELECT_SQL =
+  "SELECT t.session_key AS sessionKey, t.seq AS seq, t.at AS time, t.agent AS agent, t.provider AS provider, t.model AS model, " +
+  "t.total AS totalTokens, t.input AS inputTokens, t.output AS outputTokens, t.cache_read AS cacheRead, t.calls AS calls " +
+  "FROM turns t";
+
+// 合并扫描里按 SQL 表达式同口径取排序值（NULL 表示 SQL 的 NULL；time 为文本，其余为数值）。
+function detailSortValue(sortKey, r) {
+  if (sortKey === "time") return r.time;
+  if (sortKey === "tokens") return r.totalTokens;
+  if (sortKey === "uncached") {
+    const input = r.inputTokens == null ? 0 : num(r.inputTokens);
+    const cacheRead = r.cacheRead == null ? 0 : num(r.cacheRead);
+    return Math.max(input - cacheRead, 0);
+  }
+  // hit：input 为空或 <=0 为 NULL；cache_read 为空时除法结果也是 NULL。
+  if (r.inputTokens == null || !(num(r.inputTokens) > 0) || r.cacheRead == null) return null;
+  return num(r.cacheRead) / num(r.inputTokens);
+}
+
+// SQLite 文本比较（BINARY 排序）在 BMP 内与 UTF-16 码元序一致；会话键/时间都是普通文本。
+function compareText(a, b) {
+  const x = a == null ? "" : String(a);
+  const y = b == null ? "" : String(b);
+  return x < y ? -1 : x > y ? 1 : 0;
+}
+
+function compareSortValue(a, b) {
+  if (typeof a === "string" || typeof b === "string") return compareText(a, b);
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
 // ── 消费明细：服务端分页（语义同旧 collectDetails 的 SQL 路） ──
 
 function toDetailRow(r, agentNames) {
@@ -292,10 +324,7 @@ function collectDetailsSql({ db, F, dayFrom, dayTo, agentNames, allRows = false 
   const expr = DETAIL_SORT_SQL[sortKey];
   const dir = order === "asc" ? "ASC" : "DESC";
   const orderBy = `(${expr} IS NULL) ASC, ${expr} ${dir}, t.at DESC, t.session_key ASC, t.seq ASC`;
-  const baseSelect =
-    "SELECT t.session_key AS sessionKey, t.seq AS seq, t.at AS time, t.agent AS agent, t.provider AS provider, t.model AS model, " +
-    "t.total AS totalTokens, t.input AS inputTokens, t.output AS outputTokens, t.cache_read AS cacheRead, t.calls AS calls " +
-    "FROM turns t" + whereSql;
+  const baseSelect = DETAIL_SELECT_SQL + whereSql;
 
   let page = 1;
   let totalPages = 1;
@@ -324,6 +353,62 @@ function emptySummary() {
   return {
     totalInput: 0, totalOutput: 0, totalTokens: 0, totalCacheRead: 0, totalAssistant: 0,
     totalDesktop: 0, totalChannel: 0, totalBridge: 0, totalBackground: 0, totalSub: 0, totalLedger: 0,
+  };
+}
+
+// 一次流式扫描 turns，合并原先四层查询（都吃同一个 tw 筛选）：
+//   1) sessionCount 的 turns 部分：COUNT(DISTINCT session_key) WHERE total > 0；
+//   2) turnSize：全部 filtered turns 的 (model, total)（不吃 minTokens / 排序 / 分页）；
+//   3) 明细 COUNT(*) / SUM(total)：额外受 minTokens 约束；
+//   4) 明细页：同一 minTokens 集合按 ORDER BY 取 top/page，再映射 toDetailRow + encodeRows。
+// 排序复刻详情 SQL 的 `(expr IS NULL) ASC, expr dir, t.at DESC, t.session_key ASC, t.seq ASC`。
+// 只留一份紧凑临时候选数组，返回后随作用域释放，不挂到 report 上。
+function scanReportTurns({ db, tw, F, agentNames }) {
+  const { pageSize, sortKey, order, minTokens } = detailParamsOf(F);
+  const sessionKeys = new Set();
+  const turnPairs = [];
+  const detailRows = [];
+  let total = 0;
+  let sumTokens = 0;
+  eachRow(db, DETAIL_SELECT_SQL + tw.sql, tw.params, (r) => {
+    if (r.totalTokens > 0) sessionKeys.add(r.sessionKey);
+    turnPairs.push({ model: r.model ?? "", totalTokens: num(r.totalTokens) });
+    if (minTokens > 0 && !(r.totalTokens >= minTokens)) return;
+    total += 1;
+    sumTokens += num(r.totalTokens);
+    detailRows.push({
+      sessionKey: r.sessionKey, seq: r.seq, time: r.time, agent: r.agent, provider: r.provider, model: r.model,
+      totalTokens: r.totalTokens, inputTokens: r.inputTokens, outputTokens: r.outputTokens, cacheRead: r.cacheRead, calls: r.calls,
+      sortValue: detailSortValue(sortKey, r),
+    });
+  });
+  const dirSign = order === "asc" ? 1 : -1;
+  detailRows.sort((a, b) => {
+    const aNull = a.sortValue == null;
+    const bNull = b.sortValue == null;
+    if (aNull !== bNull) return aNull ? 1 : -1;
+    if (!aNull) {
+      const cmp = compareSortValue(a.sortValue, b.sortValue);
+      if (cmp !== 0) return cmp * dirSign;
+    }
+    const at = compareText(a.time, b.time);
+    if (at !== 0) return -at;
+    const key = compareText(a.sessionKey, b.sessionKey);
+    if (key !== 0) return key;
+    return a.seq < b.seq ? -1 : a.seq > b.seq ? 1 : 0;
+  });
+  const want = Math.max(1, Math.floor(Number(F.page)) || 1);
+  const totalPages = Math.max(1, Math.ceil(total / pageSize));
+  const page = Math.min(want, totalPages);
+  const start = (page - 1) * pageSize;
+  const pageRows = detailRows.slice(start, start + pageSize).map((r) => toDetailRow(r, agentNames));
+  return {
+    sessionCount: sessionKeys.size,
+    turnSize: summarizeTurns(turnPairs),
+    details: {
+      total, sumTokens, page, pageSize, totalPages, sortKey, order, minTokens,
+      rows: encodeRows(pageRows), rowCols: ROW_COLS,
+    },
   };
 }
 
@@ -649,10 +734,10 @@ export function buildUsageReport({
     }
   }
 
-  // sessionCount（工单约定近似）：过滤范围内有有效用量的不同 turns.session_key 数 + 命中的不同 (agent,kind,day) 账本组合数
-  const scTurns = one(db,
-    "SELECT COUNT(DISTINCT t.session_key) AS n FROM turns t" + (tw.sql ? tw.sql + " AND " : " WHERE ") + "t.total > 0",
-    tw.params);
+  // sessionCount（工单约定近似）：过滤范围内有有效用量的不同 turns.session_key 数 + 命中的不同 (agent,kind,day) 账本组合数。
+  // turns 的 distinct 数、turnSize、明细 count/sum 与明细页共用同一次流式扫描（scanReportTurns）；
+  // 账本组数仍单独查 ledger_entries（表很小，且受 type 筛选是否包含 ledger 控制）。
+  const scanned = scanReportTurns({ db, tw, F, agentNames: names });
   let scLedger = 0;
   if (lw) {
     const row = one(db,
@@ -660,15 +745,8 @@ export function buildUsageReport({
       lw.params);
     scLedger = num(row?.n);
   }
-  const sessionCount = num(scTurns?.n) + scLedger;
-
-  // 单轮大小分布：同一筛选集的全部 turns（不吃 minTokens / 排序 / 分页）。
-  // 逐行取最小对象，不先 .all() 再整体 map（避免同时留两份行数组）。
-  const turnPairs = [];
-  eachRow(db, "SELECT t.model AS model, t.total AS totalTokens FROM turns t" + tw.sql, tw.params, (r) => {
-    turnPairs.push({ model: r.model ?? "", totalTokens: num(r.totalTokens) });
-  });
-  const turnSize = summarizeTurns(turnPairs);
+  const sessionCount = scanned.sessionCount + scLedger;
+  const turnSize = scanned.turnSize;
 
   const analytics = {
     granularity: "hour",
@@ -684,8 +762,8 @@ export function buildUsageReport({
     turnSize,
   };
 
-  // 明细（默认第 1 页 50 条）
-  const { details } = collectDetailsSql({ db, F, dayFrom, dayTo, agentNames: names, allRows: false });
+  // 明细（默认第 1 页 50 条）：与 sessionCount / turnSize 共用上面同一次 turns 扫描。
+  const details = scanned.details;
 
   return {
     analytics,
