@@ -51,6 +51,9 @@ export function createDateRangePicker(options = {}) {
   let from = normalize(options.from);
   let to = normalize(options.to);
   let target = "from";               // 当前在改哪一端：from | to
+  // 弹层锚在哪一格：开在哪就钉在哪，不跟着当前端跑。
+  // 面板不跳，读者的眼睛才不会跟着日历跑一遍。
+  let anchor = "from";
   let view = parseISO(from || to);
   view = view ? new Date(view.getFullYear(), view.getMonth(), 1) : new Date(new Date().getFullYear(), new Date().getMonth(), 1);
 
@@ -106,8 +109,9 @@ export function createDateRangePicker(options = {}) {
     chipFrom.classList.toggle("empty", !from);
     chipTo.querySelector(".tt-date-field-label").textContent = to || "结束日期";
     chipTo.classList.toggle("empty", !to);
-    chipFrom.classList.toggle("open", open && target === "from");
-    chipTo.classList.toggle("open", open && target === "to");
+    // 高亮标在锚点上（开在哪一格就亮哪一格），不是当前正在改的那一端。
+    chipFrom.classList.toggle("open", open && anchor === "from");
+    chipTo.classList.toggle("open", open && anchor === "to");
   }
 
   function renderCalendar() {
@@ -182,7 +186,12 @@ export function createDateRangePicker(options = {}) {
   }
 
   function openCalendar(which) {
-    if (which) target = which;
+    if (which) {
+      // 已在开着的状态下换锚点：先收起来，由用户重新点那一格打开。
+      if (open && anchor !== which) { close(); target = which; return; }
+      target = which;
+      anchor = which;
+    }
     if (open) {
       renderChips();
       renderCalendar();
@@ -205,25 +214,25 @@ export function createDateRangePicker(options = {}) {
     win.addEventListener("resize", close, true);
   }
 
-  // 弹层贴在当前端那个格子的下方：当前端从「开始」切到「结束」时，位置跟着换。
+  // 弹层贴在开它的那一格下方：锚点固定，选完起止也不挪位置。
   function position() {
-    const anchor = (target === "from" ? chipFrom : chipTo).getBoundingClientRect();
+    const anchorEl = (anchor === "from" ? chipFrom : chipTo).getBoundingClientRect();
     const vh = win.innerHeight || doc.documentElement.clientHeight || 480;
     const vw = win.innerWidth || doc.documentElement.clientWidth || 320;
     const pad = 8;
     const gap = 6;
 
-    popup.style.left = Math.round(anchor.left) + "px";
-    popup.style.top = Math.round(anchor.bottom + gap) + "px";
+    popup.style.left = Math.round(anchorEl.left) + "px";
+    popup.style.top = Math.round(anchorEl.bottom + gap) + "px";
     popup.classList.remove("flip");
 
     const ph = popup.offsetHeight;
     const pw = popup.offsetWidth;
-    if (anchor.bottom + gap + ph > vh - pad && anchor.top - gap - ph >= pad) {
-      popup.style.top = Math.round(anchor.top - gap - ph) + "px";
+    if (anchorEl.bottom + gap + ph > vh - pad && anchorEl.top - gap - ph >= pad) {
+      popup.style.top = Math.round(anchorEl.top - gap - ph) + "px";
       popup.classList.add("flip");
     }
-    if (anchor.left + pw > vw - pad) {
+    if (anchorEl.left + pw > vw - pad) {
       popup.style.left = Math.max(pad, vw - pw - pad) + "px";
     }
   }
@@ -282,13 +291,15 @@ export function createDateRangePicker(options = {}) {
   const chipClick = (chip, which) => {
     chip.addEventListener("click", (e) => {
       e.stopPropagation();
-      if (open && target === which) { close(); return; }
+      // 开着的同一格：点一下收起。开着的另一格：也收起（换锚点得重新点开那一格）。
+      if (open) { close(); target = which; return; }
       openCalendar(which);
     });
     chip.addEventListener("keydown", (e) => {
       if (e.key === "Enter" || e.key === " ") {
         e.preventDefault();
-        if (open && target === which) close(); else openCalendar(which);
+        if (open) { close(); target = which; return; }
+        openCalendar(which);
       } else if (e.key === "Escape" && open) {
         e.preventDefault();
         close();

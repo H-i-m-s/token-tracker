@@ -173,3 +173,39 @@ test("格子上的文字随选择更新，空的那端显示提示文字", () =>
   assert.equal(label(picker.chipTo), "2026-12-07");
   assert.ok(picker.chipFrom.classList.contains("empty") === false);
 });
+
+test("弹层钉在开它的那一格：选完日期不跳到另一格下方", () => {
+  const picker = createDateRangePicker({ from: "", to: "", document: doc });
+  // 两格给不同的位置，否则「跳没跳」看不出来。
+  picker.chipFrom.getBoundingClientRect = () => ({ left: 10, top: 10, right: 140, bottom: 34, width: 130, height: 24 });
+  picker.chipTo.getBoundingClientRect = () => ({ left: 300, top: 40, right: 430, bottom: 64, width: 130, height: 24 });
+  picker.open("from");
+  const popup = openPopup();
+  assert.equal(popup.style.left, "10px", "从开始格打开时弹层在开始格下方");
+  const topBefore = popup.style.top;
+  clickDay(picker, "2026-12-12");
+  assert.equal(popup.style.left, "10px", "选完日期弹层没跳到结束格下方");
+  assert.equal(popup.style.top, topBefore, "垂直位置也没动");
+  clickDay(picker, "2026-12-20");
+  assert.equal(popup.style.left, "10px", "整个区间选完弹层仍在原处");
+});
+
+test("高亮标在打开的那一格，不跟着当前端跑", () => {
+  const picker = createDateRangePicker({ from: "", to: "", document: doc });
+  picker.open("from");
+  assert.ok(picker.chipFrom.classList.contains("open"), "开始格亮着");
+  assert.ok(!picker.chipTo.classList.contains("open"), "结束格不亮");
+  clickDay(picker, "2026-12-12");
+  assert.ok(picker.chipFrom.classList.contains("open"), "选完开始仍是开始格亮着");
+});
+
+test("日历开着时点另一格：先收起面板，重新点那一格才从那一端开始", () => {
+  const picker = createDateRangePicker({ from: "", to: "", document: doc });
+  picker.open("from");
+  picker.chipTo.dispatch("click", { target: picker.chipTo });
+  assert.equal(openPopup(), undefined, "点另一格时日历先收起来");
+  picker.open("to");
+  assert.ok(picker.chipTo.classList.contains("open"), "重新点结束格，它才亮起来");
+  clickDay(picker, "2026-12-18");
+  assert.deepEqual(picker.getRange(), { from: "2026-12-18", to: "2026-12-18" });
+});
