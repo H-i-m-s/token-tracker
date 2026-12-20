@@ -321,6 +321,24 @@ export class SnapshotReader {
     } finally { try { fs.closeSync(fd); } catch {} }
   }
 
+  iterateClaims() {
+    const idxPath = path.join(this.dir, "claims.index");
+    const idsPath = path.join(this.dir, "claims.ids");
+    if (!fs.existsSync(idxPath) || !fs.existsSync(idsPath)) return [];
+    const idx = fs.readFileSync(idxPath);
+    const ids = fs.readFileSync(idsPath);
+    const out = [];
+    const n = Math.floor(idx.length / RECORD_BYTES);
+    for (let i = 0; i < n; i += 1) {
+      const base = i * RECORD_BYTES;
+      const owner = Number(idx.readDoubleLE(base + 4)) || 0;
+      const offset = idx.readUInt32LE(base + 12);
+      const len = idx.readUInt32LE(base + 16);
+      out.push({ id: ids.subarray(offset, offset + len).toString("utf8"), owner });
+    }
+    return out;
+  }
+
   close() {
     for (const key of ["claimsHandle", "ridsHandle"]) {
       const h = this[key];

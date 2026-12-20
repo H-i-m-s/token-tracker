@@ -1777,6 +1777,51 @@ export function openLogUsageStore({
     installReaderViews();
   }
 
+  // 导出/核对用的“当前生效”去重归属：快照旧归属过滤 hidden_owners 后，再叠加日志增量。
+  function listEffectiveClaims() {
+    if (!snapshotActive) {
+      return readerAll("SELECT entry_id, owner FROM entry_claims ORDER BY entry_id, owner")
+        .map((r) => ({ id: String(r.entry_id), owner: Number(r.owner) }));
+    }
+    const hidden = new Set(writer.prepare("SELECT owner FROM hidden_owners").all().map((r) => Number(r.owner)));
+    const map = new Map();
+    for (const c of snapshotReader.iterateClaims()) {
+      if (!hidden.has(Number(c.owner))) map.set(String(c.id), Number(c.owner));
+    }
+    for (const r of writer.prepare("SELECT entry_id, owner FROM entry_claims").all()) {
+      map.set(String(r.entry_id), Number(r.owner));
+    }
+    return [...map.entries()]
+      .map(([id, owner]) => ({ id, owner }))
+      .sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : a.owner - b.owner));
+  }
+
+  // 导出/核对用的“当前生效”账本原始行：快照历史块 + 生效 SQL 行 + 日志帧里尚未落表的近期行。
+  function listEffectiveLedgerRows() {
+    const out = [];
+    const seen = new Set();
+    const push = (values) => {
+      if (!Array.isArray(values)) return;
+      const rid = String(values[0] ?? "");
+      if (!rid || seen.has(rid)) return;
+      seen.add(rid);
+      out.push(values);
+    };
+    if (snapshotActive) {
+      for (const rows of snapshotReader.iterateLedgerBlocks()) {
+        for (const row of rows) push(Array.isArray(row) ? row : LEDGER_COLS.map((c) => row[c] ?? null));
+      }
+    }
+    const db = archiveAttached && archiveCoreIncluded ? readerConn : writer;
+    try {
+      for (const r of db.prepare(`SELECT ${LEDGER_COLS.join(", ")} FROM ledger_entries ORDER BY rid`).iterate()) {
+        push(LEDGER_COLS.map((c) => r[c] ?? null));
+      }
+    } catch {}
+    for (const v of listLoggedLedgerRows()) push(v);
+    return out;
+  }
+
   function listSessionCalls(key) {
     try { if (!loadedCallSessions.has(key)) ensureSessionCallsLoaded(key); } catch {}
     try { return writer.prepare("SELECT * FROM calls WHERE session_key = ? ORDER BY at ASC, call_no ASC").all(key); } catch { return []; }
@@ -1827,6 +1872,8 @@ export function openLogUsageStore({
     ensureSessionCallsLoaded,
     listSessionCalls,
     listLoggedLedgerRows,
+    listEffectiveClaims,
+    listEffectiveLedgerRows,
     getTransactionStats: () => ({ ...txStats }),
     claimEntry, claimExists, claimOwner, claimAllowsCatchup, releaseClaims, clearClaims,
     // 诊断/调试

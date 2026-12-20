@@ -9,6 +9,7 @@ import { loadSqliteDriver } from "./services/cache-store.js";
 import { openUsageStore, migrateLegacyStore } from "./services/usage-store.js";
 import { openLogUsageStore } from "./services/usage-log-store.js";
 import { migrateDataDirToSnapshot } from "./services/usage-snapshot-migrate.js";
+import { compactLogSegments } from "./services/usage-log-compact.js";
 // 同步逐行流式扫描单个会话文件（不把整份文件读进内存），产出登记、轮次与逐次调用。
 import {
   scanSessionStream, scanSessionIncremental, catchUpScanState, createSessionScanCache,
@@ -294,6 +295,20 @@ export default class TokenTrackerPlugin {
       } catch (e) {
         log?.warn?.("[token-tracker] 旧库快照迁移异常，继续使用原库：", e?.message || e);
       }
+    }
+
+    // 追加日志段积累到阈值时压成下一份不可变快照；校验通过才换入，失败继续使用原日志。
+    try {
+      const comp = compactLogSegments({ DatabaseSync, dataDir, log });
+      if (comp?.compacted) {
+        log?.info?.("[token-tracker] 日志段已压缩为快照 " + comp.snapshotId + "：" + JSON.stringify({
+          segments: comp.oldSegments, bytes: comp.oldBytes, counts: comp.counts, durationMs: comp.durationMs,
+        }));
+      } else if (comp && comp.ok === false) {
+        log?.warn?.("[token-tracker] 日志段压缩失败，继续使用原日志：" + (comp.error || ""));
+      }
+    } catch (e) {
+      log?.warn?.("[token-tracker] 日志段压缩异常，继续使用原日志：", e?.message || e);
     }
 
     const cfgNum = (key, fallback) => {

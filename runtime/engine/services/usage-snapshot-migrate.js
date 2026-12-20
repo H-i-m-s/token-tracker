@@ -56,8 +56,9 @@ export function exportStoreToSnapshot({
   base.meta.sort((a, b) => a[0].localeCompare(b[0]));
   builder.writeBase(base);
 
-  const claims = db.prepare("SELECT entry_id, owner FROM entry_claims ORDER BY entry_id, owner").all()
-    .map((r) => ({ id: String(r.entry_id), owner: Number(r.owner) }));
+  const claims = typeof store.listEffectiveClaims === "function"
+    ? store.listEffectiveClaims()
+    : db.prepare("SELECT entry_id, owner FROM entry_claims ORDER BY entry_id, owner").all().map((r) => ({ id: String(r.entry_id), owner: Number(r.owner) }));
   const claimsHash = crypto.createHash("sha256");
   for (const c of claims) claimsHash.update(c.id + "\u0000" + c.owner + "\n");
   const claimsDigest = claimsHash.digest("hex");
@@ -71,7 +72,7 @@ export function exportStoreToSnapshot({
     builder.addCallsSession(key, rows);
   }
 
-  // 账本原始行：归档/当前表里的行 + 日志帧里尚未落入主表的近期行。
+  // 账本原始行：快照历史 + 生效 SQL 行 + 日志帧里尚未落入主表的近期行，统一按 rid 去重。
   const ledgerRids = [];
   const seenRids = new Set();
   const ledgerHash = crypto.createHash("sha256");
@@ -88,11 +89,15 @@ export function exportStoreToSnapshot({
       ledgerBuf = [];
     }
   };
-  for (const r of db.prepare(`SELECT ${LEDGER_COLS.join(", ")} FROM ledger_entries ORDER BY rid`).iterate()) {
-    pushLedger(LEDGER_COLS.map((c) => r[c] ?? null));
-  }
-  if (typeof store.listLoggedLedgerRows === "function") {
-    for (const v of store.listLoggedLedgerRows()) if (Array.isArray(v)) pushLedger(v);
+  if (typeof store.listEffectiveLedgerRows === "function") {
+    for (const vals of store.listEffectiveLedgerRows()) if (Array.isArray(vals)) pushLedger(vals);
+  } else {
+    for (const r of db.prepare(`SELECT ${LEDGER_COLS.join(", ")} FROM ledger_entries ORDER BY rid`).iterate()) {
+      pushLedger(LEDGER_COLS.map((c) => r[c] ?? null));
+    }
+    if (typeof store.listLoggedLedgerRows === "function") {
+      for (const v of store.listLoggedLedgerRows()) if (Array.isArray(v)) pushLedger(v);
+    }
   }
   if (ledgerBuf.length) builder.addLedgerBatch(ledgerBuf);
   builder.writeLedgerRids(ledgerRids);
@@ -169,33 +174,39 @@ export function verifySnapshotStore({
     }
 
     // 源侧去重归属与账本原始行的摘要，与快照构建时写入的摘要逐项比对。
-    const claims = sdb.prepare("SELECT entry_id, owner FROM entry_claims ORDER BY entry_id, owner").all();
+    const claims = typeof sourceStore.listEffectiveClaims === "function"
+      ? sourceStore.listEffectiveClaims()
+      : sdb.prepare("SELECT entry_id, owner FROM entry_claims ORDER BY entry_id, owner").all()
+        .map((c) => ({ id: String(c.entry_id), owner: Number(c.owner) }));
     const claimsHash = crypto.createHash("sha256");
-    for (const c of claims) claimsHash.update(String(c.entry_id) + "\u0000" + Number(c.owner) + "\n");
-    const snapMeta = JSON.parse(fs.readFileSync(path.join(targetDataDir, "usage-log", "snapshots", target.manifest?.snapshot?.id || "snap-1", "meta.json"), "utf8"));
+    for (const c of claims) claimsHash.update(c.id + "\u0000" + c.owner + "\n");
+    const targetManifest = JSON.parse(fs.readFileSync(path.join(targetDataDir, "usage-log", "manifest.json"), "utf8"));
+    const targetSnapshotId = targetManifest?.snapshot?.id || "snap-1";
+    const snapMeta = JSON.parse(fs.readFileSync(path.join(targetDataDir, "usage-log", "snapshots", targetSnapshotId, "meta.json"), "utf8"));
     if (snapMeta.counts?.claims !== claims.length) mismatches.push("claims: 条数不一致");
     if (snapMeta.digests?.claims !== claimsHash.digest("hex")) mismatches.push("claims: 摘要不一致");
     for (const c of claims.slice(0, claimSample)) {
-      if (!target.claimExists(String(c.entry_id))) { mismatches.push("claims: 抽样查询失败 " + c.entry_id); break; }
+      if (!target.claimExists(String(c.id))) { mismatches.push("claims: 抽样查询失败 " + c.id); break; }
     }
 
     const ledgerHash = crypto.createHash("sha256");
     const seen = new Set();
     let ledgerCount = 0;
-    for (const r of sdb.prepare(`SELECT ${LEDGER_COLS.join(", ")} FROM ledger_entries ORDER BY rid`).iterate()) {
-      const vals = LEDGER_COLS.map((c) => r[c] ?? null);
+    const pushLedger = (vals) => {
+      if (!Array.isArray(vals)) return;
       const rid = String(vals[0] ?? "");
-      if (!rid || seen.has(rid)) continue;
+      if (!rid || seen.has(rid)) return;
       seen.add(rid); ledgerCount += 1;
       ledgerHash.update(JSON.stringify(vals) + "\n");
-    }
-    if (typeof sourceStore.listLoggedLedgerRows === "function") {
-      for (const vals of sourceStore.listLoggedLedgerRows()) {
-        if (!Array.isArray(vals)) continue;
-        const rid = String(vals[0] ?? "");
-        if (!rid || seen.has(rid)) continue;
-        seen.add(rid); ledgerCount += 1;
-        ledgerHash.update(JSON.stringify(vals) + "\n");
+    };
+    if (typeof sourceStore.listEffectiveLedgerRows === "function") {
+      for (const vals of sourceStore.listEffectiveLedgerRows()) pushLedger(vals);
+    } else {
+      for (const r of sdb.prepare(`SELECT ${LEDGER_COLS.join(", ")} FROM ledger_entries ORDER BY rid`).iterate()) {
+        pushLedger(LEDGER_COLS.map((c) => r[c] ?? null));
+      }
+      if (typeof sourceStore.listLoggedLedgerRows === "function") {
+        for (const vals of sourceStore.listLoggedLedgerRows()) pushLedger(vals);
       }
     }
     if (snapMeta.counts?.ledger !== ledgerCount) mismatches.push("ledger: 条数不一致");
