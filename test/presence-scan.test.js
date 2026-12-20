@@ -300,6 +300,34 @@ test("周期兜底：后台跳过直到 backgroundIntervalMs，前台按 scanInt
   }
 });
 
+test("切回后台后自动释放临时内存，回到前台不再触发", async () => {
+  writeNew("presence-mem", 100, 1);
+  const { shared, presence, dispose } = await boot({
+    foregroundBatchMs: 30, backgroundBatchMs: 400, presenceTtlMs: 5000,
+    backgroundIntervalMs: 100000, ensureScanAgeMs: 60000,
+  });
+  try {
+    const store = shared.usageStore;
+    const cache = shared._sessionScanCache;
+    let trimmed = 0, cleared = 0;
+    const origTrim = store.trimMemory.bind(store);
+    store.trimMemory = () => { trimmed += 1; return origTrim(); };
+    const origClear = cache.clearMemory.bind(cache);
+    cache.clearMemory = () => { cleared += 1; return origClear(); };
+
+    await presence({ visible: true, leaseId: "lease-mem" });
+    await sleep(20);
+    assert.equal(trimmed, 0, "前台不释放");
+    await presence({ visible: false, leaseId: "lease-mem" });
+    await sleep(80);
+    assert.equal(trimmed, 1, "撤租回到后台时清理调用临时缓存");
+    assert.equal(cleared, 1, "撤租回到后台时清理续扫状态缓存");
+    assert.equal(shared._backgroundTrimCount, 1);
+  } finally {
+    dispose();
+  }
+});
+
 test("dispose 清理存在性租约与批次 timer，未完成 waiter 返回 false 且不再扫描", async () => {
   const p = "presence-dispose";
   writeNew(p, 100, 1);

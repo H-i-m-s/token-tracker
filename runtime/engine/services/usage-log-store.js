@@ -390,9 +390,37 @@ export function openLogUsageStore({
 
   // ── 分段轻量索引：启动只读各段 light 侧车；calls 不常驻，按会话从原始帧重建 ──
   const sessionFrameRefs = new Map();     // key -> [{ file, offset, bytes, seq }]
-  const loadedCallSessions = new Map();   // key -> 最近使用序号（LRU）
+  const loadedCallSessions = new Map();   // key -> 最近使用序号（LRU），仅给显式装载/迁移核对使用
   let loadedCallSeq = 0;
   const MAX_LOADED_CALL_SESSIONS = 96;
+  // 快照模式的常态读取不把调用明细塞进内存 SQLite：按会话临时重建，最多只留少量会话在内存里。
+  const sessionCallCache = new Map();     // key -> 该会话生效的调用行数组（CALL_COLS 顺序）
+  let sessionCallCacheRows = 0;
+  const MAX_CACHED_CALL_SESSIONS = 4;
+  const MAX_CACHED_CALL_ROWS = 4000;
+  function invalidateSessionCallCache(key) {
+    const k = String(key);
+    const old = sessionCallCache.get(k);
+    if (!old) return;
+    sessionCallCache.delete(k);
+    sessionCallCacheRows = Math.max(0, sessionCallCacheRows - old.length);
+  }
+  function dropSessionCallCacheFor(k) {
+    while (sessionCallCache.size > MAX_CACHED_CALL_SESSIONS || sessionCallCacheRows > MAX_CACHED_CALL_ROWS) {
+      const oldest = sessionCallCache.keys().next().value;
+      if (oldest === k && sessionCallCache.size === 1) break;
+      invalidateSessionCallCache(oldest);
+    }
+  }
+  function cacheSessionCalls(k, rows) {
+    const key = String(k);
+    invalidateSessionCallCache(key);
+    if (!Array.isArray(rows) || !rows.length || rows.length > MAX_CACHED_CALL_ROWS) return rows;
+    sessionCallCache.set(key, rows);
+    sessionCallCacheRows += rows.length;
+    dropSessionCallCacheFor(key);
+    return rows;
+  }
   let currentSegmentLightOps = [];       // 当前未封段操作的轻量副本（无 calls）
   let currentSegmentIndex = new Map();    // key -> [{ offset, bytes, seq }]
   let currentSegmentMetaRows = [];        // 本段最后一个已提交帧后的 meta 快照
@@ -567,6 +595,10 @@ export function openLogUsageStore({
       }
       return;
     }
+    if (op && typeof op.key === "string"
+      && (op.o === "replace" || op.o === "append" || op.o === "delete" || op.o === "promote")) {
+      invalidateSessionCallCache(op.key);
+    }
     currentOps.push(op);
   }
 
@@ -593,13 +625,18 @@ export function openLogUsageStore({
     };
   }
 
+  function writerTurnsForSession(key) {
+    return writer.prepare(`SELECT ${TURN_COLS.join(", ")} FROM turns WHERE session_key = ? ORDER BY seq`).all(key)
+      .map((r) => TURN_COLS.map((c) => r[c] ?? null));
+  }
+
+  function writerCallsForSession(key) {
+    return writer.prepare(`SELECT ${CALL_COLS.join(", ")} FROM calls WHERE session_key = ? ORDER BY call_no`).all(key)
+      .map((r) => CALL_COLS.map((c) => r[c] ?? null));
+  }
+
   function writerRowsForSession(key) {
-    return {
-      turns: writer.prepare(`SELECT ${TURN_COLS.join(", ")} FROM turns WHERE session_key = ? ORDER BY seq`).all(key)
-        .map((r) => TURN_COLS.map((c) => r[c] ?? null)),
-      calls: writer.prepare(`SELECT ${CALL_COLS.join(", ")} FROM calls WHERE session_key = ? ORDER BY call_no`).all(key)
-        .map((r) => CALL_COLS.map((c) => r[c] ?? null)),
-    };
+    return { turns: writerTurnsForSession(key), calls: writerCallsForSession(key) };
   }
 
   function ensurePromoted(key) {
@@ -684,27 +721,43 @@ export function openLogUsageStore({
   }
 
   // ── 会话写入内部实现（运行期和回放共用）──
-  function rawReplaceSession(key, fileVals, turnParams, callParams) {
+  // 快照模式写入时：旧调用直接从「快照块 + 日志帧」临时重建，不往内存 SQLite 的 calls 表写。
+  // 归档模式仍沿用内存 calls 表（旧结构需要它做升格与回放）。
+  function rawReplaceSession(key, fileVals, turnParams, callParams, persistCalls = true) {
     const k = String(key);
     writer.prepare("DELETE FROM turns WHERE session_key = ?").run(k);
-    writer.prepare("DELETE FROM calls WHERE session_key = ?").run(k);
+    if (persistCalls) {
+      writer.prepare("DELETE FROM calls WHERE session_key = ?").run(k);
+    } else if (loadedCallSessions.has(k)) {
+      // 显式装载过旧调用的会话被写入后，内存表里的旧行必须同步清掉，防止陈旧读取。
+      writer.prepare("DELETE FROM calls WHERE session_key = ?").run(k);
+      loadedCallSessions.delete(k);
+    }
     const insF = writer.prepare(`INSERT OR REPLACE INTO session_files (${SESSION_FILE_COLS.join(", ")}) VALUES (${SESSION_FILE_COLS.map(() => "?").join(",")})`);
     insF.run(...fileVals);
     const insT = writer.prepare(`INSERT OR REPLACE INTO turns (${TURN_COLS.join(", ")}) VALUES (${TURN_COLS.map(() => "?").join(",")})`);
     for (const v of turnParams) insT.run(...v);
-    const insC = writer.prepare(`INSERT INTO calls (${CALL_COLS.join(", ")}) VALUES (${CALL_COLS.map(() => "?").join(",")})`);
-    for (const v of callParams) insC.run(...v);
+    if (persistCalls) {
+      const insC = writer.prepare(`INSERT INTO calls (${CALL_COLS.join(", ")}) VALUES (${CALL_COLS.map(() => "?").join(",")})`);
+      for (const v of callParams) insC.run(...v);
+    }
     const s = readSpeedStateAny();
     writeSpeedStateRaw(s && s.version === SPEED_STATE_VERSION ? { ...s, dirty: true } : { version: SPEED_STATE_VERSION, dirty: true, last: null, sumOut: 0, sumDur: 0 });
   }
 
-  function rawAppendSession(key, fileVals, turnParams, callParams) {
+  function rawAppendSession(key, fileVals, turnParams, callParams, persistCalls = true) {
+    if (!persistCalls && loadedCallSessions.has(String(key))) {
+      writer.prepare("DELETE FROM calls WHERE session_key = ?").run(String(key));
+      loadedCallSessions.delete(String(key));
+    }
     const insF = writer.prepare(`INSERT OR REPLACE INTO session_files (${SESSION_FILE_COLS.join(", ")}) VALUES (${SESSION_FILE_COLS.map(() => "?").join(",")})`);
     insF.run(...fileVals);
     const upT = writer.prepare(`INSERT OR REPLACE INTO turns (${TURN_COLS.join(", ")}) VALUES (${TURN_COLS.map(() => "?").join(",")})`);
     for (const v of turnParams) upT.run(...v);
-    const insC = writer.prepare(`INSERT INTO calls (${CALL_COLS.join(", ")}) VALUES (${CALL_COLS.map(() => "?").join(",")})`);
-    for (const v of callParams) insC.run(...v);
+    if (persistCalls && callParams.length) {
+      const insC = writer.prepare(`INSERT INTO calls (${CALL_COLS.join(", ")}) VALUES (${CALL_COLS.map(() => "?").join(",")})`);
+      for (const v of callParams) insC.run(...v);
+    }
     const state = readSpeedStateAny();
     if (state && state.version === SPEED_STATE_VERSION && state.dirty !== true) {
       const next = advanceSpeedState(state, callParams);
@@ -712,48 +765,59 @@ export function openLogUsageStore({
     }
   }
 
-  function rawDeleteSession(key) {
+  function rawDeleteSession(key, persistCalls = true) {
     const k = String(key);
     writer.prepare("DELETE FROM turns WHERE session_key = ?").run(k);
-    writer.prepare("DELETE FROM calls WHERE session_key = ?").run(k);
+    if (persistCalls) {
+      writer.prepare("DELETE FROM calls WHERE session_key = ?").run(k);
+    } else if (loadedCallSessions.has(k)) {
+      writer.prepare("DELETE FROM calls WHERE session_key = ?").run(k);
+      loadedCallSessions.delete(k);
+    }
     writer.prepare("DELETE FROM session_files WHERE key = ?").run(k);
     const s = readSpeedStateAny();
     writeSpeedStateRaw(s && s.version === SPEED_STATE_VERSION ? { ...s, dirty: true } : { version: SPEED_STATE_VERSION, dirty: true, last: null, sumOut: 0, sumDur: 0 });
   }
 
   function applyReplaceRaw(key, fileVals, turnParams, callParams) {
-    const old = writerRowsForSession(key);
-    const oldC = buildContribution(old.turns, old.calls);
+    const persistCalls = !snapshotActive;
+    const oldTurns = writerTurnsForSession(key);
+    const oldCalls = snapshotActive ? reconstructSnapshotCalls(key) : writerCallsForSession(key);
+    const oldC = buildContribution(oldTurns, oldCalls);
     const newC = buildContribution(turnParams, callParams);
     const delta = diffContrib(newC, oldC);
     applyContributionDelta(writer, delta, 1);
-    rawReplaceSession(key, fileVals, turnParams, callParams);
+    rawReplaceSession(key, fileVals, turnParams, callParams, persistCalls);
     return { turns: turnParams.length, calls: callParams.length, delta };
   }
 
   function applyAppendRaw(key, fileVals, turnParams, callParams) {
-    const old = writerRowsForSession(key);
-    const oldC = buildContribution(old.turns, old.calls);
-    const turnMap = new Map(old.turns.map((v) => [String(v[1]), v]));
+    const persistCalls = !snapshotActive;
+    const oldTurns = writerTurnsForSession(key);
+    const oldCalls = snapshotActive ? reconstructSnapshotCalls(key) : writerCallsForSession(key);
+    const oldC = buildContribution(oldTurns, oldCalls);
+    const turnMap = new Map(oldTurns.map((v) => [String(v[1]), v]));
     for (const v of turnParams) turnMap.set(String(v[1]), v);
-    const callMap = new Map(old.calls.map((v) => [String(v[2]), v]));
+    const callMap = new Map(oldCalls.map((v) => [String(v[2]), v]));
     for (const v of callParams) callMap.set(String(v[2]), v);
     const newTurns = [...turnMap.values()].sort((a, b) => Number(a[1]) - Number(b[1]));
     const newCalls = [...callMap.values()].sort((a, b) => Number(a[2]) - Number(b[2]));
     const newC = buildContribution(newTurns, newCalls);
     const delta = diffContrib(newC, oldC);
     applyContributionDelta(writer, delta, 1);
-    rawAppendSession(key, fileVals, turnParams, callParams);
+    rawAppendSession(key, fileVals, turnParams, callParams, persistCalls);
     return { turns: turnParams.length, calls: callParams.length, delta };
   }
 
   function applyDeleteRaw(key) {
-    const old = writerRowsForSession(key);
-    const oldC = buildContribution(old.turns, old.calls);
+    const persistCalls = !snapshotActive;
+    const oldTurns = writerTurnsForSession(key);
+    const oldCalls = snapshotActive ? reconstructSnapshotCalls(key) : writerCallsForSession(key);
+    const oldC = buildContribution(oldTurns, oldCalls);
     const delta = diffContrib({ facts: [], traffic: [] }, oldC);
     applyContributionDelta(writer, delta, 1);
-    rawDeleteSession(key);
-    return { sessionFiles: old.turns.length ? 1 : 0, turns: old.turns.length, calls: old.calls.length, delta };
+    rawDeleteSession(key, persistCalls);
+    return { sessionFiles: oldTurns.length ? 1 : 0, turns: oldTurns.length, calls: oldCalls.length, delta };
   }
 
   function applyClaimRaw(id, owner) {
@@ -959,31 +1023,15 @@ export function openLogUsageStore({
     }
   }
 
-  // 按会话重建当前 calls：快照基线（或归档提升后的基线）+ 所有包含该会话的日志帧按序重放。
-  function ensureSessionCallsLoaded(sessionKey) {
+  // 快照模式：从快照调用块 + 所有包含该会话的日志帧按序重建生效调用行（不写内存 SQLite）。
+  function reconstructSnapshotCalls(sessionKey) {
     const k = String(sessionKey);
-    if (loadedCallSessions.has(k)) {
-      loadedCallSessions.delete(k);
-      loadedCallSessions.set(k, ++loadedCallSeq);
-      return true;
-    }
     const refs = sessionFrameRefs.get(k) || [];
     const callMap = new Map();
-    if (snapshotActive) {
-      const hasSnap = snapshotReader.loadCallsIndex().has(k);
-      if (!hasSnap && !refs.length) return false;
-      if (hasSnap) {
-        for (const v of snapshotReader.readSessionCalls(k)) callMap.set(String(v[2]), v);
-      }
-    } else {
-      const isProm = !!writer.prepare("SELECT 1 AS x FROM promoted WHERE key = ?").get(k);
-      if (!isProm && !refs.length) return false;
-      if (isProm && archiveAttached && archiveCoreIncluded) {
-        for (const r of archAll(`SELECT ${CALL_COLS.join(", ")} FROM arch.calls WHERE session_key = ? ORDER BY call_no`, k)) {
-          const vals = CALL_COLS.map((c) => r[c] ?? null);
-          callMap.set(String(vals[2]), vals);
-        }
-      }
+    const hasSnap = snapshotReader.loadCallsIndex().has(k);
+    if (!hasSnap && !refs.length) return [];
+    if (hasSnap) {
+      for (const v of snapshotReader.readSessionCalls(k)) callMap.set(String(v[2]), v);
     }
     for (const ref of refs) {
       const res = readFrameAt(ref.file, ref.offset, ref.bytes);
@@ -1000,10 +1048,73 @@ export function openLogUsageStore({
         }
       }
     }
-    writer.prepare("DELETE FROM calls WHERE session_key = ?").run(k);
-    const ins = writer.prepare(`INSERT INTO calls (${CALL_COLS.join(", ")}) VALUES (${CALL_COLS.map(() => "?").join(",")})`);
-    const sorted = [...callMap.values()].sort((a, b) => Number(a[2]) - Number(b[2]));
-    for (const v of sorted) ins.run(...v);
+    return [...callMap.values()].sort((a, b) => Number(a[2]) - Number(b[2]));
+  }
+
+  function effectiveSnapshotCalls(sessionKey) {
+    const k = String(sessionKey);
+    const hit = sessionCallCache.get(k);
+    if (hit) {
+      sessionCallCache.delete(k);
+      sessionCallCache.set(k, hit);
+      return hit;
+    }
+    return cacheSessionCalls(k, reconstructSnapshotCalls(k));
+  }
+
+  function callRowObject(v) {
+    const out = {};
+    for (let i = 0; i < CALL_COLS.length; i += 1) out[CALL_COLS[i]] = v[i] ?? null;
+    return out;
+  }
+
+  // 显式把某会话调用写入内存 calls 表：仅供迁移核对/压缩校验/测试等需要 SQL 直查的路径使用。
+  function ensureSessionCallsLoaded(sessionKey) {
+    const k = String(sessionKey);
+    if (loadedCallSessions.has(k)) {
+      loadedCallSessions.delete(k);
+      loadedCallSessions.set(k, ++loadedCallSeq);
+      return true;
+    }
+    if (snapshotActive) {
+      const hasSnap = snapshotReader.loadCallsIndex().has(k);
+      const refs = sessionFrameRefs.get(k) || [];
+      if (!hasSnap && !refs.length) return false;
+      const rows = reconstructSnapshotCalls(k);
+      writer.prepare("DELETE FROM calls WHERE session_key = ?").run(k);
+      const ins = writer.prepare(`INSERT INTO calls (${CALL_COLS.join(", ")}) VALUES (${CALL_COLS.map(() => "?").join(",")})`);
+      for (const v of rows) ins.run(...v);
+    } else {
+      const refs = sessionFrameRefs.get(k) || [];
+      const isProm = !!writer.prepare("SELECT 1 AS x FROM promoted WHERE key = ?").get(k);
+      if (!isProm && !refs.length) return false;
+      const callMap = new Map();
+      if (isProm && archiveAttached && archiveCoreIncluded) {
+        for (const r of archAll(`SELECT ${CALL_COLS.join(", ")} FROM arch.calls WHERE session_key = ? ORDER BY call_no`, k)) {
+          const vals = CALL_COLS.map((c) => r[c] ?? null);
+          callMap.set(String(vals[2]), vals);
+        }
+      }
+      for (const ref of refs) {
+        const res = readFrameAt(ref.file, ref.offset, ref.bytes);
+        if (!res || !res.ok) continue;
+        for (const op of res.ops) {
+          if (!op || op.key !== k) continue;
+          if (op.o === "replace") {
+            callMap.clear();
+            for (const v of op.calls || []) callMap.set(String(v[2]), v);
+          } else if (op.o === "append") {
+            for (const v of op.calls || []) callMap.set(String(v[2]), v);
+          } else if (op.o === "delete") {
+            callMap.clear();
+          }
+        }
+      }
+      writer.prepare("DELETE FROM calls WHERE session_key = ?").run(k);
+      const ins = writer.prepare(`INSERT INTO calls (${CALL_COLS.join(", ")}) VALUES (${CALL_COLS.map(() => "?").join(",")})`);
+      const sorted = [...callMap.values()].sort((a, b) => Number(a[2]) - Number(b[2]));
+      for (const v of sorted) ins.run(...v);
+    }
     loadedCallSessions.delete(k);
     loadedCallSessions.set(k, ++loadedCallSeq);
     dropLoadedCallsExcept(k);
@@ -1088,21 +1199,36 @@ export function openLogUsageStore({
 
   function loadSnapshotBaseIntoWriter() {
     if (!snapshotReader) return;
-    const base = snapshotReader.readBase();
+    const base = typeof snapshotReader.readBaseHeader === "function" ? snapshotReader.readBaseHeader() : snapshotReader.readBase();
     const insert = (table, cols, rows) => {
       if (!Array.isArray(rows) || !rows.length) return;
       const ins = writer.prepare(`INSERT OR REPLACE INTO ${table} (${cols.join(", ")}) VALUES (${cols.map(() => "?").join(",")})`);
       for (const row of rows) ins.run(...row);
     };
-    insert("session_files", SESSION_FILE_COLS, base.session_files);
-    insert("turns", TURN_COLS, base.turns);
-    for (const [table, cols] of Object.entries(SUMMARY_COLUMNS)) insert(table, cols, base[table]);
-    const upMeta = writer.prepare("INSERT OR REPLACE INTO meta (key,value) VALUES (?,?)");
-    for (const pair of base.meta || []) {
-      if (!Array.isArray(pair) || pair.length !== 2) continue;
-      const key = String(pair[0]);
-      if (scanStateKey(key)) continue;
-      upMeta.run(key, String(pair[1] == null ? "null" : pair[1]));
+    writer.exec("BEGIN");
+    try {
+      insert("session_files", SESSION_FILE_COLS, base.session_files);
+      if (Array.isArray(base.turns) && base.turns.length) {
+        insert("turns", TURN_COLS, base.turns);
+      } else if (typeof snapshotReader.forEachTurn === "function") {
+        // 分块格式：逐行解析并插入，避免整块 JSON.parse 抬高堆容量。
+        const ins = writer.prepare(`INSERT OR REPLACE INTO turns (${TURN_COLS.join(", ")}) VALUES (${TURN_COLS.map(() => "?").join(",")})`);
+        snapshotReader.forEachTurn((row) => ins.run(...row));
+      } else {
+        insert("turns", TURN_COLS, base.turns);
+      }
+      for (const [table, cols] of Object.entries(SUMMARY_COLUMNS)) insert(table, cols, base[table]);
+      const upMeta = writer.prepare("INSERT OR REPLACE INTO meta (key,value) VALUES (?,?)");
+      for (const pair of base.meta || []) {
+        if (!Array.isArray(pair) || pair.length !== 2) continue;
+        const key = String(pair[0]);
+        if (scanStateKey(key)) continue;
+        upMeta.run(key, String(pair[1] == null ? "null" : pair[1]));
+      }
+      writer.exec("COMMIT");
+    } catch (e) {
+      try { writer.exec("ROLLBACK"); } catch {}
+      throw e;
     }
   }
 
@@ -1422,9 +1548,9 @@ export function openLogUsageStore({
     const norm = normalizeSessionArgs(key, fileRow, turns, calls);
     return ensureTx(() => {
       ensurePromoted(norm.k);
-      ensureSessionCallsLoaded(norm.k);
+      if (!snapshotActive) ensureSessionCallsLoaded(norm.k);
       const res = applyReplaceRaw(norm.k, norm.fileVals, norm.turnParams, norm.callParams);
-      markSessionLoaded(norm.k);
+      if (!snapshotActive) markSessionLoaded(norm.k);
       pushOp({ o: "replace", key: norm.k, file: norm.fileVals, turns: norm.turnParams, calls: norm.callParams, d: res.delta });
       return { turns: res.turns, calls: res.calls };
     });
@@ -1435,9 +1561,9 @@ export function openLogUsageStore({
     const norm = normalizeSessionArgs(key, fileRow, turns, calls);
     return ensureTx(() => {
       ensurePromoted(norm.k);
-      ensureSessionCallsLoaded(norm.k);
+      if (!snapshotActive) ensureSessionCallsLoaded(norm.k);
       const res = applyAppendRaw(norm.k, norm.fileVals, norm.turnParams, norm.callParams);
-      markSessionLoaded(norm.k);
+      if (!snapshotActive) markSessionLoaded(norm.k);
       pushOp({ o: "append", key: norm.k, file: norm.fileVals, turns: norm.turnParams, calls: norm.callParams, d: res.delta });
       return { turns: res.turns, calls: res.calls };
     });
@@ -1448,9 +1574,9 @@ export function openLogUsageStore({
     const k = String(key);
     return ensureTx(() => {
       ensurePromoted(k);
-      ensureSessionCallsLoaded(k);
+      if (!snapshotActive) ensureSessionCallsLoaded(k);
       const res = applyDeleteRaw(k);
-      markSessionLoaded(k);
+      if (!snapshotActive) markSessionLoaded(k);
       pushOp({ o: "delete", key: k, d: res.delta });
       return { sessionFiles: res.sessionFiles, turns: res.turns, calls: res.calls };
     });
@@ -1659,18 +1785,14 @@ export function openLogUsageStore({
     if (!snapshotActive) for (const r of writer.prepare("SELECT key FROM promoted").all()) keys.add(r.key);
     for (const k of sessionFrameRefs.keys()) keys.add(k);
     const readCalls = writer.prepare("SELECT " + CALL_COLS.join(", ") + " FROM calls WHERE session_key = ? AND failed = 0 AND has_usage = 1 AND duration_ms BETWEEN 100 AND 599999 ORDER BY at ASC");
-    const snapCallIndex = snapshotActive ? snapshotReader.loadCallsIndex() : null;
     for (const key of keys) {
       try {
-        const refs = sessionFrameRefs.get(key) || [];
-        if (snapshotActive && !refs.length) {
-          if (snapCallIndex.has(key)) for (const v of snapshotReader.readSessionCalls(key)) consider(v);
+        if (snapshotActive) {
+          // 快照 + 日志增量直接重建该会话调用，不写入内存 calls 表。
+          for (const v of reconstructSnapshotCalls(key)) consider(v);
           continue;
         }
-        if (!ensureSessionCallsLoaded(key)) {
-          if (snapCallIndex && snapCallIndex.has(key)) for (const v of snapshotReader.readSessionCalls(key)) consider(v);
-          continue;
-        }
+        if (!ensureSessionCallsLoaded(key)) continue;
         for (const r of readCalls.iterate(key)) consider(CALL_COLS.map((c) => r[c] ?? null));
       } catch {}
     }
@@ -1712,6 +1834,8 @@ export function openLogUsageStore({
       currentSegmentFrames = 0;
       sessionFrameRefs.clear();
       loadedCallSessions.clear();
+      sessionCallCache.clear();
+      sessionCallCacheRows = 0;
       currentSegmentLightOps = [];
       currentSegmentIndex = new Map();
       currentSegmentMetaRows = [];
@@ -1793,6 +1917,8 @@ export function openLogUsageStore({
     currentSegmentFrames = 0;
     sessionFrameRefs.clear();
     loadedCallSessions.clear();
+    sessionCallCache.clear();
+    sessionCallCacheRows = 0;
     currentSegmentLightOps = [];
     currentSegmentIndex = new Map();
     currentSegmentMetaRows = [];
@@ -1855,8 +1981,34 @@ export function openLogUsageStore({
   }
 
   function listSessionCalls(key) {
-    try { if (!loadedCallSessions.has(key)) ensureSessionCallsLoaded(key); } catch {}
-    try { return writer.prepare("SELECT * FROM calls WHERE session_key = ? ORDER BY at ASC, call_no ASC").all(key); } catch { return []; }
+    const k = String(key);
+    if (snapshotActive) {
+      try { return effectiveSnapshotCalls(k).map(callRowObject); } catch { return []; }
+    }
+    try { if (!loadedCallSessions.has(k)) ensureSessionCallsLoaded(k); } catch {}
+    try { return writer.prepare("SELECT * FROM calls WHERE session_key = ? ORDER BY at ASC, call_no ASC").all(k); } catch { return []; }
+  }
+
+  function listTurnCalls(key, turnNo, limit = 0) {
+    const k = String(key);
+    const turn = Number(turnNo);
+    const max = Number.isFinite(Number(limit)) && Number(limit) > 0 ? Math.floor(Number(limit)) : 0;
+    if (snapshotActive) {
+      let rows;
+      try { rows = effectiveSnapshotCalls(k); } catch { return []; }
+      const out = [];
+      for (const v of rows) {
+        if (Number(v[1]) !== turn) continue;
+        out.push(callRowObject(v));
+        if (max && out.length >= max) break;
+      }
+      return out;
+    }
+    try { if (!loadedCallSessions.has(k)) ensureSessionCallsLoaded(k); } catch {}
+    try {
+      if (max) return writer.prepare("SELECT * FROM calls WHERE session_key = ? AND turn_no = ? ORDER BY call_no ASC LIMIT ?").all(k, turn, max);
+      return writer.prepare("SELECT * FROM calls WHERE session_key = ? AND turn_no = ? ORDER BY call_no ASC").all(k, turn);
+    } catch { return []; }
   }
 
   // 给快照导出用的复用提示：当前生效快照目录，以及日志里改动过的会话键。
@@ -1891,10 +2043,26 @@ export function openLogUsageStore({
   function reader() { return readerConn; }
   function close() {
     try { flushScanStateCheckpoints(); } catch {}
+    sessionCallCache.clear();
+    sessionCallCacheRows = 0;
+    loadedCallSessions.clear();
     try { snapshotReader?.close?.(); } catch {}
     try { readerConn.close(); } catch {}
     try { base.close(); } catch {}
     clearWriterStmts();
+  }
+
+  // 后台降频时释放可丢弃的临时内存：会话调用缓存与显式装载到内存表里的调用行。
+  // 快照基线/轮次投影是查询底座，继续保留；这里只清临时部分。
+  function trimMemory() {
+    let callsDropped = 0;
+    try { callsDropped = Number(writer.prepare("DELETE FROM calls").run()?.changes) || 0; } catch {}
+    loadedCallSessions.clear();
+    sessionCallCache.clear();
+    sessionCallCacheRows = 0;
+    try { writer.exec("PRAGMA shrink_memory"); } catch {}
+    try { readerConn.exec("PRAGMA shrink_memory"); } catch {}
+    return { callsDropped };
   }
 
   const api = {
@@ -1912,6 +2080,8 @@ export function openLogUsageStore({
     resetForFullScan,
     ensureSessionCallsLoaded,
     listSessionCalls,
+    listTurnCalls,
+    trimMemory,
     listLoggedLedgerRows,
     listEffectiveClaims,
     listEffectiveLedgerRows,

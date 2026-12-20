@@ -398,6 +398,8 @@ export default class TokenTrackerPlugin {
     let presencePruneTimer = null;
     let scanTimer = null;
     let scansDisposed = false;
+    let backgroundTrimTimer = null;
+    let backgroundTrimCount = 0;
     // key -> { query, waiters[] }：当前批次窗口内攒着的单会话请求。
     const batchQueue = new Map();
     // 工作台可见性租约：leaseId -> 过期时间戳（ms）。任意有效租约即前台，默认后台。
@@ -472,8 +474,38 @@ export default class TokenTrackerPlugin {
       const next = presenceLeases.size > 0;
       if (next === foregroundMode) return false;
       foregroundMode = next;
+      if (!next) scheduleBackgroundTrim();
       rescheduleBatchForMode();
       return true;
+    }
+
+    // 切回后台后等当前扫描收尾，清掉可丢弃的调用块缓存、显式装载的调用表和续扫状态缓存。
+    // 快照基线/轮次投影是查询底座不动；只释放临时部分，回到前台后按需重建。
+    function applyBackgroundTrim() {
+      if (scansDisposed || foregroundMode) return false;
+      try { scanStateCache.clearMemory(); } catch {}
+      try { store.trimMemory?.(); } catch {}
+      try { liveSpeedSamples.clear(); } catch {}
+      backgroundTrimCount += 1;
+      shared._backgroundTrimCount = backgroundTrimCount;
+      shared._backgroundTrimAt = Date.now();
+      return true;
+    }
+
+    function scheduleBackgroundTrim() {
+      if (backgroundTrimTimer) return;
+      const tick = () => {
+        backgroundTrimTimer = null;
+        if (scansDisposed || foregroundMode) return;
+        if (scanning) {
+          backgroundTrimTimer = setTimeout(tick, 250);
+          backgroundTrimTimer.unref?.();
+          return;
+        }
+        applyBackgroundTrim();
+      };
+      backgroundTrimTimer = setTimeout(tick, 0);
+      backgroundTrimTimer.unref?.();
     }
 
     function rescheduleBatchForMode() {
@@ -818,6 +850,7 @@ export default class TokenTrackerPlugin {
       scansDisposed = true;
       clearFallbackFullScan();
       clearBatchTimer();
+      if (backgroundTrimTimer) { clearTimeout(backgroundTrimTimer); backgroundTrimTimer = null; }
       clearPresenceState();
       clearInterval(scanTimer);
       scanTimer = null;
@@ -2271,13 +2304,19 @@ function loadSpeedSamples(shared, wantFile, log) {
     const db = typeof store.reader === "function" ? store.reader() : store.open();
     const keys = db.prepare("SELECT key FROM session_files WHERE file_name = ?").all(wantFile).map((r) => r.key);
     for (const key of keys) {
-      if (typeof store.ensureSessionCallsLoaded === "function") {
-        try { store.ensureSessionCallsLoaded(key); } catch {}
+      let rows;
+      if (typeof store.listSessionCalls === "function") {
+        try { rows = store.listSessionCalls(key) || []; } catch { rows = []; }
+        rows = rows.filter((r) => Number(r.failed) === 0 && Number(r.has_usage) === 1 && r.duration_ms != null);
+      } else {
+        if (typeof store.ensureSessionCallsLoaded === "function") {
+          try { store.ensureSessionCallsLoaded(key); } catch {}
+        }
+        rows = db.prepare(
+          "SELECT entry_id, at, duration_ms, output, reasoning, model, provider FROM calls " +
+          "WHERE session_key = ? AND failed = 0 AND has_usage = 1 AND duration_ms IS NOT NULL ORDER BY at ASC"
+        ).all(key);
       }
-      const rows = db.prepare(
-        "SELECT entry_id, at, duration_ms, output, reasoning, model, provider FROM calls " +
-        "WHERE session_key = ? AND failed = 0 AND has_usage = 1 AND duration_ms IS NOT NULL ORDER BY at ASC"
-      ).all(key);
       for (const r of rows) {
         const durMs = Number(r.duration_ms) || 0;
         const out = Number(r.output) || 0;

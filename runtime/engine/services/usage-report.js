@@ -953,10 +953,18 @@ export function readTurnCallsFromStore({ store, sessionKey, seq, log = () => {} 
       : null;
     if (!turn) return { ok: false, code: "TURN_NOT_FOUND", message: `该会话没有第 ${seq} 轮（共 ${turnCount} 轮）` };
 
-    // 旧 legacy 行没有 calls 行：ok:true + callList 空（turns 行自己的汇总照常给）
-    const callRows = all(db,
-      "SELECT * FROM calls WHERE session_key = ? AND turn_no = ? ORDER BY call_no ASC LIMIT ?",
-      [key, seqNum, CALL_LIMIT + 1]);
+    // 快照存储按会话临时重建单轮调用，不把整会话塞进内存 SQLite；旧 SQLite 存储仍走原查询。
+    let callRows;
+    if (typeof store.listTurnCalls === "function") {
+      try { callRows = store.listTurnCalls(key, seqNum, CALL_LIMIT + 1) || []; } catch { callRows = []; }
+    } else {
+      if (typeof store.ensureSessionCallsLoaded === "function") {
+        try { store.ensureSessionCallsLoaded(key); } catch {}
+      }
+      callRows = all(db,
+        "SELECT * FROM calls WHERE session_key = ? AND turn_no = ? ORDER BY call_no ASC LIMIT ?",
+        [key, seqNum, CALL_LIMIT + 1]);
+    }
     const truncated = callRows.length > CALL_LIMIT;
     const callList = callRows.slice(0, CALL_LIMIT).map(callRowToCall);
 

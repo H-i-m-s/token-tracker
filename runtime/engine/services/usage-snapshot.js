@@ -33,15 +33,20 @@ const CALL_WIDTH = CALL_COLS.length;
 const TRAFFIC_WIDTH = SUMMARY_COLUMNS.traffic_daily.length;
 
 // 旧行比当前列数短时尾部补 0（新增列都是 INTEGER NOT NULL DEFAULT 0，0 = 未测量）。
+function padRow(row, width) {
+  if (!Array.isArray(row) || row.length >= width) return row;
+  const next = row.slice();
+  while (next.length < width) next.push(0);
+  return next;
+}
+
 function padRows(rows, width) {
   if (!Array.isArray(rows)) return rows;
   let changed = false;
   const out = rows.map((row) => {
     if (!Array.isArray(row) || row.length >= width) return row;
     changed = true;
-    const next = row.slice();
-    while (next.length < width) next.push(0);
-    return next;
+    return padRow(row, width);
   });
   return changed ? out : rows;
 }
@@ -139,20 +144,25 @@ export class SnapshotBuilder {
   writeBase(base) {
     const dir = this.dir;
     mkdirp(dir);
-    const body = {
+    const turns = padRows(base.turns || [], TURN_WIDTH);
+    const head = {
       v: SNAPSHOT_VERSION,
       session_files: base.session_files || [],
-      turns: padRows(base.turns || [], TURN_WIDTH),
       usage_facts: base.usage_facts || [],
       traffic_daily: padRows(base.traffic_daily || [], TRAFFIC_WIDTH),
       ledger_daily: base.ledger_daily || [],
       meta: base.meta || [],
     };
-    this.counts.sessionFiles = body.session_files.length;
-    this.counts.turns = body.turns.length;
-    this.counts.meta = body.meta.length;
-    const gz = zlib.gzipSync(Buffer.from(JSON.stringify(body), "utf8"), { level: 6 });
-    fs.writeFileSync(path.join(dir, "base.json.gz"), gz);
+    const body = { ...head, turns };
+    this.counts.sessionFiles = head.session_files.length;
+    this.counts.turns = turns.length;
+    this.counts.meta = head.meta.length;
+    // 保留完整 base.json.gz 给旧读端/回退版本；新读端优先读小的 base.meta.json.gz + 逐行的 turns.jsonl.gz，
+    // 避免启动时把整份含轮次的 JSON 一次性展开成巨量对象图。
+    fs.writeFileSync(path.join(dir, "base.json.gz"), zlib.gzipSync(Buffer.from(JSON.stringify(body), "utf8"), { level: 6 }));
+    fs.writeFileSync(path.join(dir, "base.meta.json.gz"), zlib.gzipSync(Buffer.from(JSON.stringify(head), "utf8"), { level: 6 }));
+    const ndjson = turns.length ? turns.map((row) => JSON.stringify(row)).join("\n") + "\n" : "";
+    fs.writeFileSync(path.join(dir, "turns.jsonl.gz"), zlib.gzipSync(Buffer.from(ndjson, "utf8"), { level: 6 }));
   }
 
   writeClaims(items) {
@@ -249,13 +259,43 @@ export class SnapshotReader {
     this.ledgerBlocksFd = null;
   }
 
-  readBase() {
-    const gz = fs.readFileSync(path.join(this.dir, "base.json.gz"));
-    const obj = JSON.parse(zlib.gunzipSync(gz).toString("utf8"));
+  readBaseHeader() {
+    const metaPath = path.join(this.dir, "base.meta.json.gz");
+    const src = fs.existsSync(metaPath) ? metaPath : path.join(this.dir, "base.json.gz");
+    const obj = JSON.parse(zlib.gunzipSync(fs.readFileSync(src)).toString("utf8"));
     if (!obj || !SNAPSHOT_READABLE_VERSIONS.has(obj.v)) throw new Error("快照 base 版本不符");
     // v1 快照的行缺少尾部新字段：读取时补 0，旧快照不重建也能启动。
-    obj.turns = padRows(obj.turns, TURN_WIDTH);
+    if (Array.isArray(obj.turns)) obj.turns = padRows(obj.turns, TURN_WIDTH);
     obj.traffic_daily = padRows(obj.traffic_daily, TRAFFIC_WIDTH);
+    return obj;
+  }
+
+  readTurns() {
+    const rows = [];
+    this.forEachTurn((row) => rows.push(row));
+    return rows;
+  }
+
+  forEachTurn(callback) {
+    const turnsFile = path.join(this.dir, "turns.jsonl.gz");
+    if (fs.existsSync(turnsFile)) {
+      const raw = zlib.gunzipSync(fs.readFileSync(turnsFile));
+      let start = 0;
+      for (let i = 0; i < raw.length; i += 1) {
+        if (raw[i] !== 0x0a) continue;
+        if (i > start) callback(padRow(JSON.parse(raw.toString("utf8", start, i)), TURN_WIDTH));
+        start = i + 1;
+      }
+      if (start < raw.length) callback(padRow(JSON.parse(raw.toString("utf8", start)), TURN_WIDTH));
+      return;
+    }
+    const header = this.readBaseHeader();
+    for (const row of header.turns || []) callback(row);
+  }
+
+  readBase() {
+    const obj = this.readBaseHeader();
+    if (!Array.isArray(obj.turns)) obj.turns = this.readTurns();
     return obj;
   }
 
